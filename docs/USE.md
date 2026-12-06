@@ -35,6 +35,10 @@ hpf gate  --out ~/audits/next --ref HEAD
   `{"file", "function" or "line", "claim"}`, or a SARIF file. A worker must show each claim with a repro.
   Then the two verifiers and the gate handle it like a finding of `hpf`. With `--findings` and no
   `--changed`, the audit judges only those findings.
+- `hpf audit --changed A..B --change-review` adds a review of the change as a whole: it lists what the
+  change says about the product, tries to break each statement with a run, and looks for a behavior that the
+  change lost. It is off by default, and it was measured on two release ranges only
+  ([`tool/README.md`](../tool/README.md), "A review of the change as a whole").
 - `hpf fix` never commits. Review each fix and merge it yourself.
 - `hpf gate` makes no model call. It passes when each confirmed bug gives a new result on the commit that you
   release, or has a waiver with a reason (`hpf waive`).
