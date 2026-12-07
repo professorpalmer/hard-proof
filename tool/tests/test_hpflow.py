@@ -333,6 +333,23 @@ class FunctionsOfTest(unittest.TestCase):
         fns = functions_of("def f():\r\n    pass\r\n\r\ndef g():\r\n    pass\r\n")
         self.assertEqual([(f["function"], f["start"]) for f in fns], [("f", 1), ("g", 4)])
 
+    def test_a_byte_order_mark_is_not_a_syntax_error(self):
+        from hpflow.commands import functions_of
+        fns = functions_of("﻿def f():\n    pass\n\ndef g():\n    pass\n")
+        self.assertEqual([(f["function"], f["start"]) for f in fns], [("f", 1), ("g", 4)])
+
+
+class NamedLinesTest(FlowCase):
+    def test_a_named_file_has_the_line_numbers_of_git(self):
+        (self.repo / "pkg" / "cr.py").write_bytes(b"def f():\n    '''a\rb'''\n\ndef g():\n    pass\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "cr")
+        self.init()
+        code, r = self.hpf("targets", "--file", "pkg/cr.py", "--redo")
+        self.assertEqual(code, 0, r)
+        lines = {t["function"]: t["lines"] for t in json.loads((self.out / "targets.json").read_text())["targets"]}
+        self.assertEqual(lines, {"f": [1, 2], "g": [4, 5]})
+
 
 class LadderTest(FlowCase):
     def test_review_grades(self):

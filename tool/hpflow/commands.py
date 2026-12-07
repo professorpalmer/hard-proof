@@ -229,6 +229,12 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
 
 # ---------------------------------------------------------------- targets
 
+def source_text(path: Path) -> str:
+    """The text of a source file for `functions_of`. Bytes, not text mode: text mode makes a line end of each lone
+    carriage return, and git does not, so the line numbers would not be those of git."""
+    return path.read_bytes().decode("utf-8", errors="replace")
+
+
 def functions_of(source: str) -> List[Dict[str, Any]]:
     """The functions and methods of a module: qualified name, first line (decorators included), last line.
 
@@ -237,6 +243,9 @@ def functions_of(source: str) -> List[Dict[str, Any]]:
     Two definitions can have one qualified name (a property getter and its setter, or a function that a later
     `def` replaces). `nth` is the number of the definition among those with its name, in source order, and `of`
     is how many there are. The name and `nth` together are the identity of a function in its file."""
+    # A file that an editor saved with a byte order mark is valid Python, and the mark is not a line.
+    if source.startswith("\ufeff"):
+        source = source[1:]
     try:
         # git ends a line only at a line feed, and the lines of a diff hunk are lines of git. Python also ends a line
         # at a lone carriage return, so such a character becomes a space here: one line number for each system.
@@ -413,7 +422,7 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             path = ctx.src / file
             if not path.is_file():
                 raise UsageError(f"{file} is not in the snapshot {ctx.src}")
-            fns = functions_of(path.read_text(encoding="utf-8", errors="replace"))
+            fns = functions_of(source_text(path))
             if name is not None:
                 fns = [fn for fn in fns if fn["function"] == name]
                 if not fns:
@@ -605,7 +614,7 @@ def place_claim(ctx: Context, audit: Dict[str, Any], e: Dict[str, Any]) -> Tuple
     path = ctx.src / file
     if not in_paths(file, audit["paths"]) or not path.is_file():
         return None, "the file is not in the snapshot of the audit (paths: " + ", ".join(audit["paths"]) + ")"
-    fns = functions_of(path.read_text(encoding="utf-8", errors="replace"))
+    fns = functions_of(source_text(path))
     name, line = e["function"], e["line"]
     # A tool can give a method with no class name, so a name fits its exact match and each method with that name.
     named = [fn for fn in fns if fn["function"] == name or fn["function"].endswith("." + name)] if name else []
