@@ -132,6 +132,21 @@ class ChangeReviewTest(ChangeCase):
         self.assertNotIn(4, rows)
         self.assertEqual(r["grade_1"], 2)
 
+    def test_a_long_statement_of_two_passes_is_one_statement(self):
+        long_text = "add returns the sum " * 40
+        global PROMISES
+        saved = PROMISES
+        PROMISES = [{"p": 1, "promise": long_text, "from": "pkg/mod.py:2"}]
+        key = long_text.strip()[:600]
+        PROMISE_FINDINGS[key] = []
+        try:
+            self.init()
+            code, r = self.change("--passes", "2")
+        finally:
+            PROMISES = saved
+            PROMISE_FINDINGS.pop(key, None)
+        self.assertEqual((len(self.runner.parts("survey")), r["promises"], len(self.runner.parts("promise"))), (2, 1, 1), r)
+
     def test_max_promises_limits_the_sessions(self):
         self.init()
         code, r = self.change("--max-promises", "1")

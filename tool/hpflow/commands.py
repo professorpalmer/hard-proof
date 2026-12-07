@@ -855,9 +855,10 @@ def cmd_change(ctx: Context, changed: str, model: Optional[str], repro_timeout: 
     for r, _ in results:
         items = read_json(Path(r["folder"]) / "promises.json")
         for x in items if isinstance(items, list) else []:
-            text = re.sub(r"\s+", " ", str(x.get("promise") or "")).strip() if isinstance(x, dict) else ""
+            # Cut the text before the compare: the stored text is the cut one.
+            text = re.sub(r"\s+", " ", str(x.get("promise") or "")).strip()[:600] if isinstance(x, dict) else ""
             if text and text not in {q["promise"] for q in promises}:
-                promises.append({"p": len(promises) + 1, "promise": text[:600], "from": str(x.get("from") or "")[:200]})
+                promises.append({"p": len(promises) + 1, "promise": text, "from": str(x.get("from") or "")[:200]})
     tried, left = promises[:max_promises], promises[max_promises:]
 
     def attempt(q: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
