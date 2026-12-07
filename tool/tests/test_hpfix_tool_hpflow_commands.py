@@ -643,6 +643,7 @@ class InitSnapshotFailureTest(unittest.TestCase):
 
 
 class InitRepoNameTest(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Windows does not keep a space at the end of a folder name")
     def test_a_repository_folder_name_that_ends_in_a_space(self):
         with tempfile.TemporaryDirectory() as t:
             repo = init_repo(Path(t) / "proj ")

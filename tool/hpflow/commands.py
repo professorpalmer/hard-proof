@@ -935,8 +935,9 @@ def cmd_change(ctx: Context, changed: str, model: Optional[str], repro_timeout: 
         folder = ctx.out / "runs" / rid
         prepare_folder(ctx, folder)
         copy_tree(base, folder / "base")
-        # The diff from git keeps each byte that is not UTF-8 as a surrogate escape.
-        (folder / "change.diff").write_text(diff, encoding="utf-8", errors="surrogateescape")
+        # The diff from git keeps each byte that is not UTF-8 as a surrogate escape. Bytes, not text mode: on Windows
+        # text mode writes each line feed of the diff as a carriage return and a line feed.
+        (folder / "change.diff").write_bytes(diff.encode("utf-8", "surrogateescape"))
         if promise is not None:
             write_json(folder / "promise.json", promise)
         graph = agent_graph(f"hpf-{rid}", task, files, adapter, mid, payload, check=shell_python(check), python=python, timeout=3600)

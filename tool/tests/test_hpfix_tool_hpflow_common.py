@@ -156,7 +156,10 @@ class ChangeDiffBytesTest(ChangeCase):
         # Content, not a name: each file system can hold it.
         (self.repo / "pkg" / "notes.txt").write_bytes(b"caf\xe9\n")
         common.git(self.repo, "add", "-A")
-        common.git(self.repo, "commit", "-q", "--amend", "--no-edit")
+        # A runner can have no git identity, and then the commit fails.
+        code, out = common.git(self.repo, "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "--amend",
+                               "--no-edit")
+        self.assertEqual(code, 0, out)
 
     def test_a_diff_that_is_not_utf8_keeps_its_bytes(self):
         self.init()
