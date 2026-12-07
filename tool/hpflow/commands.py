@@ -235,6 +235,15 @@ def source_text(path: Path) -> str:
     return path.read_bytes().decode("utf-8", errors="replace")
 
 
+def parse_module(source: str) -> Optional[ast.Module]:
+    """The syntax tree of a module, or None when it does not parse. A file that an editor saved with a byte order
+    mark is valid Python, and the mark is not a line."""
+    try:
+        return ast.parse(source[1:] if source.startswith("\ufeff") else source)
+    except (SyntaxError, ValueError):
+        return None
+
+
 def functions_of(source: str) -> List[Dict[str, Any]]:
     """The functions and methods of a module: qualified name, first line (decorators included), last line.
 
@@ -243,22 +252,26 @@ def functions_of(source: str) -> List[Dict[str, Any]]:
     Two definitions can have one qualified name (a property getter and its setter, or a function that a later
     `def` replaces). `nth` is the number of the definition among those with its name, in source order, and `of`
     is how many there are. The name and `nth` together are the identity of a function in its file."""
-    # A file that an editor saved with a byte order mark is valid Python, and the mark is not a line.
-    if source.startswith("\ufeff"):
-        source = source[1:]
-    try:
-        # git ends a line only at a line feed, and the lines of a diff hunk are lines of git. Python also ends a line
-        # at a lone carriage return, so such a character becomes a space here: one line number for each system.
-        tree = ast.parse(re.sub(r"\r(?!\n)", " ", source))
-    except SyntaxError:
+    tree = parse_module(source)
+    if tree is None:
         return []
+    # Python ends a line at "\r\n", at "\r" and at "\n", and git only at "\n". The lines of a diff hunk are lines of
+    # git, so each line number of the parse becomes the line of git that holds the start of that line.
+    git_line, n = [1], 1
+    for m in re.finditer(r"\r\n|\r|\n", source):
+        n += m.group() != "\r"
+        git_line.append(n)
+
+    def line(k: int) -> int:
+        return git_line[min(k, len(git_line)) - 1]
+
     out: List[Dict[str, Any]] = []
 
     def walk(body: List[Any], prefix: str) -> None:
         for node in body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 start = min([node.lineno] + [d.lineno for d in node.decorator_list])
-                out.append({"function": prefix + node.name, "start": start, "end": node.end_lineno or node.lineno})
+                out.append({"function": prefix + node.name, "start": line(start), "end": line(node.end_lineno or node.lineno)})
             elif isinstance(node, ast.ClassDef):
                 walk(node.body, prefix + node.name + ".")
             else:
@@ -384,7 +397,12 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             path = f["new"] or f["old"]
             if not path or not path.endswith(".py") or not in_paths(path, audit["paths"]):
                 continue
-            new_fns = functions_of(git(repo, "show", f"{b}:{f['new']}")[1]) if f["new"] else []
+            new_text = git(repo, "show", f"{b}:{f['new']}")[1] if f["new"] else ""
+            if f["new"] and parse_module(new_text) is None:
+                # Not "removed": the functions can still be there, and no function of the file can be a target.
+                skipped.append({"file": path, "function": None, "reason": "the file does not parse at the end of the range"})
+                continue
+            new_fns = functions_of(new_text) if f["new"] else []
             old_fns = functions_of(git(repo, "show", f"{a}:{f['old']}")[1]) if f["old"] else []
             # A function is its qualified name and `nth`. The change touched a function of the new file when a
             # hunk added a line to it, or when a hunk removed a line from the definition that it had before.

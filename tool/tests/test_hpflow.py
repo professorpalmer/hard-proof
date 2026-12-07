@@ -333,6 +333,12 @@ class FunctionsOfTest(unittest.TestCase):
         fns = functions_of("def f():\r\n    pass\r\n\r\ndef g():\r\n    pass\r\n")
         self.assertEqual([(f["function"], f["start"]) for f in fns], [("f", 1), ("g", 4)])
 
+    def test_a_lone_carriage_return_after_a_backslash_is_a_line_continuation(self):
+        from hpflow.commands import functions_of
+        # Python reads a backslash and a lone CR as a line continuation. Lines of git: 1 the statement, 2 def f.
+        fns = functions_of("x = 1 + \\\r    2\ndef f():\n    pass\n")
+        self.assertEqual([(f["function"], f["start"], f["end"]) for f in fns], [("f", 2, 3)])
+
     def test_a_byte_order_mark_is_not_a_syntax_error(self):
         from hpflow.commands import functions_of
         fns = functions_of("﻿def f():\n    pass\n\ndef g():\n    pass\n")
@@ -349,6 +355,16 @@ class NamedLinesTest(FlowCase):
         self.assertEqual(code, 0, r)
         lines = {t["function"]: t["lines"] for t in json.loads((self.out / "targets.json").read_text())["targets"]}
         self.assertEqual(lines, {"f": [1, 2], "g": [4, 5]})
+
+    def test_a_changed_file_that_does_not_parse_is_not_removed(self):
+        (self.repo / "pkg" / "mod.py").write_text((self.repo / "pkg" / "mod.py").read_text() + "\ndef broken(:\n")
+        git(self.repo, "commit", "-q", "-am", "broken")
+        self.init()
+        code, r = self.hpf("targets", "--changed", "HEAD~1..HEAD")
+        self.assertEqual((code, r["targets"]), (0, []), r)
+        skipped = json.loads((self.out / "targets.json").read_text())["skipped"]
+        self.assertEqual([(s["file"], s["reason"]) for s in skipped],
+                         [("pkg/mod.py", "the file does not parse at the end of the range")])
 
 
 class LadderTest(FlowCase):
