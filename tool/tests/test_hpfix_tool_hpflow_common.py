@@ -1,8 +1,11 @@
-"""Regression tests of shell_quote, run_group and git in hpflow.common."""
+"""Regression tests of shell_quote, run_group, git, digest and repro_state in hpflow.common."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -12,7 +15,7 @@ if str(TOOL) not in sys.path:
     sys.path.insert(0, str(TOOL))
 
 from hpflow import common  # noqa: E402
-from hpflow.common import run_group, shell_quote  # noqa: E402
+from hpflow.common import digest, repro_state, run_group, run_snippet, shell_quote  # noqa: E402
 
 
 class WindowsQuoteTest(unittest.TestCase):
@@ -177,6 +180,105 @@ class ReportBytesTest(FlowCase):
         with mock.patch.object(commands, "report_md", lambda *a: real(*a) + f"\n{LATIN1_NAME}\n"):
             self.through_verify()
         self.assertIn(b"pkg/caf\xe9.py", (self.out / "REPORT.md").read_bytes())
+
+
+def run_repro(module: str, snippet: str) -> dict:
+    with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+        root = Path(tmp)
+        (root / "tree").mkdir()
+        (root / "tree" / "mod.py").write_text(module, encoding="utf-8")
+        (root / "r.py").write_text(snippet, encoding="utf-8")
+        return run_snippet(root / "tree", root / "r.py", root / "home", sys.executable)
+
+
+class LoneSurrogateTest(unittest.TestCase):
+    def test_a_text_with_a_lone_surrogate_from_json_has_a_digest(self):
+        claim = json.loads('"cut emoji \\ud83d"')
+        got = digest("outside", "pkg/m.py", "f", 1, claim)
+        self.assertEqual((len(got), got.isdigit()), (20, True))
+        self.assertNotEqual(got, digest("outside", "pkg/m.py", "f", 1, json.loads('"cut emoji \\ud83e"')))
+        # A surrogate escape of a file name and a plain text keep their digest.
+        name = b"pkg/\xff.py".decode("utf-8", "surrogateescape")
+        h = hashlib.sha256(("outside|" + name).encode("utf-8", "surrogateescape")).hexdigest()
+        self.assertEqual(digest("outside", name), str(int(h[:16], 16)).zfill(20))
+        h = hashlib.sha256("a|1|\u00e9".encode("utf-8")).hexdigest()
+        self.assertEqual(digest("a", 1, "\u00e9"), str(int(h[:16], 16)).zfill(20))
+
+    def test_outside_and_model_texts_can_be_written_as_utf8(self):
+        from hpflow import outside
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            path = Path(tmp) / "findings.json"
+            path.write_bytes(b'[{"file": "pkg/caf\\udce9.py", "function": "f", "claim": "cut \\ud83d emoji \\ud83d\\ude00",'
+                             b' "source": "tool \\udfff"}]')
+            entries, _ = outside.read(path)
+            e = entries[0]
+            # Each later UTF-8 write, as of REPORT.md and of a prompt, must not fail.
+            text = "|".join((e["file"], e["claim"], e["source"])).encode("utf-8", "surrogateescape")
+            self.assertEqual(text, "pkg/caf".encode() + b"\xe9.py|cut \xef\xbf\xbd emoji \xf0\x9f\x98\x80|tool \xef\xbf\xbd")
+            got = common.read_json(path)
+            self.assertEqual((got[0]["claim"], got[0]["file"]), (e["claim"], "pkg/caf\udce9.py"))
+
+
+class RenamedParameterTest(unittest.TestCase):
+    CAUGHT = ("def run():\n    from mod import f\n    try:\n        return repr(f(value=1))\n"
+              "    except Exception as e:\n        return type(e).__name__\n")
+
+    def test_a_keyword_that_the_code_renamed_is_unknown(self):
+        got = run_repro("def f(item):\n    return item\n", "def run():\n    from mod import f\n    return repr(f(value=1))\n")
+        self.assertEqual((got.get("ok"), got.get("error")), (False, "TypeError"), got)
+        self.assertEqual(repro_state(got, "1"), "unknown")
+        # A TypeError of the body of the code stays a new result.
+        got = run_repro("def f(item):\n    return item + 'x'\n", "def run():\n    from mod import f\n    return repr(f(item=1))\n")
+        self.assertEqual((got.get("ok"), got.get("error")), (False, "TypeError"), got)
+        self.assertEqual(repro_state(got, "1"), "new")
+
+    def test_a_caught_binding_error_is_unknown(self):
+        got = run_repro("def f(item):\n    return item\n", self.CAUGHT)
+        self.assertEqual((got.get("ok"), got.get("result")), (True, "TypeError"), got)
+        self.assertEqual(repro_state(got, "1"), "unknown")
+        # A caught TypeError of the body of the code, and one that the code catches itself, stay new.
+        got = run_repro("def f(value):\n    return value + 'x'\n", self.CAUGHT)
+        self.assertEqual((got.get("ok"), got.get("result")), (True, "TypeError"), got)
+        self.assertEqual(repro_state(got, "1"), "new")
+        got = run_repro("def g(a):\n    return a\n\n\ndef f(value):\n    try:\n        return g(b=value)\n"
+                        "    except TypeError:\n        return 2\n", self.CAUGHT)
+        self.assertEqual((got.get("ok"), got.get("result")), (True, "2"), got)
+        self.assertEqual(repro_state(got, "1"), "new")
+
+    def test_a_binding_error_through_a_decorator_is_unknown(self):
+        module = ("def deco(fn):\n    def wrapper(*a, **k):\n        return fn(*a, **k)\n    return wrapper\n\n\n"
+                  "@deco\ndef f(item):\n    return item\n")
+        got = run_repro(module, "def run():\n    from mod import f\n    return repr(f(value=1))\n")
+        self.assertEqual(repro_state(got, "1"), "unknown")
+        self.assertEqual(repro_state(run_repro(module, self.CAUGHT), "1"), "unknown")
+
+    def test_other_binding_errors_are_unknown(self):
+        for module, call in (("def f(a, b):\n    return a\n", "f(1)"),
+                             ("def f(a, /):\n    return a\n", "f(a=1)"),
+                             ("def f():\n    return 1\n", "f(1)"),
+                             ("def f(a, *, b):\n    return a\n", "f(1)")):
+            got = run_repro(module, f"def run():\n    from mod import f\n    return repr({call})\n")
+            self.assertEqual((got.get("error"), repro_state(got, "1")), ("TypeError", "unknown"), (call, got))
+
+
+class CaughtImportErrorTest(unittest.TestCase):
+    SNIPPET = ("def run():\n    try:\n        from mod import f\n        return repr(f())\n"
+               "    except Exception as e:\n        return type(e).__name__\n")
+
+    def test_a_caught_import_error_of_a_removed_name_is_unknown(self):
+        got = run_repro("def g():\n    return 1\n", self.SNIPPET)
+        self.assertEqual((got.get("ok"), got.get("result")), (True, "ImportError"), got)
+        self.assertEqual(repro_state(got, "1"), "unknown")
+        # Another caught exception of the code stays a new result.
+        got = run_repro("def f():\n    raise ValueError('bad')\n", self.SNIPPET)
+        self.assertEqual(repro_state(got, "1"), "new")
+
+    def test_a_missing_class_name_in_quotes_is_unknown(self):
+        for result in ("'AttributeError'", '"NameError"', "ModuleNotFoundError"):
+            self.assertEqual(repro_state({"ok": True, "result": result}, "1"), "unknown", result)
+        # The old result, and a text that only holds the name, keep their state.
+        self.assertEqual(repro_state({"ok": True, "result": "ImportError"}, "ImportError"), "same")
+        self.assertEqual(repro_state({"ok": True, "result": "'ImportError: x'"}, "1"), "new")
 
 
 if __name__ == "__main__":

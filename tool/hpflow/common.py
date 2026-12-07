@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -155,13 +156,35 @@ class StepError(Exception):
 def digest(*parts: Any) -> str:
     """A name made of digits only. A digit name cannot hold a word or the name of a function."""
     # A file name from git can hold a surrogate escape of a byte that is not UTF-8.
-    h = hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8", "surrogateescape")).hexdigest()
+    text = "|".join(str(p) for p in parts)
+    try:
+        data = text.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        # A text from JSON can hold any lone surrogate, and surrogateescape encodes only U+DC80-U+DCFF.
+        data = text.encode("utf-8", "surrogatepass")
+    h = hashlib.sha256(data).hexdigest()
     return str(int(h[:16], 16)).zfill(20)
+
+
+# A lone surrogate that is not a surrogate escape (U+DC80-U+DCFF) cannot be written as UTF-8.
+LONE_SURROGATE = re.compile("[\ud800-\udc7f\udd00-\udfff]")
+
+
+def clean_text(value: Any) -> Any:
+    """`value` with each lone surrogate that JSON can give replaced by U+FFFD. A surrogate escape of a file name stays."""
+    if isinstance(value, str):
+        return LONE_SURROGATE.sub("�", value)
+    if isinstance(value, list):
+        return [clean_text(v) for v in value]
+    if isinstance(value, dict):
+        return {clean_text(k): clean_text(v) for k, v in value.items()}
+    return value
 
 
 def read_json(path: Path, default: Any = None) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        # A model or another tool can write a lone surrogate such as "\ud83d", and a later UTF-8 write of it fails.
+        return clean_text(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return default
 
@@ -336,14 +359,33 @@ def copy_tree(src: Path, dest: Path) -> None:
 
 
 RUNNER = r'''
-import os, sys, json, traceback
+import os, re, sys, json, traceback
 root, path, result_file = sys.argv[1:4]
 sys.path.insert(0, root)
 sys.dont_write_bytecode = True
 ns = {}
+# A call whose arguments do not fit the function, for example a keyword that the code renamed, fails before the
+# function runs, so the repro did not reach the code. The repro can catch that TypeError, so each one that reaches a
+# frame of the snippet is kept, also through a decorator of the tree. Only the frames of the snippet are traced.
+BINDING = re.compile(r"got an unexpected keyword argument|got multiple values for (keyword )?argument"
+                     r"|missing \d+ required (positional|keyword-only) arguments?|missing required argument"
+                     r"|takes (from \d+ to )?\d+ positional arguments? but \d+|takes no (keyword )?arguments"
+                     r"|takes (exactly|at most|at least) \w+ (positional )?arguments?"
+                     r"|positional-only arguments passed as keyword|is an invalid keyword argument for")
+not_bound = []
+def in_snippet(frame, event, arg):
+    if event == "exception" and not not_bound and isinstance(arg[1], TypeError) and BINDING.search(str(arg[1])):
+        not_bound.append(str(arg[1])[:300])
+    return in_snippet
+def trace(frame, event, arg):
+    return in_snippet if frame.f_code.co_filename == path else None
 try:
     exec(compile(open(path, encoding="utf-8").read(), path, "exec"), ns)
-    out = ns["run"]()
+    sys.settrace(trace)
+    try:
+        out = ns["run"]()
+    finally:
+        sys.settrace(None)
     result = {"ok": True, "result": out if isinstance(out, str) else repr(out)}
 except BaseException as e:
     result = {"ok": False, "error": type(e).__name__, "message": str(e)[:300],
@@ -364,6 +406,8 @@ except BaseException as e:
         if in_tree(name):
             result["not_imported"] = name
             break
+if not_bound:
+    result["not_bound"] = not_bound[0]
 with open(result_file, "w", encoding="utf-8") as handle:
     json.dump(result, handle)
 '''
@@ -392,7 +436,7 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
         if code is None:
             return {"ok": False, "error": "timeout", "message": f"run() did not return in {timeout} seconds"}
         try:
-            result = json.loads(result_file.read_text(encoding="utf-8"))
+            result = clean_text(json.loads(result_file.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             result = None
     if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
@@ -407,10 +451,16 @@ def repro_state(got: Dict[str, Any], result_before: str) -> str:
 
     "same": the old result, so the bug is there. "new": another result, or an exception of the code under test.
     "unknown": the repro did not run to an answer (a timeout, a name that the new code does not have, or no
-    result, or a module of the code that does not import), so it does not show that the bug is closed."""
+    result, a module of the code that does not import, or a call whose arguments do not fit the new code), so it does
+    not show that the bug is closed."""
     if got.get("ok"):
-        return "same" if got.get("result") == result_before else "new"
-    return "unknown" if got.get("error") in NO_ANSWER or got.get("not_imported") else "new"
+        result = got.get("result")
+        if result == result_before:
+            return "same"
+        # A repro that catches an exception and returns its class name can return the import error of a removed name.
+        missing = result in [q + n + q for n in MISSING for q in ("", "'", '"')]
+        return "unknown" if missing or got.get("not_bound") else "new"
+    return "unknown" if got.get("error") in NO_ANSWER or got.get("not_imported") or got.get("not_bound") else "new"
 
 
 def apply_cost_rule(steps: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:

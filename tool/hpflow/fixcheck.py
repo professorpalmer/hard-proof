@@ -118,8 +118,11 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                 problems.append(f"bug {b['id']}: the repro {r['file']} still gives the old result {r['result_now']!r}")
             elif state == "unknown":
                 # The release gate does not close a bug on such a repro, so the check does not accept the fix.
+                # An ok run has no error: it returned a missing name or ran after a call that did not fit.
+                why = (f"{got.get('error')}: {str(got.get('message'))[:200]}" if not got.get("ok")
+                       else f"run() returned {got.get('result')!r}" + (f" after {got['not_bound']}" if got.get("not_bound") else ""))
                 problems.append(f"bug {b['id']}: the repro {r['file']} does not run after the change "
-                                f"({got.get('error')}: {str(got.get('message'))[:200]}). Keep the names that the repro uses")
+                                f"({why}). Keep the names that the repro uses")
     test_file = tree / spec["test_file"]
     if not test_file.exists():
         problems.append(f"the test file {spec['test_file']} does not exist")

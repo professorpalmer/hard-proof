@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import sys
 import tempfile
@@ -79,6 +80,40 @@ class VerdictOfFailedRun(unittest.TestCase):
         self.assertTrue(edge_matches("PASS", True, "PASS"))
         self.assertFalse(edge_matches("FAIL", True, "PASS"))
         self.assertTrue(edge_matches("fail", False, "PASS"))
+
+
+def run_agent(code, kind="judge", prev="", visit=1):
+    """One visit of a command node whose command is a Python script. No model is called."""
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        template = shlex.join([sys.executable, "-c", code])
+        node = {"id": "n", "kind": kind, "task": "t", "payload": {"command": template}}
+        graph = {"defaults": {"adapter": COMMAND}, "nodes": [node], "edges": []}
+        item = DirectRunner(d / "graphs")._agent(graph, node, d, sys.executable, COMMAND, prev, visit, {}, d / "logs")
+        prompt = (d / "logs" / f"n-{visit}.prompt.txt").read_bytes()
+        return item, prompt
+
+
+class VerdictOfFailedAgent(unittest.TestCase):
+    def test_failed_judge_keeps_no_verdict(self):
+        item, _ = run_agent("import sys; print('VERDICT: PASS - looks good'); sys.exit(1)")
+        self.assertEqual((item["ok"], item["verdict"]), (False, None))
+
+    def test_ok_judge_keeps_its_verdict(self):
+        item, _ = run_agent("print('VERDICT: PASS - looks good')")
+        self.assertEqual((item["ok"], item["verdict"], item["reason"]), (True, "PASS", "looks good"))
+
+
+class LoneSurrogateInFeedback(unittest.TestCase):
+    def test_lone_surrogate_does_not_crash_the_repair(self):
+        item, prompt = run_agent("print('VERDICT: PASS - done')", kind="agent", prev="bad \ud83d here", visit=2)
+        self.assertTrue(item["ok"])
+        self.assertIn("bad � here".encode("utf-8"), prompt)
+
+    def test_escape_of_a_file_name_byte_stays(self):
+        item, prompt = run_agent("print('VERDICT: PASS - done')", kind="agent", prev="name a\udcff.py", visit=2)
+        self.assertTrue(item["ok"])
+        self.assertIn(b"name a\xff.py", prompt)
 
 
 class EventLines(unittest.TestCase):

@@ -75,6 +75,8 @@ CLAUDE_JUDGE_DENIED = ["Edit", "Write", "NotebookEdit"]
 CODEX_LEAN = ["--disable", "memories", "--disable", "multi_agent"]
 STDIN_PROMPT = ["--", "-"]
 PLACEHOLDERS = ("{model}", "{folder}", "{prompt_file}")
+# A lone surrogate that is not the escape of a byte (U+DC80-U+DCFF) has no UTF-8 form. A JSON answer can hold one.
+LONE_SURROGATE = re.compile("[\ud800-\udc7f\udd00-\udfff]")
 
 
 def parse_verdict(text: str) -> Optional[Tuple[str, str]]:
@@ -369,6 +371,7 @@ class DirectRunner(Runner):
         timeout = float(node.get("timeout_seconds") or defaults.get("timeout_seconds") or 3600)
         session = sessions.get(node["id"])
         prompt = resume_prompt(node, prev, visit) if session else first_prompt(graph, node, prev, visit)
+        prompt = LONE_SURROGATE.sub("�", prompt)
         logs.mkdir(parents=True, exist_ok=True)
         stem = f"{node['id']}-{visit}"
         prompt_file = logs / f"{stem}.prompt.txt"
@@ -414,7 +417,8 @@ class DirectRunner(Runner):
             reason = f"exit {code}: {(err or got['message'])[-300:]}"
         else:
             reason = verdict[1] if verdict else ""
-        item: Dict[str, Any] = {"ok": ok, "verdict": verdict[0] if verdict else None, "reason": reason[:400],
+        # A run that failed has no verdict to trust, even when its text ends in one (see `edge_matches`).
+        item: Dict[str, Any] = {"ok": ok, "verdict": verdict[0] if ok and verdict else None, "reason": reason[:400],
                                 "jobs": [f"{adapter}:{got['session']}"] if got["session"] else [],
                                 "seconds": seconds, "reported_usd": got["cost"], "resumed": session is not None,
                                 "output": got["message"][-OUTPUT_CHARS:]}

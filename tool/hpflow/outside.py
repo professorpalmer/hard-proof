@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
-from .common import UsageError
+from .common import UsageError, clean_text
 
 MAX_CLAIM = 4000
 Entry = Dict[str, Any]
@@ -120,7 +120,7 @@ def read(path: Path, source: Optional[str] = None) -> Tuple[List[Entry], List[Di
 
     `source` is the name of the tool for an entry that does not give one."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = clean_text(json.loads(path.read_text(encoding="utf-8-sig")))
     except OSError as e:
         raise UsageError(f"cannot read the findings file {path}: {e.strerror or e}") from None
     except (ValueError, RecursionError) as e:
