@@ -214,6 +214,22 @@ class TargetsTest(FlowCase):
         code, r = self.hpf("targets", "--function", "pkg/mod.py:nothing")
         self.assertEqual(code, 2, r)
 
+    def test_a_count_or_a_time_below_one_is_a_usage_error(self):
+        self.init()
+        for args in (["targets", "--changed", "HEAD~1..HEAD", "--max", "-1"],
+                     ["targets", "--changed", "HEAD~1..HEAD", "--max", "0"],
+                     ["targets", "--changed", "HEAD~1..HEAD", "--max-lines", "-5"],
+                     ["review", "--repro-timeout", "-1"], ["review", "--repro-timeout", "nan"],
+                     ["gate", "--repro-timeout", "0"]):
+            code, r = self.hpf(*args)
+            self.assertEqual(code, 2, (args, r))
+        self.assertEqual(self.runner.calls, [])
+
+    def test_a_path_given_two_times_is_one_path(self):
+        code, r = self.hpf("init", "--repo", str(self.repo), "--ref", "HEAD", "--paths", "pkg", "pkg/", "tests",
+                           "--python", sys.executable)
+        self.assertEqual((code, r["audit"]["paths"]), (0, ["pkg", "tests"]), r)
+
     def test_a_named_path_in_another_form_is_one_target(self):
         self.init()
         code, r = self.hpf("targets", "--function", "./pkg/mod.py:sub", "pkg/mod.py:sub", "--redo")

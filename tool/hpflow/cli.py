@@ -68,7 +68,7 @@ def add_findings(p: argparse.ArgumentParser) -> None:
 def add_import(p: argparse.ArgumentParser) -> None:
     add_findings(p)
     p.add_argument("--model", help=f"the model of the worker that writes the repros (default sonnet on claude-code): {MODEL_HELP}")
-    p.add_argument("--repro-timeout", type=float, default=60)
+    p.add_argument("--repro-timeout", type=positive_seconds, default=60)
 
 
 def add_audit_targets(p: argparse.ArgumentParser) -> None:
@@ -81,8 +81,19 @@ def add_targets(p: argparse.ArgumentParser, required: bool = True) -> None:
     g.add_argument("--changed", metavar="A..B")
     g.add_argument("--function", nargs="+", metavar="FILE:NAME", dest="functions")
     g.add_argument("--file", nargs="+", metavar="FILE", dest="files")
-    p.add_argument("--max-lines", type=int, default=150)
-    p.add_argument("--max", type=int, dest="max_n")
+    p.add_argument("--max-lines", type=positive_int, default=150)
+    p.add_argument("--max", type=positive_int, dest="max_n")
+
+
+def positive_seconds(text: str) -> float:
+    """An argparse type for a time in seconds above 0."""
+    try:
+        n = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid float value: {text!r}") from None
+    if not n > 0 or n == float("inf"):
+        raise argparse.ArgumentTypeError("must be a number of seconds above 0")
+    return n
 
 
 def positive_int(text: str) -> int:
@@ -101,7 +112,7 @@ def add_review(p: argparse.ArgumentParser) -> None:
     p.add_argument("--shell", dest="shell", action="store_true", default=True)
     p.add_argument("--no-shell", dest="shell", action="store_false")
     p.add_argument("--passes", type=positive_int, default=1)
-    p.add_argument("--repro-timeout", type=float, default=60)
+    p.add_argument("--repro-timeout", type=positive_seconds, default=60)
     p.add_argument("--group", choices=["function", "file"], default="function",
                    help="one reviewer and verifier session for each function (default), or for the functions of each file. "
                         "The file form costs less and found fewer bugs in our test")
@@ -121,7 +132,7 @@ def add_change(p: argparse.ArgumentParser) -> None:
     p.add_argument("--changed", metavar="A..B", required=True, help="the change; B must be the commit of the audit")
     p.add_argument("--model", help=f"the model of the change reviewer (default sonnet on claude-code): {MODEL_HELP}")
     p.add_argument("--passes", type=positive_int, default=1)
-    p.add_argument("--repro-timeout", type=float, default=60)
+    p.add_argument("--repro-timeout", type=positive_seconds, default=60)
     add_max_promises(p)
 
 
@@ -175,7 +186,7 @@ def add_waive(p: argparse.ArgumentParser) -> None:
 
 def add_gate(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ref", help="the commit to check, for example the release candidate")
-    p.add_argument("--repro-timeout", type=float, default=60)
+    p.add_argument("--repro-timeout", type=positive_seconds, default=60)
 
 
 def build_parser() -> Parser:

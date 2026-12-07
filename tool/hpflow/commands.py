@@ -188,7 +188,8 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
         # The import root goes on sys.path of each repro, so it must be a folder.
         raise UsageError(f"--import-root takes a folder, and {import_root} is a file")
     if paths:
-        paths = [repo_path(p, "--paths") for p in paths]
+        # One entry for each path, in the order of the option: `pkg` and `pkg/` are one path.
+        paths = list(dict.fromkeys(repo_path(p, "--paths") for p in paths))
         if "" in paths:
             raise UsageError("--paths takes folders and files of the repository, not the repository root")
         missing = [p for p in paths if not present(p)]
