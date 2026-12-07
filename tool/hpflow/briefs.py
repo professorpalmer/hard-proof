@@ -1,4 +1,5 @@
-"""The briefs of the workers. The texts come from the study scripts in `hard-proof/v2`."""
+"""The briefs of the workers. The texts come from the study scripts in `hard-proof/v2`, except the texts of the
+change review (`CHANGE`)."""
 from __future__ import annotations
 
 # The rule for a repro file. Each brief that asks for a repro has this text.
@@ -32,6 +33,71 @@ PER_FUNCTION = 4
 REVIEW_ARM = {"plain": "You have no shell in this task. Read the code.\n\n",
               "shell": "You have a shell. You can run Python on the project to check a finding, for example `cd project && python3 -c \"...\"`.\n\n"}
 REVIEW_CHECK = "python3 -c \"import json;d=json.load(open('findings.json'));assert isinstance(d,list) and len(d)<=5\""
+
+# The rule for a repro of the change review. Such a repro can go through an entry point of the product.
+CHANGE_RUN_FILE = ("a file `finding_<n>.py` that defines `run()` with no arguments. `run()` shows the wrong result and returns a short string (use `repr`). The folder `{root}` is the first entry of `sys.path`, so `import {top}` works, and the current folder is the root of the source. `run()` can call the function, a caller of it, or a command of the product (start it with `subprocess` and `sys.executable`, and give the child `PYTHONPATH=sys.path[0]`, so that the same `run()` works on each copy of the source). Build all state inside a `tempfile.TemporaryDirectory()`: set `HOME` and each path variable of the product to a place in it. No network. `run()` can start a child process and wait some seconds for it. It must end each process that it started before it returns, it must return in less than {seconds} seconds, and it must give the same string each time on the same source. Write the string so that it changes when the fault is fixed, for example `'child alive after the stop: True'`. If the result is an exception, catch it and return its class name.")
+
+CHANGE_HEAD = "The folder `project/` has the Python source of a tool after a change. The folder `base/` has the same source before the change. The file `change.diff` is the change (it can be large: read it in parts)."
+
+CHANGE_RULES = "Only report a problem that a run showed you. Do not report style, speed, a missing feature, or a risk that needs a later change to matter."
+
+CHANGE_FINDINGS = """- `findings.json`: a JSON list, the most certain finding first, at most {limit} entries. Each entry: {{"n": 1, "file": "the Python file of `project/` where the fix belongs, as a path below `project/`, not a test file", "function": "the function of that file where the fix belongs, exactly as its `def` names it (`Class.method` for a method)", "claim": "what is wrong, in one or two sentences", "reached": "how normal use of the product gets to the wrong result: the command that a user runs, or the caller in the product as `path:line`. For a signal, a timeout or a stop, name the code of the product that sends it as `path:line`, or the tool around the product that sends it", "expected": "the result that a correct product gives for the run of the repro", "confidence": "high | medium"}}. An empty list when you find no problem. A later reader takes a finding as real only when normal use reaches it, so check `reached` in the source before you write it.
+- For each finding `n`, """ + CHANGE_RUN_FILE + """
+
+You have a shell. You can run Python on the two copies, for example `cd project && python3 -c "..."` and `cd base && python3 -c "..."`.
+
+Do not change `project/` or `base/`. End with VERDICT: PASS when the report is written."""
+
+# The first session of the change review: the statements of the change, and the behavior that the change lost.
+CHANGE = CHANGE_HEAD + """ Please review the change as a whole.
+
+A second review reads each changed function alone. Your work is what that review cannot see: a behavior that the product had before the change and does not have now.
+
+Do these steps:
+1. Write `promises.json`: each statement that the change makes about the behavior of the product. Read the changelog, the documentation, the docstrings, the comments and the names of the new tests in `change.diff`. Each entry: {{"p": 1, "promise": "one sentence, as the change says it, that a reader can check with no other text", "from": "path:line"}}. A sentence such as "X does not change" or "Y always stays Z" is a statement of this kind. Give one entry for each statement, at most {promises} entries, the statements about what a user sees first. A later step tries to break each statement, so do not try that here.
+2. For each changed function, find what the old code did that the change does not name: what it gave back, what it left on the disk, which processes it started, and how those processes end when the product gets a signal, a timeout or an error. Run the same check on `base/` and on `project/`. A behavior that the old source had, that the new source does not have, and that the change does not name is a regression.
+
+""" + CHANGE_RULES + """ If you find no regression, report none.
+
+Write your report into the current folder:
+- `promises.json`, from step 1.
+""" + CHANGE_FINDINGS
+
+# One later session of the change review for each statement of `promises.json`.
+PROMISE = CHANGE_HEAD + """
+
+The change makes this statement about the product (it is from `{origin}`, and `promise.json` has the same text):
+
+> {promise}
+
+Please try to break this one statement with a run on `project/`.
+
+How to work:
+- Use the product as a user does: its commands and its public functions, with the state that an older release left on the disk. Build such state in a temporary folder.
+- Find the code that the change did not touch and that reads what the changed code writes: the same files, the same records, the same processes. Run that code after the changed code. A statement often breaks there, and a review of the changed functions alone cannot see it.
+- When the statement says that a thing does not change, or always stays as it is: get that thing from the product one time before the changed code runs and one time after it, with the same inputs, and compare the two. The values that the changed code writes are not the evidence. The evidence is the result of the code that reads them.
+- Try the edges of the statement: no state, the state of an old release, two entries for one thing, an option that the statement does not name.
+
+""" + CHANGE_RULES + """ If the statement holds in each run, report none.
+
+Write your report into the current folder:
+""" + CHANGE_FINDINGS
+
+# The most findings of one session of the change review, and the most statements that the review tries.
+CHANGE_LIMIT = 5
+PROMISE_LIMIT = 3
+PROMISES = 12
+CHANGE_CHECK = ("python3 -c \"import json;d=json.load(open('findings.json'));p=json.load(open('promises.json'));"
+                "assert isinstance(d,list) and isinstance(p,list);"
+                "assert all(isinstance(x,dict) and x.get('promise') for x in p);"
+                "assert all(isinstance(x,dict) and x.get('file') and x.get('function') for x in d)\"")
+PROMISE_CHECK = ("python3 -c \"import json;d=json.load(open('findings.json'));assert isinstance(d,list);"
+                 "assert all(isinstance(x,dict) and x.get('file') and x.get('function') for x in d)\"")
+# The line that the head of a verify brief gets when a claim of the group comes from the change review.
+VERIFY_CHANGE_NOTE = (" A claim with `from_the_change_review` comes from a review of the whole change: its `run()` can start a "
+                      "command of the product in place of a call of the function, `result_before_the_change` is what the "
+                      "same `run()` gives on the source before the change (absent when it did not run there), and "
+                      "`reached_as_the_review_says` is the way from normal use that the review names: check it in the source.")
 
 IMPORT = """The folder `project/` has the Python source of a tool. A reviewer outside this audit made {n} claims about one function: `{function}` in `project/{file}`. The file `outside_claims.json` lists the claims. A claim can be wrong, and a claim can be about something that is not a wrong result.
 

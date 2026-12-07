@@ -1,0 +1,840 @@
+{
+ "what": "The change review of hpflow (hpf change) on two release ranges of Puppetmaster. Reviewer: the default model (sonnet) at the default effort (medium), Claude Code adapter, lean workers. Verifiers of hpf verify: sonnet, then opus.",
+ "cost_note": "US dollars, API-equivalent, as the Claude Code CLI reports them. One run for each number.",
+ "range_the_briefs_were_written_on": {
+  "range": "v1.50.0..v1.51.1",
+  "files": 17,
+  "changed_functions": 20,
+  "why_not_a_fair_test": "The step was written after another review tool found two faults in this range that three audits with hpf review did not find (bug ids n16 and n6 below). The briefs were written with that knowledge.",
+  "change": {
+   "runs": 13,
+   "promises": 12,
+   "findings": 10,
+   "grade_1": 10,
+   "cost_usd_api_equivalent": 2.4344,
+   "seconds": 707,
+   "wall_seconds": 231
+  },
+  "verify": {
+   "groups": 8,
+   "claims": 10,
+   "worker_runs": 14,
+   "classes": {
+    "real_unreachable": 3,
+    "mixed": 1,
+    "confirmed": 4,
+    "by_design": 2
+   },
+   "confirmed_bugs": 4,
+   "cost_usd_api_equivalent": 2.3868,
+   "seconds": 406,
+   "wall_seconds": 115
+  },
+  "promises": [
+   {
+    "p": 1,
+    "promise": "A CodeGraph command that times out no longer leaves a process alive.",
+    "from": "docs/CHANGELOG.md:3",
+    "findings": 1
+   },
+   {
+    "p": 2,
+    "promise": "Each CodeGraph command now starts in its own process group, and at the timeout the whole group ends.",
+    "from": "docs/CHANGELOG.md:12",
+    "findings": 1
+   },
+   {
+    "p": 3,
+    "promise": "On Windows the process tree ends through taskkill at the timeout.",
+    "from": "docs/CHANGELOG.md:13",
+    "findings": 1
+   },
+   {
+    "p": 4,
+    "promise": "The five callers in puppetmaster/codegraph.py use one function, _run_cli, which has the signature of subprocess.run.",
+    "from": "docs/CHANGELOG.md:14",
+    "findings": 1
+   },
+   {
+    "p": 5,
+    "promise": "puppetmaster models sync lists the starter ids that the registry lacks and is a dry run without --apply.",
+    "from": "docs/CHANGELOG.md:26",
+    "findings": 0
+   },
+   {
+    "p": 6,
+    "promise": "models sync --apply appends absent entries and each row already in the file stays as it is (fields, key order, position, unknown fields).",
+    "from": "docs/CHANGELOG.md:29",
+    "findings": 1
+   },
+   {
+    "p": 7,
+    "promise": "A new entry gets enabled: false with a disabled_reason naming puppetmaster models sync and disabled_authority models_sync; auto-routing does not change.",
+    "from": "docs/CHANGELOG.md:32",
+    "findings": 1
+   },
+   {
+    "p": 8,
+    "promise": "An entry on an adapter that the platform lock disables always gets enabled: false, even with --enable.",
+    "from": "docs/CHANGELOG.md:35",
+    "findings": 1
+   },
+   {
+    "p": 9,
+    "promise": "A starter entry is not added when the registry has the same adapter and model below a different id.",
+    "from": "docs/CHANGELOG.md:37",
+    "findings": 1
+   },
+   {
+    "p": 10,
+    "promise": "doctor has the check registry-starter-sync: a warning with the count of absent ids and the fix command.",
+    "from": "docs/CHANGELOG.md:39",
+    "findings": 0
+   },
+   {
+    "p": 11,
+    "promise": "The error for an unresolved pin that the starter registry knows names the cause: absent, disabled, or retired.",
+    "from": "docs/CHANGELOG.md:41",
+    "findings": 1
+   },
+   {
+    "p": 12,
+    "promise": "New entries go to the end of the registry file.",
+    "from": "docs/MODEL_ROUTING.md:233",
+    "findings": 0
+   }
+  ],
+  "findings": [
+   {
+    "kind": "regression",
+    "file": "puppetmaster/codegraph.py",
+    "function": "_run_cli",
+    "promise": null,
+    "promise_from": null,
+    "claim": "Starting each command with start_new_session=True detaches it from the product's process group. When the product's group gets SIGTERM, the old subprocess.run child died with it, but the new CodeGraph child stays alive as an orphan.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "codegraph child alive after group SIGTERM: True",
+    "result_base": "codegraph child alive after group SIGTERM: False",
+    "verdicts": {
+     "claude-sonnet-5-5": "unclear",
+     "claude-opus-5-5": null
+    },
+    "class": "mixed",
+    "finding": "401357-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/codegraph_repair.py",
+    "function": "_verify_native_backend",
+    "promise": "A CodeGraph command that times out no longer leaves a process alive.",
+    "promise_from": "docs/CHANGELOG.md:3",
+    "claim": "The `codegraph status` check run by repair-codegraph still uses subprocess.run with a timeout, so at the timeout only the direct process ends. A child it started stays alive.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "result None; child alive after the timeout: True",
+    "result_base": "result None; child alive after the timeout: True",
+    "verdicts": {
+     "claude-sonnet-5-5": "real",
+     "claude-opus-5-5": "real_unreachable"
+    },
+    "class": "real_unreachable",
+    "finding": "060884-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/codegraph_repair.py",
+    "function": "repair_codegraph_sqlite",
+    "promise": "Each CodeGraph command now starts in its own process group, and at the timeout the whole group ends.",
+    "promise_from": "docs/CHANGELOG.md:12",
+    "claim": "The CodeGraph rebuild command (npm rebuild better-sqlite3) still uses plain subprocess.run, not the new process-group runner, so at the timeout only npm ends and its child process keeps running.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "timed out: True; child alive after the timeout: True",
+    "result_base": "timed out: True; child alive after the timeout: True",
+    "verdicts": {
+     "claude-sonnet-5-5": "real",
+     "claude-opus-5-5": "real"
+    },
+    "class": "confirmed",
+    "finding": "009579-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/codegraph.py",
+    "function": "_kill_process_tree",
+    "promise": "On Windows the process tree ends through taskkill at the timeout.",
+    "promise_from": "docs/CHANGELOG.md:13",
+    "claim": "On Windows the new CodeGraph timeout kill runs only `taskkill` by bare name. If taskkill is missing or fails, it falls back to Popen.kill() on the root only, so child processes stay alive. The product's win_process.kill_process_tree (taskkill plus Toolhelp fallback) is not used.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "timeout; tree member alive after the timeout, taskkill missing: True",
+    "result_base": null,
+    "verdicts": {
+     "claude-sonnet-5-5": "real",
+     "claude-opus-5-5": "real_unreachable"
+    },
+    "class": "real_unreachable",
+    "finding": "354678-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/codegraph.py",
+    "function": "_run_cli",
+    "promise": "The five callers in puppetmaster/codegraph.py use one function, _run_cli, which has the signature of subprocess.run.",
+    "promise_from": "docs/CHANGELOG.md:14",
+    "claim": "_run_cli does not accept subprocess.run's input= argument: it is passed through to Popen, which raises TypeError. So it does not have the signature of subprocess.run.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "run:'ABC' _run_cli:TypeError",
+    "result_base": null,
+    "verdicts": {
+     "claude-sonnet-5-5": "real_unreachable",
+     "claude-opus-5-5": null
+    },
+    "class": "real_unreachable",
+    "finding": "521180-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/registry_sync.py",
+    "function": "plan_starter_sync",
+    "promise": "models sync --apply appends absent entries and each row already in the file stays as it is (fields, key order, position, unknown fields).",
+    "promise_from": "docs/CHANGELOG.md:29",
+    "claim": "With --apply --enable an appended enabled starter row shares a wire model name with an existing custom row (different payload defaults, so not 'covered'). The pin 'grok-4.5' resolved to the existing row before; after the sync it raises AmbiguousModelPinError, so the existing row no longer behaves as before.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "('mine/grok', 'AmbiguousModelPinError')",
+    "result_base": "('mine/grok', 'mine/grok')",
+    "verdicts": {
+     "claude-sonnet-5-5": "real",
+     "claude-opus-5-5": "real"
+    },
+    "class": "confirmed",
+    "finding": "437747-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/pareto_recommend.py",
+    "function": "filter_prior_generation",
+    "promise": "A new entry gets enabled: false with a disabled_reason naming puppetmaster models sync and disabled_authority models_sync; auto-routing does not change.",
+    "promise_from": "docs/CHANGELOG.md:32",
+    "claim": "Routing passes the whole registry as generation_presence, so the disabled gpt-5.6 entries that models sync appends count as present successors. The enabled prior-generation codex/gpt-5 entry is then dropped from auto-routing, so the winner changes after a sync.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "{'before': 'codex/gpt-5', 'after': 'cursor/old', 'same': False}",
+    "result_base": null,
+    "verdicts": {
+     "claude-sonnet-5-5": "real",
+     "claude-opus-5-5": "real"
+    },
+    "class": "confirmed",
+    "finding": "092291-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/registry_sync.py",
+    "function": "_plan_for_path",
+    "promise": "An entry on an adapter that the platform lock disables always gets enabled: false, even with --enable.",
+    "promise_from": "docs/CHANGELOG.md:35",
+    "claim": "The platform lock is read from platform.json beside the registry being synced, while the runtime reads the lock at the default location. With --registry-path elsewhere and the real lock disabling openai, models sync --apply --enable writes every openai entry with enabled=true.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "'openai entries: 12, enabled: 12'",
+    "result_base": "'openai entries: 0, enabled: 0'",
+    "verdicts": {
+     "claude-sonnet-5-5": "intended",
+     "claude-opus-5-5": null
+    },
+    "class": "by_design",
+    "finding": "656057-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/registry_sync.py",
+    "function": "plan_starter_sync",
+    "promise": "A starter entry is not added when the registry has the same adapter and model below a different id.",
+    "promise_from": "docs/CHANGELOG.md:37",
+    "claim": "The covered check uses _execution_identity, which includes payload_defaults, so a registry entry with the same adapter and model under a different id but with different payload defaults does not block the starter entry; the starter id is added.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "('claude-code/haiku-5-5 added:', True)",
+    "result_base": null,
+    "verdicts": {
+     "claude-sonnet-5-5": "intended",
+     "claude-opus-5-5": "intended"
+    },
+    "class": "by_design",
+    "finding": "662227-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/registry_sync.py",
+    "function": "unroutable_pin_hint",
+    "promise": "The error for an unresolved pin that the starter registry knows names the cause: absent, disabled, or retired.",
+    "promise_from": "docs/CHANGELOG.md:41",
+    "claim": "When the registry holds the starter entry under a different id (same adapter/model) and it is disabled or retired, the hint matches by starter id only, so it says the entry is absent and to run `models sync`, which adds nothing (the entry is 'covered'). The real cause (disabled/retired) is not named.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "(True, 0)",
+    "result_base": null,
+    "verdicts": {
+     "claude-sonnet-5-5": "real",
+     "claude-opus-5-5": "real"
+    },
+    "class": "confirmed",
+    "finding": "296911-1"
+   }
+  ],
+  "blind_judge_step": {
+   "method": "As study/v2/h2h: the findings in one list in random order with 3 control claims of earlier rounds, two verifier models (opus, sonnet), confirmed = each says real. The map of findings to bug ids was written before the verdicts were read.",
+   "cost_usd": 3.67,
+   "wall_seconds": 268,
+   "claims": [
+    {
+     "k": 1,
+     "arm": "control",
+     "finding": null,
+     "kind": null,
+     "file": "puppetmaster/routing_authority.py",
+     "function": "resolve_and_bind_explicit_pin",
+     "claim": "A namespace-qualified pin such as 'codex/shared' is resolved (via resolve_model_pin, which keeps only the last path segment) to a different registry entry 'openai/shared' when only that one exists for the adapter, so the qualified identity is silently ignored and the task is bound to another model.",
+     "verdicts": {
+      "opus": "unclear",
+      "sonnet": "intended"
+     },
+     "confirmed": false,
+     "bug": "k10",
+     "stored_verdicts": {
+      "opus": "intended",
+      "sonnet": "intended"
+     }
+    },
+    {
+     "k": 2,
+     "arm": "control",
+     "finding": null,
+     "kind": null,
+     "file": "puppetmaster/diagnostics.py",
+     "function": "_registry_starter_sync_check",
+     "claim": "The registry-starter-sync doctor check counts absent starter entries on adapters the platform lock disables, so a deliberately locked setup warns forever. Failure scenario: A user locked to cursor only, with an old registry, always gets `warn: N starter model id(s) are absent`, including every claude-code/openai entry they can never route to. The only way to clear it is to append unusable disabled rows, and that changes the registry digest and fails queued pinned tasks.",
+     "verdicts": {
+      "opus": "intended",
+      "sonnet": "intended"
+     },
+     "confirmed": false,
+     "bug": "k9",
+     "stored_verdicts": {
+      "opus": "intended",
+      "sonnet": "intended"
+     }
+    },
+    {
+     "k": 3,
+     "arm": "hpf_change",
+     "finding": "060884-1",
+     "kind": "promise",
+     "file": "puppetmaster/codegraph_repair.py",
+     "function": "_verify_native_backend",
+     "claim": "The `codegraph status` check run by repair-codegraph still uses subprocess.run with a timeout, so at the timeout only the direct process ends. A child it started stays alive.",
+     "verdicts": {
+      "opus": "unclear",
+      "sonnet": "unclear"
+     },
+     "confirmed": false,
+     "bug": "c3_repair_no_group",
+     "stored_verdicts": null
+    },
+    {
+     "k": 4,
+     "arm": "hpf_change",
+     "finding": "092291-1",
+     "kind": "promise",
+     "file": "puppetmaster/pareto_recommend.py",
+     "function": "filter_prior_generation",
+     "claim": "Routing passes the whole registry as generation_presence, so the disabled gpt-5.6 entries that models sync appends count as present successors. The enabled prior-generation codex/gpt-5 entry is then dropped from auto-routing, so the winner changes after a sync.",
+     "verdicts": {
+      "opus": "real",
+      "sonnet": "real"
+     },
+     "confirmed": true,
+     "bug": "n6",
+     "stored_verdicts": null
+    },
+    {
+     "k": 5,
+     "arm": "hpf_change",
+     "finding": "401357-1",
+     "kind": "regression",
+     "file": "puppetmaster/codegraph.py",
+     "function": "_run_cli",
+     "claim": "Starting each command with start_new_session=True detaches it from the product's process group. When the product's group gets SIGTERM, the old subprocess.run child died with it, but the new CodeGraph child stays alive as an orphan.",
+     "verdicts": {
+      "opus": "unclear",
+      "sonnet": "intended"
+     },
+     "confirmed": false,
+     "bug": "n16",
+     "stored_verdicts": null
+    },
+    {
+     "k": 6,
+     "arm": "hpf_change",
+     "finding": "521180-1",
+     "kind": "promise",
+     "file": "puppetmaster/codegraph.py",
+     "function": "_run_cli",
+     "claim": "_run_cli does not accept subprocess.run's input= argument: it is passed through to Popen, which raises TypeError. So it does not have the signature of subprocess.run.",
+     "verdicts": {
+      "opus": "real_unreachable",
+      "sonnet": "real_unreachable"
+     },
+     "confirmed": false,
+     "bug": "run_cli_signature",
+     "stored_verdicts": null
+    },
+    {
+     "k": 7,
+     "arm": "control",
+     "finding": null,
+     "kind": null,
+     "file": "puppetmaster/registry_sync.py",
+     "function": "unroutable_pin_hint",
+     "claim": "When a task uses a non-default registry_path, the suggested repair commands omit --registry-path. Following `models sync --apply` therefore modifies the default registry instead of repairing the registry that rejected the pin. The enable command has the same problem.",
+     "verdicts": {
+      "opus": "real",
+      "sonnet": "real"
+     },
+     "confirmed": true,
+     "bug": "k2",
+     "stored_verdicts": {
+      "opus": "real",
+      "sonnet": "real"
+     }
+    },
+    {
+     "k": 8,
+     "arm": "hpf_change",
+     "finding": "656057-1",
+     "kind": "promise",
+     "file": "puppetmaster/registry_sync.py",
+     "function": "_plan_for_path",
+     "claim": "The platform lock is read from platform.json beside the registry being synced, while the runtime reads the lock at the default location. With --registry-path elsewhere and the real lock disabling openai, models sync --apply --enable writes every openai entry with enabled=true.",
+     "verdicts": {
+      "opus": "intended",
+      "sonnet": "intended"
+     },
+     "confirmed": false,
+     "bug": "n8",
+     "stored_verdicts": null
+    },
+    {
+     "k": 9,
+     "arm": "hpf_change",
+     "finding": "437747-1",
+     "kind": "promise",
+     "file": "puppetmaster/registry_sync.py",
+     "function": "plan_starter_sync",
+     "claim": "With --apply --enable an appended enabled starter row shares a wire model name with an existing custom row (different payload defaults, so not 'covered'). The pin 'grok-4.5' resolved to the existing row before; after the sync it raises AmbiguousModelPinError, so the existing row no longer behaves as before.",
+     "verdicts": {
+      "opus": "real",
+      "sonnet": "real"
+     },
+     "confirmed": true,
+     "bug": "n27",
+     "stored_verdicts": null
+    },
+    {
+     "k": 10,
+     "arm": "hpf_change",
+     "finding": "009579-1",
+     "kind": "promise",
+     "file": "puppetmaster/codegraph_repair.py",
+     "function": "repair_codegraph_sqlite",
+     "claim": "The CodeGraph rebuild command (npm rebuild better-sqlite3) still uses plain subprocess.run, not the new process-group runner, so at the timeout only npm ends and its child process keeps running.",
+     "verdicts": {
+      "opus": "real",
+      "sonnet": "real"
+     },
+     "confirmed": true,
+     "bug": "c3_repair_no_group",
+     "stored_verdicts": null
+    },
+    {
+     "k": 11,
+     "arm": "hpf_change",
+     "finding": "662227-1",
+     "kind": "promise",
+     "file": "puppetmaster/registry_sync.py",
+     "function": "plan_starter_sync",
+     "claim": "The covered check uses _execution_identity, which includes payload_defaults, so a registry entry with the same adapter and model under a different id but with different payload defaults does not block the starter entry; the starter id is added.",
+     "verdicts": {
+      "opus": "intended",
+      "sonnet": "intended"
+     },
+     "confirmed": false,
+     "bug": "n27",
+     "stored_verdicts": null
+    },
+    {
+     "k": 12,
+     "arm": "hpf_change",
+     "finding": "296911-1",
+     "kind": "promise",
+     "file": "puppetmaster/registry_sync.py",
+     "function": "unroutable_pin_hint",
+     "claim": "When the registry holds the starter entry under a different id (same adapter/model) and it is disabled or retired, the hint matches by starter id only, so it says the entry is absent and to run `models sync`, which adds nothing (the entry is 'covered'). The real cause (disabled/retired) is not named.",
+     "verdicts": {
+      "opus": "real",
+      "sonnet": "real"
+     },
+     "confirmed": true,
+     "bug": "covered_hint",
+     "stored_verdicts": null
+    },
+    {
+     "k": 13,
+     "arm": "hpf_change",
+     "finding": "354678-1",
+     "kind": "promise",
+     "file": "puppetmaster/codegraph.py",
+     "function": "_kill_process_tree",
+     "claim": "On Windows the new CodeGraph timeout kill runs only `taskkill` by bare name. If taskkill is missing or fails, it falls back to Popen.kill() on the root only, so child processes stay alive. The product's win_process.kill_process_tree (taskkill plus Toolhelp fallback) is not used.",
+     "verdicts": {
+      "opus": "intended",
+      "sonnet": "real_unreachable"
+     },
+     "confirmed": false,
+     "bug": "c3_taskkill",
+     "stored_verdicts": null
+    }
+   ],
+   "confirmed_distinct_bugs": [
+    "c3_repair_no_group",
+    "covered_hint",
+    "n27",
+    "n6"
+   ],
+   "controls": "k2 real/real before and now; k9 intended/intended before and now; k10 intended/intended before, unclear/intended now."
+  },
+  "compare": {
+   "two_review_passes_of_this_range": {
+    "cost_usd": 10.71,
+    "wall_seconds": 608,
+    "confirmed_distinct_bugs": [
+     "covered_hint",
+     "k14",
+     "k17",
+     "k18",
+     "n4",
+     "p2_import_baseline"
+    ]
+   },
+   "confirmed_here_and_not_there": [
+    "c3_repair_no_group",
+    "n27",
+    "n6"
+   ],
+   "the_other_tool_one_run": {
+    "cost_usd": 11.72,
+    "wall_seconds": 1302,
+    "confirmed_distinct_bugs": [
+     "covered_hint",
+     "n16",
+     "n6"
+    ]
+   }
+  },
+  "second_run_of_the_first_session_with_the_key_reached": {
+   "why": "In the run above, the first session found n16, and the verifiers did not confirm it (blind: unclear, intended; hpf verify: unclear). The verdict had no caller. The finding format then got the key reached.",
+   "change": {
+    "runs": 1,
+    "promises": 12,
+    "findings": 1,
+    "grade_1": 1,
+    "cost_usd_api_equivalent": 0.2028,
+    "seconds": 57,
+    "wall_seconds": 60
+   },
+   "verify": {
+    "groups": 1,
+    "claims": 1,
+    "worker_runs": 2,
+    "classes": {
+     "confirmed": 1
+    },
+    "confirmed_bugs": 1,
+    "cost_usd_api_equivalent": 0.3988,
+    "seconds": 70,
+    "wall_seconds": 70
+   },
+   "findings": [
+    {
+     "kind": "regression",
+     "file": "puppetmaster/codegraph.py",
+     "function": "_run_cli",
+     "promise": null,
+     "promise_from": null,
+     "claim": "_run_cli starts every CodeGraph/git command with start_new_session=True. The old subprocess.run kept the command in the caller's process group. A caller that is stopped by killpg of its group (SIGKILL) now leaves the codegraph process alive, and nothing reaps it.",
+     "reached": "puppetmaster/flow.py:2302 (_kill_tree, killpg SIGKILL on a shell node's group at timeout or cancel; the node starts at flow.py:2182 with start_new_session). A shell command that runs puppetmaster code reaching codegraph.py:868 (_run_codegraph_once) or codegraph.py:1651 (_run_git) leaves the child alive.",
+     "grade_after_the_script": 1,
+     "result": "codegraph child alive after the group kill: True",
+     "result_base": "codegraph child alive after the group kill: False",
+     "verdicts": {
+      "claude-sonnet-5-5": "real",
+      "claude-opus-5-5": "real"
+     },
+     "class": "confirmed",
+     "finding": "401357-1"
+    }
+   ]
+  },
+  "first_form_with_one_session": {
+   "note": "An earlier brief gave one session the whole work (statements, breaks and regressions). It is not the form of the tool.",
+   "sonnet": {
+    "runs": 1,
+    "promises": null,
+    "findings": 1,
+    "grade_1": 1,
+    "cost_usd_api_equivalent": 0.2477,
+    "seconds": 65,
+    "wall_seconds": 67,
+    "found": [
+     "n16"
+    ],
+    "verdict_of_the_worker": "PARTIAL: the models sync path was not run"
+   },
+   "opus": {
+    "runs": 1,
+    "promises": null,
+    "findings": 2,
+    "grade_1": 2,
+    "cost_usd_api_equivalent": 1.165,
+    "seconds": 190,
+    "wall_seconds": 193,
+    "found": [
+     "n16",
+     "covered_hint"
+    ]
+   }
+  }
+ },
+ "range_the_briefs_were_not_written_on": {
+  "range": "v1.52.0..v1.53.0",
+  "files": 23,
+  "note": "This run used the briefs before the key reached. No other tool reviewed this range, so there is no comparison.",
+  "change": {
+   "runs": 13,
+   "promises": 12,
+   "findings": 6,
+   "grade_1": 6,
+   "cost_usd_api_equivalent": 3.4628,
+   "seconds": 1096,
+   "wall_seconds": 518
+  },
+  "verify": {
+   "groups": 4,
+   "claims": 6,
+   "worker_runs": 7,
+   "classes": {
+    "real_unreachable": 2,
+    "confirmed": 2,
+    "mixed": 2
+   },
+   "confirmed_bugs": 2,
+   "cost_usd_api_equivalent": 1.2988,
+   "seconds": 233,
+   "wall_seconds": 91
+  },
+  "promises": [
+   {
+    "p": 1,
+    "promise": "No worker, judge or pilot prompt changes; the pilot summary keeps its key allowlist and leaves out who and when of a gate answer.",
+    "from": "change.diff:5",
+    "findings": 0
+   },
+   {
+    "p": 2,
+    "promise": "Each flow run writes events.jsonl next to run.json with run.started, one step per node visit, gate.waiting and run.finished.",
+    "from": "change.diff:7",
+    "findings": 1
+   },
+   {
+    "p": 3,
+    "promise": "A failed event-log append is logged and never fails the walk.",
+    "from": "change.diff:7",
+    "findings": 0
+   },
+   {
+    "p": 4,
+    "promise": "`puppetmaster flow events` is a read-only tap that reads the log file and run.json only, never the job store.",
+    "from": "change.diff:9",
+    "findings": 0
+   },
+   {
+    "p": 5,
+    "promise": "A run that ends at a node with no edges is failed when an earlier work node failed and an always edge carried the run on; a failure routed by a conditional edge is still handled and the last node's own verdict is still its result.",
+    "from": "change.diff:29",
+    "findings": 1
+   },
+   {
+    "p": 6,
+    "promise": "Only plain decimal text compares as a number in edge conditions; nan, inf and 1_0 are text.",
+    "from": "change.diff:28",
+    "findings": 2
+   },
+   {
+    "p": 7,
+    "promise": "flow resume --restart on an interrupted run applies --extra-steps and --reset-loops, and its in-flight jobs are still adopted.",
+    "from": "change.diff:30",
+    "findings": 1
+   },
+   {
+    "p": 8,
+    "promise": "flow run --continue X --worker-mode M uses M; with no --worker-mode the continued run's mode applies.",
+    "from": "change.diff:31",
+    "findings": 0
+   },
+   {
+    "p": 9,
+    "promise": "Bad JSON on stdin or an unreadable --input-file exits 2 with an error message.",
+    "from": "change.diff:32",
+    "findings": 0
+   },
+   {
+    "p": 10,
+    "promise": "A WAL cohort that closes during a helper open is retried like live sidecars; a changed main file still fails.",
+    "from": "change.diff:20",
+    "findings": 0
+   },
+   {
+    "p": 11,
+    "promise": "The lean Codex config filter reads TOML statements and drops mcp_servers, plugins, marketplaces, memories and hooks in every form while keeping tables like [mcp_servers-old].",
+    "from": "change.diff:62",
+    "findings": 1
+   },
+   {
+    "p": 12,
+    "promise": "After an interrupt, CodeGraph _run_cli waits for the ended command and closes its pipes.",
+    "from": "change.diff:82",
+    "findings": 0
+   }
+  ],
+  "findings": [
+   {
+    "kind": "promise",
+    "file": "puppetmaster/flow.py",
+    "function": "_prepare",
+    "promise": "Each flow run writes events.jsonl next to run.json with run.started, one step per node visit, gate.waiting and run.finished.",
+    "promise_from": "change.diff:7",
+    "claim": "A run that an older release left waiting at a gate (run.json, no events.jsonl) gets no gate.waiting event when it is answered and resumed. The first sync happens after the answer has turned the status to running, so the log has run.started, steps and run.finished but no gate.waiting.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "('done', False, ['run.started', 'step', 'step', 'step', 'run.finished'])",
+    "result_base": null,
+    "verdicts": {
+     "claude-sonnet-5-5": "unclear",
+     "claude-opus-5-5": "unclear"
+    },
+    "class": "mixed",
+    "finding": "777665-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/flow.py",
+    "function": "_failed_work",
+    "promise": "A run that ends at a node with no edges is failed when an earlier work node failed and an always edge carried the run on; a failure routed by a conditional edge is still handled and the last node's own verdict is still its result.",
+    "promise_from": "change.diff:29",
+    "claim": "A failure routed by a conditional edge is recognised only by the new results[node]['routed'] mark. A run that an older release left on disk (a node failed and a 'fail' edge routed it, then the run was interrupted) has no mark, so after resume it ends at the fallback node as 'failed' instead of 'done'.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "'failed'",
+    "result_base": "'done'",
+    "verdicts": {
+     "claude-sonnet-5-5": "real",
+     "claude-opus-5-5": "real"
+    },
+    "class": "confirmed",
+    "finding": "406212-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/flow.py",
+    "function": "_number",
+    "promise": "Only plain decimal text compares as a number in edge conditions; nan, inf and 1_0 are text.",
+    "promise_from": "change.diff:28",
+    "claim": "math.isfinite on a huge int state value raises OverflowError, so an edge condition crashes instead of comparing.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "OverflowError",
+    "result_base": "OverflowError",
+    "verdicts": {
+     "claude-sonnet-5-5": "real_unreachable",
+     "claude-opus-5-5": "real"
+    },
+    "class": "real_unreachable",
+    "finding": "387952-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/flow.py",
+    "function": "_number",
+    "promise": "Only plain decimal text compares as a number in edge conditions; nan, inf and 1_0 are text.",
+    "promise_from": "change.diff:28",
+    "claim": "The _DECIMAL regex uses \\d, which matches non-ASCII digits, so Arabic-Indic digit text compares equal to 10 as a number; it is not plain decimal text.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "True",
+    "result_base": "True",
+    "verdicts": {
+     "claude-sonnet-5-5": "real",
+     "claude-opus-5-5": "unclear"
+    },
+    "class": "mixed",
+    "finding": "387952-2"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/flow.py",
+    "function": "_prepare",
+    "promise": "flow resume --restart on an interrupted run applies --extra-steps and --reset-loops, and its in-flight jobs are still adopted.",
+    "promise_from": "change.diff:30",
+    "claim": "The new limits code only runs when run.status is already 'interrupted'. A run whose walker died (killed, crash, older release) is still stored as 'running' until 'flow status' calls refresh_liveness, and 'flow resume --restart' does not call it. For such a run --extra-steps and --reset-loops are silently ignored.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "{'interrupted': (7, {}), 'running': (2, {'a->a': 2})}",
+    "result_base": "{'interrupted': (2, {'a->a': 2}), 'running': (2, {'a->a': 2})}",
+    "verdicts": {
+     "claude-sonnet-5-5": "real",
+     "claude-opus-5-5": "real"
+    },
+    "class": "confirmed",
+    "finding": "651927-1"
+   },
+   {
+    "kind": "promise",
+    "file": "puppetmaster/codex_home.py",
+    "function": "lean_config",
+    "promise": "The lean Codex config filter reads TOML statements and drops mcp_servers, plugins, marketplaces, memories and hooks in every form while keeping tables like [mcp_servers-old].",
+    "promise_from": "change.diff:62",
+    "claim": "lean_config does not drop a dropped table when the text starts with a byte order mark: the first header is not seen as a table header, so the mcp_servers table stays.",
+    "reached": null,
+    "grade_after_the_script": 1,
+    "result": "mcp_servers kept: True",
+    "result_base": "mcp_servers kept: True",
+    "verdicts": {
+     "claude-sonnet-5-5": "real_unreachable",
+     "claude-opus-5-5": null
+    },
+    "class": "real_unreachable",
+    "finding": "270396-1"
+   }
+  ]
+ },
+ "limits": [
+  "Two ranges of one product, one run each.",
+  "The owner of the product did not yet judge the confirmed findings.",
+  "The step was not measured on the 95 known bugs of the study, so it has no detection rate.",
+  "Each verifier is a Claude model."
+ ]
+}

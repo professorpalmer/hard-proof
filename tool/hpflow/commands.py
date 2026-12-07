@@ -369,13 +369,7 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
     candidates: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
     if changed:
-        if ".." not in changed or "..." in changed:
-            raise UsageError("--changed takes A..B")
-        a, b = changed.split("..", 1)
-        b = b or "HEAD"
-        for ref in (a, b):
-            if git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")[0] != 0:
-                raise UsageError(f"the ref {ref} is not a commit of {repo}")
+        a, b = range_refs(repo, changed)
         for f in changed_files(repo, a, b, audit["paths"]):
             path = f["new"] or f["old"]
             if not path or not path.endswith(".py") or not in_paths(path, audit["paths"]):
@@ -731,12 +725,208 @@ def cmd_import(ctx: Context, files: List[str], source: Optional[str], model: Opt
     return report
 
 
+# ---------------------------------------------------------------- change
+
+CHANGE_SOURCE = "hpf change"
+
+
+def range_refs(repo: Path, changed: str) -> Tuple[str, str]:
+    """The two refs of `A..B`. A usage error when the text is not such a range or a ref is not a commit."""
+    if ".." not in changed or "..." in changed:
+        raise UsageError("--changed takes A..B")
+    a, b = changed.split("..", 1)
+    b = b or "HEAD"
+    for ref in (a, b):
+        if git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")[0] != 0:
+            raise UsageError(f"the ref {ref} is not a commit of {repo}")
+    return a, b
+
+
+def commit_tree(ctx: Context, repo: Path, commit: str, paths: List[str], kind: str) -> Path:
+    """The folder `<out>/<kind>/<commit>` with the audited paths of a commit. A path that the commit does not
+    have is left out. The folder is written one time."""
+    tree = ctx.out / kind / commit[:12]
+    if tree.is_dir():
+        return tree
+    tree.mkdir(parents=True)
+    tarball = ctx.out / f"{kind}.tar"
+    there = [p for p in paths if git(repo, "cat-file", "-e", f"{commit}:{p}")[0] == 0]
+    code, detail = git(repo, "archive", "-o", str(tarball), commit, *there)
+    if code == 0:
+        code, detail = sh(["tar", "-x", "-f", str(tarball), "-C", str(tree)])
+    tarball.unlink(missing_ok=True)
+    if code != 0:
+        shutil.rmtree(tree, ignore_errors=True)
+        raise StepError(f"git archive failed: {detail[-300:]}")
+    return tree
+
+
+def change_grade(ctx: Context, base: Path, snippet: Path, kind: Any, python: str, repro_timeout: float,
+                 import_root: str) -> Dict[str, Any]:
+    """The script gate of one finding of the change review. No model call.
+
+    The repro of such a finding can start a command of the product, so it must give one result on two runs: the
+    later steps compare its result with this one. `result_base` is what the same repro gives on the source before
+    the change. A finding that says "regression" and has the same result there is not one."""
+    row = repro_grade(ctx, snippet, python, repro_timeout, import_root)
+    if row["grade"] == 0:
+        return row
+    again = run_snippet(ctx.src, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
+    if not again.get("ok") or again.get("result") != row["result"]:
+        second = again.get("result") if again.get("ok") else again.get("error")
+        return dict(row, grade=0, reason=f"the repro gives two results on one source: {row['result']!r:.150} and {second!r:.150}")
+    before = run_snippet(base, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
+    if before.get("ok"):
+        row["result_base"] = before["result"]
+        if kind == "regression" and before["result"] == row["result"]:
+            return dict(row, grade=0, reason="the finding says regression, and the repro gives the same result on the source before the change")
+    else:
+        row["base_error"] = f"{before.get('error')}: {before.get('message')}"
+    return row
+
+
+def cmd_change(ctx: Context, changed: str, model: Optional[str], repro_timeout: float, passes: int = 1,
+               max_promises: int = briefs.PROMISES) -> Dict[str, Any]:
+    """Review the change `A..B` as a whole. Each worker has the source before and after the change and the diff.
+
+    The first session lists what the change says about the product (`promises.json`) and looks for a behavior
+    that the change lost. Then one session for each statement tries to break it with a run. A finding with a
+    repro that runs is a finding of grade 1, and `verify` judges it like a finding of `review`."""
+    audit = ctx.audit()
+    import_root = audit.get("import_root") or ""
+    root = "project/" + (f"{import_root}/" if import_root else "")
+    repo = Path(audit["repo"])
+    a, b = range_refs(repo, changed)
+    commits = [git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")[1].strip() for ref in (a, b)]
+    if commits[1] != audit["commit"]:
+        raise UsageError(f"the audit is of {audit['commit'][:12]}, and {changed} ends at {commits[1][:12]}: "
+                         "the change review needs a range that ends at the commit of the audit")
+    python = ctx.python()
+    adapter, template = ctx.check_adapter()
+    mid = adapters.model_id(adapter, adapters.model_or_default(adapter, model, "sonnet", "--model"))
+    payload = adapters.payload(adapter, shell=True, lean=ctx.lean, effort=ctx.effort, agent_cmd=template)
+    key = adapter_key(adapter, template, ctx.effort)
+    ctx.keep_adapter()
+    code, diff = git(repo, "diff", "--no-color", "--no-ext-diff", "-M", commits[0], commits[1], "--", *audit["paths"])
+    if code != 0:
+        raise StepError(f"git diff failed: {diff[-300:]}")
+    stored = {"adapter": adapter, "model": mid, "changed": changed, "base": commits[0], "passes": passes,
+              "max_promises": max_promises}
+    if not diff.strip():
+        # No worker for a range that changed nothing in the audited paths.
+        write_json(ctx.out / "change.json", dict(stored, runs=[], promises=[], findings=[]))
+        report = {"command": "change", "ok": True, "runs": 0, "worker_runs": 0, "reused": 0, "promises": 0, "findings": 0,
+                  "grade_1": 0, "grade_0": [], "failed_runs": []}
+        report.update(adapter_report(ctx, adapter))
+        report.update(costs([]))
+        return report
+    base = commit_tree(ctx, repo, commits[0], audit["paths"], "base")
+    tops = sorted({top_of(p, import_root) for p in audit["paths"] if (ctx.src / p / "__init__.py").is_file()})
+    # The brief gives the bound of a repro below the timeout of the script gate: the gate runs repros side by side.
+    texts = {"root": root, "top": tops[0] if tops else "the package", "seconds": max(5, int(repro_timeout // 2))}
+
+    def worker(rid: str, task: str, files: List[str], check: str, promise: Optional[Dict[str, Any]], extra: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        r = ctx.stored(rid)
+        if r:
+            return r, False
+        folder = ctx.out / "runs" / rid
+        prepare_folder(ctx, folder)
+        copy_tree(base, folder / "base")
+        (folder / "change.diff").write_text(diff, encoding="utf-8")
+        if promise is not None:
+            write_json(folder / "promise.json", promise)
+        graph = agent_graph(f"hpf-{rid}", task, files, adapter, mid, payload, check=shell_python(check), python=python, timeout=3600)
+        r = ctx.runner.run(graph, folder)
+        r.update(kind="change", run=rid, folder=str(folder), target="change", adapter=adapter, model=mid, finished=now(), **extra)
+        ctx.save(rid, r)
+        return r, True
+
+    def survey(p: int) -> Tuple[Dict[str, Any], bool]:
+        task = briefs.CHANGE.format(limit=briefs.CHANGE_LIMIT, promises=briefs.PROMISES, **texts)
+        return worker(digest("change", audit["commit"], commits[0], p, *key, mid), task,
+                      ["promises.json", "findings.json", "finding_*.py"], briefs.CHANGE_CHECK, None, {"pass_n": p, "part": "survey"})
+
+    results = pool_map(ctx, survey, list(range(1, passes + 1)))
+    # The statements of the survey sessions, each text one time, in the order of the sessions.
+    promises: List[Dict[str, Any]] = []
+    for r, _ in results:
+        items = read_json(Path(r["folder"]) / "promises.json")
+        for x in items if isinstance(items, list) else []:
+            text = re.sub(r"\s+", " ", str(x.get("promise") or "")).strip() if isinstance(x, dict) else ""
+            if text and text not in {q["promise"] for q in promises}:
+                promises.append({"p": len(promises) + 1, "promise": text[:600], "from": str(x.get("from") or "")[:200]})
+    tried, left = promises[:max_promises], promises[max_promises:]
+
+    def attempt(q: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        task = briefs.PROMISE.format(limit=briefs.PROMISE_LIMIT, promise=q["promise"], origin=q["from"] or "the change", **texts)
+        return worker(digest("promise", audit["commit"], commits[0], *key, mid, q["promise"]), task,
+                      ["findings.json", "finding_*.py"], briefs.PROMISE_CHECK, q, {"part": "promise", "promise": q["promise"]})
+
+    results += pool_map(ctx, attempt, tried)
+    records = [r for r, _ in results]
+    by_text = {q["promise"]: q for q in promises}
+
+    def gate(r: Dict[str, Any]) -> List[Dict[str, Any]]:
+        folder = Path(r["folder"])
+        items = read_json(folder / "findings.json")
+        if not isinstance(items, list):
+            r["note"] = "no valid findings.json"
+            ctx.save(r["run"], r)
+            return []
+        kind = "regression" if r.get("part") == "survey" else "promise"
+        promise = by_text.get(r.get("promise")) or {}
+        out = []
+        for i, f in enumerate(items[:briefs.CHANGE_LIMIT if kind == "regression" else briefs.PROMISE_LIMIT]):
+            if not isinstance(f, dict):
+                continue
+            n = f.get("n", i + 1)
+            file = str(f.get("file") or "")
+            # A worker can give the path as it sees it.
+            file = file[len("project/"):] if file.startswith("project/") else file
+            claim, why = place_claim(ctx, audit, {"file": file, "function": str(f.get("function") or ""), "line": None,
+                                                  "claim": str(f.get("claim")), "source": CHANGE_SOURCE})
+            row = {"id": f"{r['run']}-{n}", "run": r["run"], "n": n, "model": r["model"], "source": CHANGE_SOURCE,
+                   "kind": kind, "promise": promise.get("promise"), "promise_from": promise.get("from"),
+                   "claim": str(f.get("claim"))[:600], "reached": str(f.get("reached") or "")[:400] or None,
+                   "expected": str(f.get("expected"))[:300],
+                   "confidence": f.get("confidence"), "repro": str(folder / f"finding_{n}.py")}
+            if claim is None:
+                # The ladder works on one function, so a finding that names none cannot go to a verifier.
+                row.update(target=None, file=file, function=str(f.get("function")), grade=0,
+                           reason=f"the finding names no function of the audit: {why}")
+            else:
+                t = claim["target"]
+                row.update(target=t["id"], file=t["file"], function=t["function"])
+                row.update(change_grade(ctx, base, folder / f"finding_{n}.py", kind, python, repro_timeout, import_root))
+            out.append(row)
+        return out
+
+    findings: List[Dict[str, Any]] = []
+    for rows in pool_map(ctx, gate, records):
+        findings.extend(rows)
+    for q in promises:
+        q["tried"] = q in tried
+        q["findings"] = sum(1 for f in findings if f["kind"] == "promise" and f["promise"] == q["promise"])
+    write_json(ctx.out / "change.json", dict(stored, runs=[r["run"] for r in records], promises=promises, findings=findings))
+    failed = [{"run": r["run"], "target": r["target"], "error": r.get("error") or r.get("note") or r.get("status")}
+              for r in records if r.get("error") or r.get("note")]
+    report = {"command": "change", "ok": not failed, "runs": len(records), "worker_runs": sum(1 for _, n in results if n),
+              "reused": sum(1 for _, n in results if not n), "promises": len(promises),
+              "promises_not_tried": [q["promise"] for q in left], "findings": len(findings),
+              "grade_1": sum(1 for f in findings if f["grade"] == 1),
+              "grade_0": [{"id": f["id"], "reason": f["reason"]} for f in findings if f["grade"] == 0],
+              "failed_runs": failed}
+    report.update(adapter_report(ctx, adapter))
+    report.update(costs(records))
+    return report
+
+
 def all_findings(ctx: Context) -> Optional[List[Dict[str, Any]]]:
-    """The findings of the audit folder: those of `review` and those of `import`. None when neither step ran."""
-    review, imports = read_json(ctx.out / "review.json"), read_json(ctx.out / "imports.json")
-    if review is None and imports is None:
+    """The findings of the audit folder: those of `review`, of `change` and of `import`. None when no such step ran."""
+    files = [read_json(ctx.out / name) for name in ("review.json", "change.json", "imports.json")]
+    if all(f is None for f in files):
         return None
-    return ((review or {}).get("findings") or []) + ((imports or {}).get("findings") or [])
+    return [x for f in files for x in ((f or {}).get("findings") or [])]
 
 
 # ---------------------------------------------------------------- verify
@@ -777,7 +967,7 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
     audit = ctx.audit()
     findings = all_findings(ctx)
     if findings is None:
-        raise UsageError("no review.json and no imports.json: run `review` or `import` first")
+        raise UsageError("no review.json, no change.json and no imports.json: run `review`, `change` or `import` first")
     python = ctx.python()
     adapter, template = ctx.check_adapter()
     mids = verifier_models(adapter, models)
@@ -803,11 +993,20 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
         claims = []
         for c in g["claims"]:
             shutil.copy(c["repro"], folder / f"claim_{c['k']}.py")
-            claims.append({"k": c["k"], "function": c["function"], "claim": c["claim"], "expected_by_the_review": c["expected"],
-                           "result_now": c["result"]})
+            claim = {"k": c["k"], "function": c["function"], "claim": c["claim"], "expected_by_the_review": c["expected"],
+                     "result_now": c["result"]}
+            if c.get("source") == CHANGE_SOURCE:
+                claim["from_the_change_review"] = True
+                if "result_base" in c:
+                    claim["result_before_the_change"] = c["result_base"]
+                if c.get("reached"):
+                    claim["reached_as_the_review_says"] = c["reached"]
+            claims.append(claim)
         write_json(folder / "claims.json", claims)
         head = (briefs.VERIFY_ONE_HEAD.format(n=len(claims), function=g["function"], file=g["file"]) if group == "function"
                 else briefs.VERIFY_FILE_HEAD.format(n=len(claims), file=g["file"]))
+        if any(c.get("source") == CHANGE_SOURCE for c in g["claims"]):
+            head += briefs.VERIFY_CHANGE_NOTE
         task = briefs.VERIFY.format(repo=Path(audit["repo"]).name, head=head, imp=audit.get("import_root") or ".")
         graph = agent_graph(f"hpf-{rid}", task, ["verdicts.json"], adapter, m, payload, check=shell_python(briefs.VERIFY_CHECK),
                             timeout=3000, python=python)
@@ -1139,6 +1338,7 @@ def cmd_status(ctx: Context) -> Dict[str, Any]:
     targets = (read_json(ctx.out / "targets.json") or {}).get("targets")
     review = read_json(ctx.out / "review.json")
     imports = read_json(ctx.out / "imports.json")
+    change = read_json(ctx.out / "change.json")
     findings = all_findings(ctx) or []
     verify = read_json(ctx.out / "verify.json")
     confirmed = read_json(ctx.out / "confirmed.json")
@@ -1149,10 +1349,15 @@ def cmd_status(ctx: Context) -> Dict[str, Any]:
 
     steps: Dict[str, Any] = {}
     review_recs = recs((review or {}).get("runs") or [])
+    change_recs = recs((change or {}).get("runs") or [])
     import_recs = recs((imports or {}).get("runs") or [])
     verify_recs = recs((verify or {}).get("runs") or [])
     fix_recs = recs((fix or {}).get("runs") or [])
-    for name, rs in (("review", review_recs), ("import", import_recs), ("verify", verify_recs), ("fix", fix_recs)):
+    named = [("review", review_recs), ("import", import_recs), ("verify", verify_recs), ("fix", fix_recs)]
+    if change is not None:
+        # The change review is an option, so a status of an audit with none has the keys that it had before.
+        named.insert(1, ("change", change_recs))
+    for name, rs in named:
         # A record of hpflow 0.4 has no `adapter` key: those workers ran on Claude Code.
         steps[name] = dict(runs=len(rs), adapters=sorted({r.get("adapter") or adapters.DEFAULT_ADAPTER for r in rs}), **costs(rs))
     grade: Dict[str, int] = {f["id"]: f["grade"] for f in findings}
@@ -1165,11 +1370,12 @@ def cmd_status(ctx: Context) -> Dict[str, Any]:
                 grade[rp["finding"]] = 3
     counts = {str(n): sum(1 for v in grade.values() if v == n) for n in range(4)}
     open_items: List[str] = []
-    # An audit needs one source of findings: a review of targets, or an import. An import needs no targets.
-    if targets is None and imports is None:
+    # An audit needs one source of findings: a review of targets, a change review, or an import. Only the
+    # first needs targets.
+    if targets is None and imports is None and change is None:
         open_items.append("targets: not run")
     if review is None:
-        if targets is not None or imports is None:
+        if targets is not None or (imports is None and change is None):
             open_items.append("review: not run")
     else:
         # A run with an error (the worker did not start) or a note (it wrote no valid report) reviewed nothing.
@@ -1180,6 +1386,10 @@ def cmd_status(ctx: Context) -> Dict[str, Any]:
         bad = [r["run"] for r in review_recs if r.get("error") or r.get("note")]
         if bad:
             open_items.append(f"review: {len(bad)} runs failed")
+    if change is not None:
+        bad = [r["run"] for r in change_recs if r.get("error") or r.get("note")]
+        if bad:
+            open_items.append(f"change: {len(bad)} runs failed")
     if imports is not None:
         # A run with an error or a note left a claim with no answer. That claim is not shown to be false.
         bad = [r["run"] for r in import_recs if r.get("error") or r.get("note")]
@@ -1252,18 +1462,7 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
         if code != 0:
             raise UsageError(f"the ref {ref} is not a commit of {repo}")
         commit = out.strip()
-        tree = ctx.out / "gate" / commit[:12]
-        if not tree.is_dir():
-            tree.mkdir(parents=True)
-            tarball = ctx.out / "gate.tar"
-            paths = [p for p in audit["paths"] if git(repo, "cat-file", "-e", f"{commit}:{p}")[0] == 0]
-            code, detail = git(repo, "archive", "-o", str(tarball), commit, *paths)
-            if code == 0:
-                code, detail = sh(["tar", "-x", "-f", str(tarball), "-C", str(tree)])
-            tarball.unlink(missing_ok=True)
-            if code != 0:
-                shutil.rmtree(tree, ignore_errors=True)
-                raise StepError(f"git archive failed: {detail[-300:]}")
+        tree = commit_tree(ctx, repo, commit, audit["paths"], "gate")
     rows: List[Dict[str, Any]] = []
     for b in confirmed:
         row = {"id": b["id"], "file": b["file"], "function": b["function"], "what_goes_wrong": b.get("what_goes_wrong"),
