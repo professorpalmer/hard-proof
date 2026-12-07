@@ -751,6 +751,9 @@ def commit_tree(ctx: Context, repo: Path, commit: str, paths: List[str], kind: s
     tree.mkdir(parents=True)
     tarball = ctx.out / f"{kind}.tar"
     there = [p for p in paths if git(repo, "cat-file", "-e", f"{commit}:{p}")[0] == 0]
+    if not there:
+        # `git archive` with no path writes the whole commit. A commit with none of the paths gives an empty folder.
+        return tree
     code, detail = git(repo, "archive", "-o", str(tarball), commit, *there)
     if code == 0:
         code, detail = sh(["tar", "-x", "-f", str(tarball), "-C", str(tree)])

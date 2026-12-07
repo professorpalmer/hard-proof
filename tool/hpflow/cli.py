@@ -260,7 +260,7 @@ def run_command(args: argparse.Namespace, ctx: c.Context) -> Dict[str, Any]:
                                      args.short_prompt)]
         if args.change_review:
             calls.append(lambda: c.cmd_change(ctx, args.changed, args.change_model or args.model, args.repro_timeout,
-                                               max_promises=args.max_promises))
+                                               args.passes, args.max_promises))
         if args.findings:
             calls.append(lambda: c.cmd_import(ctx, args.findings, args.source, args.model, args.repro_timeout))
         calls.append(lambda: c.cmd_verify(ctx, args.models, args.group, args.staged))

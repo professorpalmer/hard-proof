@@ -681,7 +681,7 @@ runs again. A stored run with a launch error runs again.
   options of each. It stops at the first step that fails. With
   `--changed A..B --change-review`, the call also has the `change` step after
   `review` (`--change-model`, default: the reviewer model, and
-  `--max-promises`). With
+  `--max-promises`; `--passes` applies to the two reviews). With
   `--findings FILE`, the call also has the `import` step, and it needs no
   targets: then it is `init`, `import` and `verify`.
 - `status`: the adapter of the audit folder, the count of findings at each

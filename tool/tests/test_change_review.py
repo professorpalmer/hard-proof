@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import types
 from pathlib import Path
 from typing import Any, Dict
 
@@ -217,6 +218,18 @@ class ChangeReviewTest(ChangeCase):
         self.assertIn("change: 1 runs failed", s["not_done"])
 
 
+class CommitTreeTest(ChangeCase):
+    def test_a_commit_with_none_of_the_paths_gives_an_empty_folder(self):
+        from hpflow import commands
+        self.init()
+        ctx = types.SimpleNamespace(out=self.out)
+        tree = commands.commit_tree(ctx, self.repo, "HEAD", ["no_such_dir"], "base")
+        self.assertTrue(tree.is_dir())
+        self.assertEqual(list(tree.iterdir()), [])
+        tree = commands.commit_tree(ctx, self.repo, "HEAD~1", ["pkg", "no_such_dir"], "base")
+        self.assertEqual(sorted(x.name for x in tree.iterdir()), ["pkg"])
+
+
 class AuditChangeReviewTest(ChangeCase):
     def audit(self, *extra: str) -> tuple:
         return self.hpf("audit", "--repo", str(self.repo), "--ref", "HEAD", "--python", sys.executable,
@@ -238,6 +251,11 @@ class AuditChangeReviewTest(ChangeCase):
         code, r = self.audit("--changed", "HEAD~1..HEAD", "--change-review", "--max-promises", "0")
         self.assertEqual(code, 0, r)
         self.assertEqual((len(self.runner.parts("survey")), len(self.runner.parts("promise"))), (1, 0))
+
+    def test_the_audit_passes_the_passes_to_the_change_review(self):
+        code, r = self.audit("--changed", "HEAD~1..HEAD", "--change-review", "--passes", "2", "--max-promises", "0")
+        self.assertEqual(code, 0, r)
+        self.assertEqual(len(self.runner.parts("survey")), 2)
 
     def test_the_change_review_needs_a_range(self):
         code, r = self.audit("--file", "pkg/mod.py", "--change-review")
