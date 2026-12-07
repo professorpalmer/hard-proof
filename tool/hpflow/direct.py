@@ -372,7 +372,8 @@ class DirectRunner(Runner):
         logs.mkdir(parents=True, exist_ok=True)
         stem = f"{node['id']}-{visit}"
         prompt_file = logs / f"{stem}.prompt.txt"
-        prompt_file.write_bytes(prompt.encode("utf-8"))
+        # A file name in the task can hold a surrogate escape of a byte that is not UTF-8.
+        prompt_file.write_bytes(prompt.encode("utf-8", "surrogateescape"))
         env = dict(os.environ)
         python = defaults.get("python")
         if python and python != sys.executable:

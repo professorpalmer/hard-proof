@@ -154,7 +154,8 @@ class StepError(Exception):
 
 def digest(*parts: Any) -> str:
     """A name made of digits only. A digit name cannot hold a word or the name of a function."""
-    h = hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
+    # A file name from git can hold a surrogate escape of a byte that is not UTF-8.
+    h = hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8", "surrogateescape")).hexdigest()
     return str(int(h[:16], 16)).zfill(20)
 
 
@@ -214,7 +215,7 @@ def run_group(cmd: Union[str, List[str]], cwd: Optional[Path] = None, timeout: f
     chunks: Tuple[List[bytes], List[bytes]] = ([], [])
     threads = [threading.Thread(target=_drain, args=(s, c), daemon=True) for s, c in zip((p.stdout, p.stderr), chunks)]
     if stdin is not None:
-        threads.append(threading.Thread(target=_feed, args=(p.stdin, stdin.encode("utf-8")), daemon=True))
+        threads.append(threading.Thread(target=_feed, args=(p.stdin, stdin.encode("utf-8", "surrogateescape")), daemon=True))
     for t in threads:
         t.start()
     try:
@@ -259,9 +260,12 @@ def _feed(stream: Any, data: bytes) -> None:
 
 def decode(data: Optional[bytes], exact: bool = False) -> str:
     """Output as UTF-8 with replacement. As text mode reads it, each `\r\n` or `\r` becomes `\n`. With `exact`
-    each character stays: a file name or a file from git can have a carriage return."""
+    each byte stays: a file name or a file from git can have a carriage return or a byte that is not UTF-8.
+    Such a byte becomes a surrogate escape, so a name that goes back to git or to the file system is the real name."""
+    if exact:
+        return (data or b"").decode("utf-8", "surrogateescape")
     text = (data or b"").decode("utf-8", "replace")
-    return text if exact else text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def sh(cmd: List[str], cwd: Optional[Path] = None, timeout: float = 600) -> Tuple[int, str]:
@@ -332,7 +336,7 @@ def copy_tree(src: Path, dest: Path) -> None:
 
 
 RUNNER = r'''
-import sys, json, traceback
+import os, sys, json, traceback
 root, path, result_file = sys.argv[1:4]
 sys.path.insert(0, root)
 sys.dont_write_bytecode = True
@@ -344,6 +348,22 @@ try:
 except BaseException as e:
     result = {"ok": False, "error": type(e).__name__, "message": str(e)[:300],
               "where": traceback.format_exc().split("\n")[-4:-1]}
+    # A module of the tree that does not compile, or that fails while its top level runs, stopped the import, so the
+    # repro did not reach the code. A syntax error of a text that the code parses has a name such as "<unknown>",
+    # not the absolute path of a module, and an error of a call of a function has no `<module>` frame of the tree.
+    def in_tree(name):
+        return (isinstance(name, str) and os.path.isabs(name)
+                and os.path.realpath(name).startswith(os.path.join(os.path.realpath(root), "")))
+    names = [getattr(e, "filename", None)] if isinstance(e, SyntaxError) else []
+    tb = e.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name == "<module>":
+            names.append(tb.tb_frame.f_code.co_filename)
+        tb = tb.tb_next
+    for name in names:
+        if in_tree(name):
+            result["not_imported"] = name
+            break
 with open(result_file, "w", encoding="utf-8") as handle:
     json.dump(result, handle)
 '''
@@ -387,10 +407,10 @@ def repro_state(got: Dict[str, Any], result_before: str) -> str:
 
     "same": the old result, so the bug is there. "new": another result, or an exception of the code under test.
     "unknown": the repro did not run to an answer (a timeout, a name that the new code does not have, or no
-    result), so it does not show that the bug is closed."""
+    result, or a module of the code that does not import), so it does not show that the bug is closed."""
     if got.get("ok"):
         return "same" if got.get("result") == result_before else "new"
-    return "unknown" if got.get("error") in NO_ANSWER else "new"
+    return "unknown" if got.get("error") in NO_ANSWER or got.get("not_imported") else "new"
 
 
 def apply_cost_rule(steps: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:

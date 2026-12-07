@@ -155,6 +155,19 @@ def adapter_report(ctx: Context, adapter: str) -> Dict[str, Any]:
 
 # ---------------------------------------------------------------- init
 
+def commit_of(repo: Path, ref: str) -> Optional[str]:
+    """The commit id of a ref, or None when the ref names no commit. The ref is resolved before the peel: git reads
+    a `^{commit}` after a ref such as `:/text` as a part of the text."""
+    if ref.startswith("-"):
+        # Alone, such a text would be an option of rev-parse. No ref name starts with "-".
+        return None
+    code, oid = git(repo, "rev-parse", "--verify", ref)
+    if code != 0:
+        return None
+    code, commit = git(repo, "rev-parse", "--verify", f"{oid.strip()}^{{commit}}")
+    return commit.strip() if code == 0 else None
+
+
 def repo_path(text: str, option: str) -> str:
     """One form for a path of the repository: forward slashes, no `./`, no `..`, no slash at the end. "" is the root.
 
@@ -172,11 +185,11 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
     code, top = git(root, "rev-parse", "--show-toplevel")
     if code != 0:
         raise UsageError(f"{root} is not a git repository")
-    root = Path(top.strip())
-    code, commit = git(root, "rev-parse", "--verify", f"{ref}^{{commit}}")
-    if code != 0:
+    # Only the line end of git: a folder name can end in a space.
+    root = Path(top.removesuffix("\n"))
+    commit = commit_of(root, ref)
+    if commit is None:
         raise UsageError(f"the ref {ref} is not a commit of {root}")
-    commit = commit.strip()
 
     def present(p: str) -> bool:
         return git(root, "cat-file", "-e", f"{commit}:{p}")[0] == 0
@@ -225,6 +238,8 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
         ctx.src.mkdir(parents=True)
         code, detail = write_commit(root, commit, paths, ctx.src, ctx.out / "src.index")
         if code != 0:
+            # A partial snapshot beside the old audit.json would be kept by the next `init`.
+            shutil.rmtree(ctx.src, ignore_errors=True)
             raise StepError(f"git checkout-index failed: {detail[-300:]}")
         snapshot = "written"
     write_json(ctx.out / "audit.json", audit)
@@ -366,7 +381,10 @@ def changed_files(repo: Path, a: str, b: str, paths: List[str]) -> List[Dict[str
             old = None if status[0] == "A" else fields[i + 1]
             new = None if status[0] == "D" else fields[i + 1]
             i += 2
-        code, diff = git(repo, "diff", "-U0", "--no-color", "--no-ext-diff", "-M", a, b, "--", *[p for p in (old, new) if p])
+        # The hunks must be the changed lines of the files themselves: no merge of near hunks (diff.interHunkContext),
+        # no binary diff for a file marked `-diff` or `binary`, and no textconv text with other line numbers.
+        code, diff = git(repo, "diff", "-U0", "--inter-hunk-context=0", "--text", "--no-textconv", "--no-color",
+                         "--no-ext-diff", "-M", a, b, "--", *[p for p in (old, new) if p])
         if code != 0:
             raise StepError(f"git diff failed: {diff[-300:]}")
         files.append(dict({"old": old, "new": new}, **hunk_ranges(diff)))
@@ -418,6 +436,11 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
     skipped: List[Dict[str, Any]] = []
     if changed:
         a, b = range_refs(repo, changed)
+        end = commit_of(repo, b) or ""
+        if end != audit["commit"]:
+            # The reviewers read the snapshot of the audit commit, so the targets and their lines must be of it.
+            raise UsageError(f"the audit is of {audit['commit'][:12]}, and {changed} ends at {end[:12]}: "
+                             "the targets of a change need a range that ends at the commit of the audit")
         for f in changed_files(repo, a, b, audit["paths"]):
             path = f["new"] or f["old"]
             if not path or not path.endswith(".py") or not in_paths(path, audit["paths"]):
@@ -465,7 +488,12 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             path = ctx.src / file
             if not path.is_file():
                 raise UsageError(f"{file} is not in the snapshot {ctx.src}")
-            fns = functions_of(source_text(path))
+            text = source_text(path)
+            if name is None and parse_module(text) is None:
+                # As `--changed` does: the user must see that the named file is not in the review.
+                skipped.append({"file": file, "function": None, "reason": "the file does not parse"})
+                continue
+            fns = functions_of(text)
             if name is not None:
                 fns = [fn for fn in fns if fn["function"] == name]
                 if not fns:
@@ -791,7 +819,7 @@ def range_refs(repo: Path, changed: str) -> Tuple[str, str]:
     a, b = changed.split("..", 1)
     b = b or "HEAD"
     for ref in (a, b):
-        if git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")[0] != 0:
+        if commit_of(repo, ref) is None:
             raise UsageError(f"the ref {ref} is not a commit of {repo}")
     return a, b
 
@@ -817,9 +845,10 @@ def write_commit(repo: Path, commit: str, paths: List[str], dest: Path, index: P
 
 
 def commit_tree(ctx: Context, repo: Path, commit: str, paths: List[str], kind: str) -> Path:
-    """The folder `<out>/<kind>/<commit>` with the audited paths of a commit. A path that the commit does not
-    have is left out. The folder is written one time."""
-    tree = ctx.out / kind / commit[:12]
+    """The folder `<out>/<kind>/<commit>-<paths>` with the audited paths of a commit. A path that the commit does
+    not have is left out. The folder is written one time. The paths are a part of the name: an `init` with other
+    paths must not get the folder of the old paths."""
+    tree = ctx.out / kind / f"{commit[:12]}-{digest('paths', *paths)[-8:]}"
     if tree.is_dir():
         return tree
     tree.mkdir(parents=True)
@@ -854,6 +883,11 @@ def change_grade(ctx: Context, base: Path, snippet: Path, kind: Any, python: str
     return row
 
 
+def survey_done(r: Dict[str, Any]) -> bool:
+    """True when a survey session of `change` wrote a valid promises.json."""
+    return bool(r.get("folder")) and isinstance(read_json(Path(r["folder"]) / "promises.json"), list)
+
+
 def cmd_change(ctx: Context, changed: str, model: Optional[str], repro_timeout: float, passes: int = 1,
                max_promises: int = briefs.PROMISES) -> Dict[str, Any]:
     """Review the change `A..B` as a whole. Each worker has the source before and after the change and the diff.
@@ -866,7 +900,7 @@ def cmd_change(ctx: Context, changed: str, model: Optional[str], repro_timeout: 
     root = "project/" + (f"{import_root}/" if import_root else "")
     repo = Path(audit["repo"])
     a, b = range_refs(repo, changed)
-    commits = [git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")[1].strip() for ref in (a, b)]
+    commits = [commit_of(repo, ref) or "" for ref in (a, b)]
     if commits[1] != audit["commit"]:
         raise UsageError(f"the audit is of {audit['commit'][:12]}, and {changed} ends at {commits[1][:12]}: "
                          "the change review needs a range that ends at the commit of the audit")
@@ -901,7 +935,8 @@ def cmd_change(ctx: Context, changed: str, model: Optional[str], repro_timeout: 
         folder = ctx.out / "runs" / rid
         prepare_folder(ctx, folder)
         copy_tree(base, folder / "base")
-        (folder / "change.diff").write_text(diff, encoding="utf-8")
+        # The diff from git keeps each byte that is not UTF-8 as a surrogate escape.
+        (folder / "change.diff").write_text(diff, encoding="utf-8", errors="surrogateescape")
         if promise is not None:
             write_json(folder / "promise.json", promise)
         graph = agent_graph(f"hpf-{rid}", task, files, adapter, mid, payload, check=shell_python(check), python=python, timeout=3600)
@@ -943,6 +978,10 @@ def cmd_change(ctx: Context, changed: str, model: Optional[str], repro_timeout: 
             r["note"] = "no valid findings.json"
             ctx.save(r["run"], r)
             return []
+        if r.get("part") == "survey" and not survey_done(r):
+            # With no statements, no session tried to break the change, so the run counts as failed.
+            r["note"] = "no valid promises.json"
+            ctx.save(r["run"], r)
         kind = "regression" if r.get("part") == "survey" else "promise"
         promise = by_text.get(r.get("promise")) or {}
         out = []
@@ -1033,6 +1072,22 @@ def verifier_models(adapter: str, models: Optional[List[str]]) -> List[str]:
     return mids
 
 
+def claim_key(c: Dict[str, Any]) -> str:
+    """A digest of what makes a claim: its texts and its repro file. Not its results: a repro can give another repr
+    on each run (the order of a set, an address), and a stored verifier run must not run again for that."""
+    try:
+        repro = Path(c["repro"]).read_bytes()
+    except OSError:
+        repro = b""
+    return digest("claim", c["claim"], c["expected"], c.get("reached"), repro)
+
+
+def unjudged(r: Dict[str, Any], claims: List[Dict[str, Any]]) -> bool:
+    """True when a verify record has no valid verdict for one claim or more of its group."""
+    given = {v.get("k") for v in r.get("verdicts") or [] if isinstance(v, dict) and v.get("verdict") in briefs.VERDICTS}
+    return r.get("verdicts") is None or any(c["k"] not in given for c in claims)
+
+
 def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function", staged: bool = True) -> Dict[str, Any]:
     audit = ctx.audit()
     findings = all_findings(ctx)
@@ -1052,10 +1107,12 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
 
     def one(job: Tuple[Dict[str, Any], str]) -> Tuple[Dict[str, Any], bool]:
         g, m = job
-        rid = (digest("verify", audit["commit"], g["target"], *key, m, *[c["id"] for c in g["claims"]]) if group == "function"
-               else digest("verify", audit["commit"], "file", g["key"], *key, m, *[c["id"] for c in g["claims"]]))
+        # `review --redo` can give a new claim under an old finding id, so the content of each claim is in the id.
+        ids = [x for c in g["claims"] for x in (c["id"], claim_key(c))]
+        rid = (digest("verify", audit["commit"], g["target"], *key, m, *ids) if group == "function"
+               else digest("verify", audit["commit"], "file", g["key"], *key, m, *ids))
         r = ctx.stored(rid)
-        if r:
+        if r and not unjudged(r, g["claims"]):
             return r, False
         folder = ctx.out / "runs" / rid
         prepare_folder(ctx, folder)
@@ -1138,9 +1195,12 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
                                          "runs": [r["run"] for r in records],
                                          "claims": claims_out})
     write_json(ctx.out / "confirmed.json", bugs)
-    (ctx.out / "REPORT.md").write_text(report_md(audit, mids, claims_out, bugs), encoding="utf-8")
-    failed = [{"run": r["run"], "model": r["model"], "error": r.get("error") or "no verdicts.json"}
-              for r in records if r.get("error") or r.get("verdicts") is None]
+    # A file name from git can hold a surrogate escape of a byte that is not UTF-8.
+    (ctx.out / "REPORT.md").write_text(report_md(audit, mids, claims_out, bugs), encoding="utf-8",
+                                       errors="surrogateescape")
+    failed = [{"run": r["run"], "model": r["model"], "error": r.get("error") or ("no verdicts.json" if r.get("verdicts") is None
+                                                                                else "no valid verdict for each claim")}
+              for r in records if r.get("error") or unjudged(r, groups[r.get("group") or r["target"]]["claims"])]
     by_class: Dict[str, int] = {}
     for c in claims_out:
         by_class[c["class"]] = by_class.get(c["class"], 0) + 1
@@ -1285,6 +1345,11 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
                       {"from": "review", "to": "failed"}]}
 
 
+def kept_fix(r: Dict[str, Any], slugs: set) -> bool:
+    """True when an earlier fix run stays in fix.json: this call did not rebuild its worktree, and the worktree exists."""
+    return r.get("slug") not in slugs and (not r.get("tree") or Path(r["tree"]).is_dir())
+
+
 def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model: Optional[str], judge_model: Optional[str],
             rules: Optional[str]) -> Dict[str, Any]:
     audit = ctx.audit()
@@ -1304,10 +1369,9 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             raise UsageError(f"no confirmed bug with the id {', '.join(unknown)}")
         bugs = [b for b in bugs if b["id"] in only]
     base_ref = base or audit["commit"]
-    code, base_commit = git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
-    if code != 0:
+    base_commit = commit_of(repo, base_ref)
+    if base_commit is None:
         raise UsageError(f"the base {base_ref} is not a commit of {repo}")
-    base_commit = base_commit.strip()
     groups: Dict[str, Dict[str, Any]] = {}
     # The new test file goes into the tests folder of the audit paths (for example `tool/tests`), else `tests`.
     tests_dir = next((p for p in audit["paths"] if Path(p).name == "tests"), "tests")
@@ -1378,7 +1442,12 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
 
     results = pool_map(ctx, one, list(groups.values()))
     records = [r for r, _ in results]
-    write_json(ctx.out / "fix.json", {"adapter": adapter, "base": base_commit, "runs": [r["run"] for r in records]})
+    # A run of an earlier call stays when this call did not rebuild its worktree and the worktree is still there:
+    # `--only` fixes a part of the bugs, and a removed worktree holds no fix.
+    slugs = {r["slug"] for r in records}
+    earlier = [i for i in (read_json(ctx.out / "fix.json") or {}).get("runs") or []
+               if i not in {r["run"] for r in records} and kept_fix(read_json(ctx.record_path(i)) or {}, slugs)]
+    write_json(ctx.out / "fix.json", {"adapter": adapter, "base": base_commit, "runs": earlier + [r["run"] for r in records]})
     rows = [{"slug": r["slug"], "worktree": r["tree"], "branch": r["branch"], "bugs": r["bugs"],
              "flow_status": r.get("status"), "diffstat": r.get("diffstat"), "new_files": r.get("new_files"),
              "check": (r.get("check") or {}).get("verdict"), "check_problems": (r.get("check") or {}).get("problems"),
@@ -1401,6 +1470,27 @@ def accepted_fixes(fix_recs: List[Dict[str, Any]]) -> set:
         if (r.get("check") or {}).get("verdict") == "accept" and r.get("judge") == "PASS":
             fixed.update(r.get("bugs") or [])
     return fixed
+
+
+def fix_records(ctx: Context, fix: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The fix records whose fix can still be in its worktree: the runs of fix.json, and each other fix record whose
+    worktree no run of fix.json and no later run took. The `fix` of hpflow 0.7.0 kept only the runs of its last call."""
+    listed = [r for r in (read_json(ctx.record_path(i)) for i in (fix or {}).get("runs") or []) if r]
+    taken = {r.get("tree") for r in listed if r.get("tree")}
+    latest: Dict[str, Dict[str, Any]] = {}
+    for path in sorted((ctx.out / "records").glob("*.json")):
+        r = read_json(path)
+        # Only a fix record has a list of bugs.
+        if not isinstance(r, dict) or not isinstance(r.get("bugs"), list) or r.get("run") in {x.get("run") for x in listed}:
+            continue
+        tree = r.get("tree")
+        if tree in taken or (tree and not Path(tree).is_dir()):
+            # A later run rebuilt the worktree, or the user removed it: the fix is not there.
+            continue
+        group = str(tree) if tree else "run:" + str(r.get("run"))
+        if group not in latest or str(r.get("finished") or "") >= str(latest[group].get("finished") or ""):
+            latest[group] = r
+    return listed + list(latest.values())
 
 
 def cmd_status(ctx: Context) -> Dict[str, Any]:
@@ -1433,7 +1523,7 @@ def cmd_status(ctx: Context) -> Dict[str, Any]:
     grade: Dict[str, int] = {f["id"]: f["grade"] for f in findings}
     for c in (verify or {}).get("claims") or []:
         grade[c["id"]] = max(grade.get(c["id"], 0), c["grade"])
-    fixed = accepted_fixes(fix_recs)
+    fixed = accepted_fixes(fix_records(ctx, fix))
     for b in confirmed or []:
         if b["id"] in fixed:
             for rp in b["repros"]:
@@ -1457,7 +1547,9 @@ def cmd_status(ctx: Context) -> Dict[str, Any]:
         if bad:
             open_items.append(f"review: {len(bad)} runs failed")
     if change is not None:
-        bad = [r["run"] for r in change_recs if r.get("error") or r.get("note")]
+        # A survey with no valid promises.json gave no statement to try. A record of 0.7.0 has no note for it.
+        bad = [r["run"] for r in change_recs
+               if r.get("error") or r.get("note") or (r.get("part") == "survey" and not survey_done(r))]
         if bad:
             open_items.append(f"change: {len(bad)} runs failed")
     if imports is not None:
@@ -1477,6 +1569,23 @@ def cmd_status(ctx: Context) -> Dict[str, Any]:
         late = [i for i in need if i not in judged]
         if late:
             open_items.append(f"verify: {len(late)} findings have no verdict (run `verify` again)")
+        # A verifier that ran can leave a claim out of verdicts.json. The first verifier runs for each group, and with
+        # staged runs the others run for a group in which the first said `real` for a claim.
+        claims = verify.get("claims") or []
+        models = verify.get("models") or []
+
+        def gkey(c: Dict[str, Any]) -> str:
+            return c["target"] if (verify.get("group") or "function") == "function" else digest("file", c["file"])
+
+        def first(c: Dict[str, Any]) -> Optional[str]:
+            vs = c.get("verdicts") or {}
+            return vs.get(models[0] if models else next(iter(vs), None))
+
+        all_ran = {gkey(c) for c in claims if first(c) == "real" or verify.get("staged") is False}
+        unanswered = [c["id"] for c in claims if first(c) not in briefs.VERDICTS
+                      or (gkey(c) in all_ran and any(v not in briefs.VERDICTS for v in (c.get("verdicts") or {}).values()))]
+        if unanswered:
+            open_items.append(f"verify: {len(unanswered)} findings have no verdict from a verifier that ran (run `verify` again)")
     if confirmed:
         unfixed = [b["id"] for b in confirmed if b["id"] not in fixed]
         if unfixed:
@@ -1521,17 +1630,17 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
     confirmed = read_json(ctx.out / "confirmed.json") or []
     waivers = read_json(ctx.out / "waivers.json", {})
     fix = read_json(ctx.out / "fix.json")
-    fixed = accepted_fixes([r for r in (read_json(ctx.record_path(i)) for i in (fix or {}).get("runs") or []) if r])
+    fixed = accepted_fixes(fix_records(ctx, fix))
     tree: Optional[Path] = None
     commit: Optional[str] = None
     python = ""
-    if ref:
+    # An empty ref (an unset shell variable) is a bad ref, not the absence of one.
+    if ref is not None:
         python = ctx.python()
         repo = Path(audit["repo"])
-        code, out = git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
-        if code != 0:
+        commit = commit_of(repo, ref)
+        if commit is None:
             raise UsageError(f"the ref {ref} is not a commit of {repo}")
-        commit = out.strip()
         tree = commit_tree(ctx, repo, commit, audit["paths"], "gate")
     rows: List[Dict[str, Any]] = []
     for b in confirmed:
@@ -1542,6 +1651,10 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
         elif tree is not None:
             same, unknown = [], []
             for rp in b["repros"]:
+                if not Path(rp["path"]).is_file():
+                    # No repro ran, so it does not show a new result.
+                    unknown.append(f"claim {rp['k']}: no repro file {rp['path']}")
+                    continue
                 got = run_snippet(tree, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
                                   import_root=audit.get("import_root") or "")
                 state = repro_state(got, rp["result_now"])
