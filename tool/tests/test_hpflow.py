@@ -315,6 +315,24 @@ class ImportRootTest(FlowCase):
         code, r = self.hpf("init", "--repo", str(self.repo), "--ref", "HEAD", "--import-root", "lib")
         self.assertEqual(code, 2, r)
 
+    def test_an_import_root_that_is_a_file_is_a_usage_error(self):
+        code, r = self.hpf("init", "--repo", str(self.repo), "--ref", "HEAD", "--import-root", "src/pkg/mod.py",
+                           "--paths", "src/pkg")
+        self.assertEqual(code, 2, r)
+        self.assertIn("takes a folder", r["usage_error"])
+        self.assertFalse((self.out / "audit.json").exists())
+
+
+class FunctionsOfTest(unittest.TestCase):
+    def test_a_lone_carriage_return_does_not_move_the_lines(self):
+        from hpflow.commands import functions_of
+        # Lines as git counts them: 1 def f, 2 the docstring with a lone CR, 3 empty, 4 def g, 5 pass.
+        fns = functions_of("def f():\n    '''a\rb'''\n\ndef g():\n    pass\n")
+        self.assertEqual([(f["function"], f["start"], f["end"]) for f in fns], [("f", 1, 2), ("g", 4, 5)])
+        # A line end of Windows stays one line end.
+        fns = functions_of("def f():\r\n    pass\r\n\r\ndef g():\r\n    pass\r\n")
+        self.assertEqual([(f["function"], f["start"]) for f in fns], [("f", 1), ("g", 4)])
+
 
 class LadderTest(FlowCase):
     def test_review_grades(self):

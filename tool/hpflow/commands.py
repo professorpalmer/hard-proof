@@ -181,6 +181,9 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
     import_root = repo_path(import_root or ".", "--import-root")
     if import_root and not present(import_root):
         raise UsageError(f"the import root {import_root} is not in {commit[:12]}")
+    if import_root and git(root, "cat-file", "-t", f"{commit}:{import_root}")[1].strip() != "tree":
+        # The import root goes on sys.path of each repro, so it must be a folder.
+        raise UsageError(f"--import-root takes a folder, and {import_root} is a file")
     if paths:
         paths = [repo_path(p, "--paths") for p in paths]
         if "" in paths:
@@ -235,7 +238,9 @@ def functions_of(source: str) -> List[Dict[str, Any]]:
     `def` replaces). `nth` is the number of the definition among those with its name, in source order, and `of`
     is how many there are. The name and `nth` together are the identity of a function in its file."""
     try:
-        tree = ast.parse(source)
+        # git ends a line only at a line feed, and the lines of a diff hunk are lines of git. Python also ends a line
+        # at a lone carriage return, so such a character becomes a space here: one line number for each system.
+        tree = ast.parse(re.sub(r"\r(?!\n)", " ", source))
     except SyntaxError:
         return []
     out: List[Dict[str, Any]] = []
