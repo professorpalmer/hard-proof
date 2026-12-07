@@ -50,9 +50,12 @@ jobs:
           set -o pipefail
           BASE=$(git describe --tags --abbrev=0 --match 'hpflow-v*' origin/main)
           echo "range: $BASE..HEAD"
-          hpf audit --repo . --ref HEAD --changed "$BASE..HEAD" --out "$RUNNER_TEMP/audit" \
+          hpf audit --repo . --ref HEAD --out "$RUNNER_TEMP/audit" \
+            --function tool/hpflow/commands.py:all_findings tool/hpflow/commands.py:cmd_verify \
+              tool/hpflow/commands.py:cmd_status tool/hpflow/commands.py:cmd_gate \
+              tool/hpflow/commands.py:cmd_init tool/hpflow/commands.py:cmd_targets tool/hpflow/common.py:git \
             --import-root tool --paths tool/hpflow tool/tests --python "$(which python)" \
-            --max 12 --concurrency 4 | tee "$RUNNER_TEMP/audit.json"
+            --concurrency 4 | tee "$RUNNER_TEMP/audit.json"
       - name: Worker logs after a failure
         if: failure()
         run: |
