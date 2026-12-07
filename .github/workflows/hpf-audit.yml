@@ -61,6 +61,39 @@ jobs:
         run: |
           for f in $(ls "$RUNNER_TEMP"/audit/direct/*/work-1.stderr.txt 2>/dev/null | head -2); do echo "== $f"; tail -c 1500 "$f"; done
           for f in $(ls "$RUNNER_TEMP"/audit/direct/*/work-1.stdout.txt 2>/dev/null | head -1); do echo "== $f"; tail -c 2500 "$f"; done
+      - name: Worker log summary (probe)
+        if: always()
+        run: |
+          python - "$RUNNER_TEMP/audit/direct" <<'PY'
+          import json, sys
+          from pathlib import Path
+          for log in sorted(Path(sys.argv[1]).glob("*/work-*.stdout.txt")):
+              tools = errors = 0
+              bad, last, res = [], "", {}
+              for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+                  try:
+                      d = json.loads(line)
+                  except ValueError:
+                      continue
+                  if d.get("type") == "assistant":
+                      for c in d["message"].get("content") or []:
+                          if c.get("type") == "tool_use":
+                              tools += 1
+                          if c.get("type") == "text":
+                              last = c["text"]
+                  if d.get("type") == "user":
+                      for c in d["message"].get("content") or []:
+                          if isinstance(c, dict) and c.get("type") == "tool_result" and c.get("is_error"):
+                              errors += 1
+                              bad.append(str(c.get("content"))[:300])
+                  if d.get("type") == "result":
+                      res = d
+              print("==", log.parent.name, log.name, "| turns", res.get("num_turns"), "| cost", res.get("total_cost_usd"),
+                    "| tool calls", tools, "| tool errors", errors)
+              for b in bad[:4]:
+                  print("   tool error:", b.replace("\n", " "))
+              print("   last text:", last[:900].replace("\n", " "))
+          PY
       - name: Report
         if: always()
         run: |
