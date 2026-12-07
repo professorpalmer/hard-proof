@@ -238,7 +238,8 @@ def decode_source(data: bytes) -> str:
     try:
         encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
         return data.decode(encoding, errors="replace")
-    except (SyntaxError, LookupError):
+    except (SyntaxError, LookupError, ValueError):
+        # No encoding line, or one that names no codec or a codec that does not decode (`undefined`).
         return data.decode("utf-8", errors="replace")
 
 

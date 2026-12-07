@@ -355,6 +355,8 @@ class FunctionsOfTest(unittest.TestCase):
         self.assertEqual(decode_source("﻿x = 'é'\n".encode("utf-8")), "x = 'é'\n")
         # An encoding line that names no encoding: UTF-8, as before.
         self.assertEqual(decode_source(b"# coding: no-such-codec\nx = 1\n"), "# coding: no-such-codec\nx = 1\n")
+        # A codec that does not decode.
+        self.assertEqual(decode_source(b"# coding: undefined\nx = 1\n"), "# coding: undefined\nx = 1\n")
 
     def test_a_byte_order_mark_is_not_a_syntax_error(self):
         from hpflow.commands import functions_of
