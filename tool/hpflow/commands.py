@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import ast
+import io
 import posixpath
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import threading
+import tokenize
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -229,10 +232,29 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
 
 # ---------------------------------------------------------------- targets
 
+def decode_source(data: bytes) -> str:
+    """The text of Python source bytes, decoded as Python decodes a file: with the encoding of a PEP 263 line or of
+    a byte order mark, else UTF-8. The line ends stay as they are, so the line numbers are those of git."""
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+        return data.decode(encoding, errors="replace")
+    except (SyntaxError, LookupError):
+        return data.decode("utf-8", errors="replace")
+
+
 def source_text(path: Path) -> str:
     """The text of a source file for `functions_of`. Bytes, not text mode: text mode makes a line end of each lone
     carriage return, and git does not, so the line numbers would not be those of git."""
-    return path.read_bytes().decode("utf-8", errors="replace")
+    return decode_source(path.read_bytes())
+
+
+def git_source(repo: Path, ref: str, path: str) -> str:
+    """The text of a Python file at a commit, decoded as `decode_source` does. "" when git cannot show it."""
+    try:
+        p = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{path}"], capture_output=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return decode_source(p.stdout) if p.returncode == 0 else ""
 
 
 def parse_module(source: str) -> Optional[ast.Module]:
@@ -398,13 +420,13 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             path = f["new"] or f["old"]
             if not path or not path.endswith(".py") or not in_paths(path, audit["paths"]):
                 continue
-            new_text = git(repo, "show", f"{b}:{f['new']}")[1] if f["new"] else ""
+            new_text = git_source(repo, b, f["new"]) if f["new"] else ""
             if f["new"] and parse_module(new_text) is None:
                 # Not "removed": the functions can still be there, and no function of the file can be a target.
                 skipped.append({"file": path, "function": None, "reason": "the file does not parse at the end of the range"})
                 continue
             new_fns = functions_of(new_text) if f["new"] else []
-            old_fns = functions_of(git(repo, "show", f"{a}:{f['old']}")[1]) if f["old"] else []
+            old_fns = functions_of(git_source(repo, a, f["old"])) if f["old"] else []
             # A function is its qualified name and `nth`. The change touched a function of the new file when a
             # hunk added a line to it, or when a hunk removed a line from the definition that it had before.
             before = {(fn["function"], fn["nth"]): fn for fn in old_fns}

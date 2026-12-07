@@ -340,10 +340,21 @@ class FunctionsOfTest(unittest.TestCase):
         self.assertEqual([(f["function"], f["start"], f["end"]) for f in fns], [("f", 2, 3)])
 
     def test_a_very_deep_expression_gives_no_function(self):
-        from hpflow.commands import functions_of, parse_module
-        source = "x = 1" + " + 1" * 100000 + "\n"
-        self.assertIsNone(parse_module(source))
-        self.assertEqual(functions_of(source), [])
+        from unittest import mock
+        from hpflow import commands
+        # How deep an expression must be for RecursionError differs between Python versions, so the parse raises it.
+        with mock.patch.object(commands.ast, "parse", side_effect=RecursionError("maximum recursion depth exceeded")):
+            self.assertIsNone(commands.parse_module("x = 1\n"))
+            self.assertEqual(commands.functions_of("def f():\n    pass\n"), [])
+
+    def test_the_encoding_line_of_a_file_is_used(self):
+        from hpflow.commands import decode_source, functions_of
+        data = "# -*- coding: latin-1 -*-\ndef café():\n    return 1\n".encode("latin-1")
+        self.assertEqual([f["function"] for f in functions_of(decode_source(data))], ["café"])
+        # No encoding line: UTF-8, also with a byte order mark.
+        self.assertEqual(decode_source("﻿x = 'é'\n".encode("utf-8")), "x = 'é'\n")
+        # An encoding line that names no encoding: UTF-8, as before.
+        self.assertEqual(decode_source(b"# coding: no-such-codec\nx = 1\n"), "# coding: no-such-codec\nx = 1\n")
 
     def test_a_byte_order_mark_is_not_a_syntax_error(self):
         from hpflow.commands import functions_of
@@ -361,6 +372,17 @@ class NamedLinesTest(FlowCase):
         self.assertEqual(code, 0, r)
         lines = {t["function"]: t["lines"] for t in json.loads((self.out / "targets.json").read_text())["targets"]}
         self.assertEqual(lines, {"f": [1, 2], "g": [4, 5]})
+
+    def test_a_file_with_an_encoding_line_gives_its_functions(self):
+        source = "# -*- coding: latin-1 -*-\ndef café():\n    return 1\n"
+        (self.repo / "pkg" / "lat.py").write_bytes(source.encode("latin-1"))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "lat")
+        self.init()
+        code, r = self.hpf("targets", "--file", "pkg/lat.py", "--redo")
+        self.assertEqual((code, r["targets"]), (0, ["pkg/lat.py:café"]), r)
+        code, r = self.hpf("targets", "--changed", "HEAD~1..HEAD", "--redo")
+        self.assertEqual((code, r["targets"]), (0, ["pkg/lat.py:café"]), r)
 
     def test_a_changed_file_that_does_not_parse_is_not_removed(self):
         (self.repo / "pkg" / "mod.py").write_text((self.repo / "pkg" / "mod.py").read_text() + "\ndef broken(:\n")
