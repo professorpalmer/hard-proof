@@ -240,7 +240,8 @@ def parse_module(source: str) -> Optional[ast.Module]:
     mark is valid Python, and the mark is not a line."""
     try:
         return ast.parse(source[1:] if source.startswith("\ufeff") else source)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        # A source with a null byte gives ValueError, and a very deep expression (generated code) RecursionError.
         return None
 
 

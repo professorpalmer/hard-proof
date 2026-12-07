@@ -339,6 +339,12 @@ class FunctionsOfTest(unittest.TestCase):
         fns = functions_of("x = 1 + \\\r    2\ndef f():\n    pass\n")
         self.assertEqual([(f["function"], f["start"], f["end"]) for f in fns], [("f", 2, 3)])
 
+    def test_a_very_deep_expression_gives_no_function(self):
+        from hpflow.commands import functions_of, parse_module
+        source = "x = 1" + " + 1" * 100000 + "\n"
+        self.assertIsNone(parse_module(source))
+        self.assertEqual(functions_of(source), [])
+
     def test_a_byte_order_mark_is_not_a_syntax_error(self):
         from hpflow.commands import functions_of
         fns = functions_of("﻿def f():\n    pass\n\ndef g():\n    pass\n")
