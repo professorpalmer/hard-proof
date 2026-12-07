@@ -214,6 +214,13 @@ class TargetsTest(FlowCase):
         code, r = self.hpf("targets", "--function", "pkg/mod.py:nothing")
         self.assertEqual(code, 2, r)
 
+    def test_a_named_path_in_another_form_is_one_target(self):
+        self.init()
+        code, r = self.hpf("targets", "--function", "./pkg/mod.py:sub", "pkg/mod.py:sub", "--redo")
+        self.assertEqual((code, r["targets"]), (0, ["pkg/mod.py:sub"]), r)
+        code, r = self.hpf("targets", "--function", "../pkg/mod.py:sub", "--redo")
+        self.assertEqual(code, 2, r)
+
 
 class FixCheckTest(unittest.TestCase):
     def test_a_very_large_related_test_file_is_not_run(self):

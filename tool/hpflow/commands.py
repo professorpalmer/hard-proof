@@ -405,8 +405,9 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             if ":" not in spec:
                 raise UsageError(f"--function takes FILE:NAME, not {spec}")
             file, name = spec.rsplit(":", 1)
-            wanted.append((file, name))
-        wanted += [(file, None) for file in files or []]
+            wanted.append((repo_path(file, "--function"), name))
+        # The form of git, so `./pkg/m.py` and `pkg/m.py` give one target with the id that `--changed` gives it.
+        wanted += [(repo_path(file, "--file"), None) for file in files or []]
         for file, name in wanted:
             path = ctx.src / file
             if not path.is_file():
