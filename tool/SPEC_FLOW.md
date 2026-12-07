@@ -42,8 +42,8 @@ Read them with `cat`. Do not change them. The study scripts depend on a data set
   difference from the visit before it. Report cost as "API-equivalent" and say that plan billing can apply.
 - Run folders of workers have a hash for a name (no word such as test, eval, bug, or the name of a
   function in the path), below `DIR/runs/`.
-- Workers get a source snapshot, never the repository of the user: `git archive <ref>` of the
-  configured paths into `DIR/src`, copied into each run folder as `project/` (use `cp -Rc` on macOS when available).
+- Workers get a source snapshot, never the repository of the user: the files of the configured
+  paths at `<ref>` (`git checkout-index` from a temporary index, so `export-ignore` does not apply) into `DIR/src`, copied into each run folder as `project/` (use `cp -Rc` on macOS when available).
 - Model names are parameters. Defaults: review `sonnet`, verify `opus` and `sonnet`, fix `opus`,
   judge `sonnet` (map: haiku `claude-haiku-5-5`, sonnet `claude-sonnet-5-5`, opus `claude-opus-5-5`; a full model id passes through).
   Adapter `claude-code`. `--concurrency N` (default 8).

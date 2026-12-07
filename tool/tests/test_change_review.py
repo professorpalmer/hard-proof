@@ -245,6 +245,21 @@ class CommitTreeTest(ChangeCase):
         self.assertEqual(sorted(x.name for x in tree.iterdir()), ["pkg"])
 
 
+    def test_a_file_with_export_ignore_is_in_the_folders(self):
+        from hpflow import commands
+        from hpflow.common import git
+        (self.repo / ".gitattributes").write_text("pkg/mod.py export-ignore\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "attributes")
+        self.init()
+        # The snapshot of init and the folders of the change review and of the gate.
+        self.assertTrue((self.out / "src" / "pkg" / "mod.py").is_file())
+        ctx = types.SimpleNamespace(out=self.out)
+        tree = commands.commit_tree(ctx, self.repo, "HEAD", ["pkg"], "gate")
+        self.assertEqual(sorted(x.name for x in (tree / "pkg").iterdir()), ["__init__.py", "mod.py"])
+        self.assertEqual(sorted(x.name for x in self.out.iterdir() if x.suffix == ".index"), [])
+
+
 class AuditChangeReviewTest(ChangeCase):
     def audit(self, *extra: str) -> tuple:
         return self.hpf("audit", "--repo", str(self.repo), "--ref", "HEAD", "--python", sys.executable,

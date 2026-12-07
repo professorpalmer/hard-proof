@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import adapters, briefs, outside
 from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree, digest,
                      find_python, git, git_status, is_test_file, lines_of, project_python, read_json, repro_state,
-                     run_snippet, sh, shell_python, shell_quote, write_json)
+                     run_snippet, shell_python, shell_quote, write_json)
 from .fixcheck import check as fix_check
 from .direct import check_template
 from .runner import Runner, agent_graph
@@ -216,13 +216,9 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
         if ctx.src.exists():
             shutil.rmtree(ctx.src)
         ctx.src.mkdir(parents=True)
-        tarball = ctx.out / "src.tar"
-        code, detail = git(root, "archive", "-o", str(tarball), commit, *paths)
-        if code == 0:
-            code, detail = sh(["tar", "-x", "-f", str(tarball), "-C", str(ctx.src)])
-        tarball.unlink(missing_ok=True)
+        code, detail = write_commit(root, commit, paths, ctx.src, ctx.out / "src.index")
         if code != 0:
-            raise StepError(f"git archive failed: {detail[-300:]}")
+            raise StepError(f"git checkout-index failed: {detail[-300:]}")
         snapshot = "written"
     write_json(ctx.out / "audit.json", audit)
     return {"command": "init", "ok": True, "audit": audit, "snapshot": snapshot, "src": str(ctx.src)}
@@ -743,6 +739,26 @@ def range_refs(repo: Path, changed: str) -> Tuple[str, str]:
     return a, b
 
 
+def write_commit(repo: Path, commit: str, paths: List[str], dest: Path, index: Path) -> Tuple[int, str]:
+    """Write the files below `paths` of `commit` into the folder `dest`, as a checkout writes them. A path that the
+    commit does not have gives no file, so a commit with none of the paths gives an empty folder.
+
+    Not `git archive`: it leaves out each file that `.gitattributes` marks `export-ignore`, and it changes a file
+    with `export-subst`. A temporary index `index` holds the commit, and `git checkout-index` writes the files."""
+    env = {"GIT_INDEX_FILE": str(index.resolve())}
+    try:
+        code, out = git(repo, "read-tree", commit, env=env)
+        if code != 0:
+            return code, out
+        code, names = git(repo, "ls-files", "-z", "--", *paths, env=env)
+        if code != 0 or not names:
+            return code, names
+        return git(repo, "checkout-index", "-f", "-z", f"--prefix={dest.resolve().as_posix()}/", "--stdin",
+                   env=env, stdin=names)
+    finally:
+        index.unlink(missing_ok=True)
+
+
 def commit_tree(ctx: Context, repo: Path, commit: str, paths: List[str], kind: str) -> Path:
     """The folder `<out>/<kind>/<commit>` with the audited paths of a commit. A path that the commit does not
     have is left out. The folder is written one time."""
@@ -750,18 +766,10 @@ def commit_tree(ctx: Context, repo: Path, commit: str, paths: List[str], kind: s
     if tree.is_dir():
         return tree
     tree.mkdir(parents=True)
-    tarball = ctx.out / f"{kind}.tar"
-    there = [p for p in paths if git(repo, "cat-file", "-e", f"{commit}:{p}")[0] == 0]
-    if not there:
-        # `git archive` with no path writes the whole commit. A commit with none of the paths gives an empty folder.
-        return tree
-    code, detail = git(repo, "archive", "-o", str(tarball), commit, *there)
-    if code == 0:
-        code, detail = sh(["tar", "-x", "-f", str(tarball), "-C", str(tree)])
-    tarball.unlink(missing_ok=True)
+    code, detail = write_commit(repo, commit, paths, tree, ctx.out / f"{kind}.index")
     if code != 0:
         shutil.rmtree(tree, ignore_errors=True)
-        raise StepError(f"git archive failed: {detail[-300:]}")
+        raise StepError(f"git checkout-index failed: {detail[-300:]}")
     return tree
 
 

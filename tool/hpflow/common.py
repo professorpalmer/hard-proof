@@ -283,12 +283,13 @@ def lines_of(text: str) -> List[str]:
     return lines
 
 
-def git(repo: Path, *args: str, timeout: float = 600) -> Tuple[int, str]:
+def git(repo: Path, *args: str, timeout: float = 600, env: Optional[Dict[str, str]] = None,
+        stdin: Optional[str] = None) -> Tuple[int, str]:
     """Run git in `repo`. Each path that a command gets after "--" is a literal name, not a pattern: a file can
     have "*", "?" or "[" in its name. The output is exact: git ends its own lines with a line feed on each system,
-    and a carriage return in a name or in a file is content."""
-    code, out, err = run_group(["git", "-C", str(repo), *args], timeout=timeout,
-                               env=dict(os.environ, GIT_LITERAL_PATHSPECS="1"), exact=True)
+    and a carriage return in a name or in a file is content. `env` adds variables to the environment."""
+    code, out, err = run_group(["git", "-C", str(repo), *args], timeout=timeout, stdin=stdin,
+                               env=dict(os.environ, GIT_LITERAL_PATHSPECS="1", **(env or {})), exact=True)
     if code is None:
         return 124, "timeout"
     return code, out if code == 0 else out + err

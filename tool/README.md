@@ -619,8 +619,9 @@ does not repeat a worker run that has a stored result. `--redo` makes the
 runs again. A stored run with a launch error runs again.
 
 - `init --repo PATH --ref REF [--paths ...] [--python PATH] [--test-cmd "..."]`:
-  write `audit.json` and the snapshot `src/` (`git archive` of the paths at
-  the commit of `REF`). The default paths are each top-level folder with an
+  write `audit.json` and the snapshot `src/` (the files of the paths at the
+  commit of `REF`, as a checkout writes them, also a file with
+  `export-ignore`). The default paths are each top-level folder with an
   `__init__.py`, and `tests`, `docs`, `README.md` and `pyproject.toml` when
   they are present. `--python` is the Python of the project: it runs each
   repro and the test command, and it is `python3` in the shell of each
