@@ -647,7 +647,9 @@ runs again. A stored run with a launch error runs again.
   run gives the same result. Else it stays
   at grade 0 with the reason (no repro file, an import error, a timeout, an
   exception, or two results on one source). Each repro runs with a fixed hash
-  seed, so the text of a set of strings is the same on each run.
+  seed, so the text of a set of strings is the same on each run. The report
+  lists each finding that was dropped because it names a function that is
+  not in the list of the run (`dropped_findings`).
 - `change --changed A..B [--adapter NAME] [--model sonnet] [--passes 1] [--max-promises 12] [--repro-timeout 60]`:
   the review of the change as a whole (see the section with that name) and
   write `change.json`. One session lists the statements of the change and
@@ -671,6 +673,9 @@ runs again. A stored run with a launch error runs again.
   stored review. A finding has grade 2 when each verifier says `real`. Duplicates fold into one bug (the `duplicate_of` field of the
   first model). Writes `verify.json`, `confirmed.json` and `REPORT.md` (one
   table for each class: confirmed, real but not reachable, by design, mixed).
+  Each repro in `confirmed.json` has the digest of its file. When a repro
+  file no longer has that digest (`review --redo` wrote another file there),
+  `gate --ref` keeps the bug open and `fix` refuses it: run `verify` again.
 - `fix [--adapter NAME] [--base REF] [--only BUG ...] [--model opus] [--judge-model sonnet] [--rules TEXT]`:
   for each source file with confirmed bugs, a git worktree `fix/<slug>` on a
   new branch `hpfix/<slug>` from `--base` (default: the audited commit), in
@@ -703,8 +708,10 @@ runs again. A stored run with a launch error runs again.
 - `gate [--ref REF] [--repro-timeout 60]`: pass only when the audit is
   complete and each confirmed bug is closed or waived. The report lists each
   bug with its state and the reason. No model call. With `--ref`, a repro
-  that gives a new result runs a second time: a result that changes from run
-  to run does not close the bug.
+  that gives a new result also runs on the snapshot of the audited commit.
+  When it does not give the stored result there, the result changes from run
+  to run and does not close the bug. An audit folder with no snapshot gets a
+  second run on the commit of `--ref`, and two results there do not close the bug.
 
 Model names: on the `claude-code` adapter, `haiku`, `sonnet` and `opus` map to
 `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`. A full model id

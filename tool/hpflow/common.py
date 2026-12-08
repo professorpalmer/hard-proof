@@ -424,7 +424,8 @@ def in_snippet(frame, event, arg):
 def trace(frame, event, arg):
     return in_snippet if frame.f_code.co_filename == path else None
 try:
-    code = compile(open(path, encoding="utf-8").read(), path, "exec")
+    # Python runs a file with a byte order mark, so the runner reads it the same way.
+    code = compile(open(path, encoding="utf-8-sig").read(), path, "exec")
     # The top level of the snippet is traced too, as it can catch a failed import.
     sys.settrace(trace)
     try:
@@ -495,9 +496,15 @@ def snapshot_result(result: str, tree: Path, src: Path) -> str:
 def path_forms(path: Path) -> List[str]:
     """The forms in which a result can hold `path`: as text, in repr form and with slashes. repr() doubles a
     backslash and escapes a character such as a no-break space, and the repr of a list or a tuple holds the repr of
-    each text in it."""
+    each text in it. The repr of a text with both quote characters escapes an apostrophe, and the repr of bytes
+    (the runner keeps it for a bytes result) escapes each byte that is not ASCII. Each repr form is made for the
+    text with slashes too, as on Windows that is another text."""
     here = path.resolve()
-    return [str(here), str(here).replace("\\", "\\\\"), repr(str(here))[1:-1], here.as_posix()]
+    forms = [str(here), str(here).replace("\\", "\\\\")]
+    for text in (str(here), here.as_posix()):
+        data = os.fsencode(text)
+        forms += [text, repr(text)[1:-1], repr(text + '"')[1:-2], repr(data)[2:-1], repr(data + b'"')[2:-2]]
+    return forms
 
 
 # The flags of a run that did not reach the code (see RUNNER).

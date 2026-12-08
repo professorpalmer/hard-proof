@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import difflib
+import hashlib
 import io
 import posixpath
 import re
@@ -549,6 +551,7 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             new_fns = functions_of(new_text) if f["new"] else []
             old_text = git_source(repo, a, f["old"]) if f["old"] else ""
             old_fns = functions_of(old_text)
+            old_parsed = parse_module(old_text) is not None
             # The change touched a function of the new file when a hunk added a line to it, when a hunk removed a
             # line from the definition that it had before, or when it now holds an old line from outside that
             # definition (a removed `def` line joins the body of the next function to it).
@@ -563,7 +566,10 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
                 if overlaps(fn, f["new_ranges"]) or (was is not None and overlaps(was, f["old_ranges"])):
                     return True
                 if was is None:
-                    return False
+                    # A new qualified name: an edit of an outer line (a class line) can rename a method and leave
+                    # each line of it, and the old name is then reported removed. An old file that did not parse
+                    # has no names, so there only the added lines count.
+                    return old_parsed
                 if not moves:
                     moves.extend((k, new_line(k, f.get("hunks") or [])) for k in range(1, old_text.count("\n") + 2))
                 return any(x is not None and not was["start"] <= k <= was["end"] and fn["start"] <= x <= fn["end"]
@@ -577,7 +583,8 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
                     skipped.append({"file": path, "function": None, "reason": "test file"})
                 continue
             for fn in old_fns:
-                # A definition that the new file does not have. No diff can drop it and leave its lines.
+                # A definition that the new file does not have under its qualified name. A renamed one is a target
+                # under its new name (see `touched`).
                 if id(fn) not in kept:
                     skipped.append({"file": path, "function": fn["function"], "reason": "removed"})
             for j, fn in enumerate(new_fns):
@@ -689,8 +696,14 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
         return {"run_result": got, "grade": 1, "result": got["result"]}
     if got.get("error") == "timeout":
         reason = f"the repro timed out ({repro_timeout} seconds)"
-    elif got.get("error") in MISSING:
+    elif got.get("error") == "no output":
+        # The interpreter stopped (os._exit, a crash), so nothing was raised.
+        reason = "the repro process ended without a result" + (f": {got.get('message')}" if got.get("message") else "")
+    elif got.get("error") in ("ImportError", "ModuleNotFoundError") or (got.get("error") in MISSING and got.get("not_imported")):
         reason = f"the repro cannot import the function: {got.get('error')}: {got.get('message')}"
+    elif got.get("error") in MISSING:
+        # The function can raise such an error itself, so the class name does not show a failed import.
+        reason = f"run() raised {got.get('error')} (a name may be missing): {got.get('message')}"
     else:
         reason = f"run() raised {got.get('error')}: {got.get('message')}"
     return {"run_result": got, "grade": 0, "reason": reason}
@@ -763,6 +776,7 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
         by_name = {target_label(t): t for t in mine}
         seen: Dict[str, int] = {}
         used: set = set()
+        dropped: List[str] = []
         # The group decides the brief, so it decides the rules: a file chunk can hold one function.
         single = group == "function"
         for i, f in enumerate(items[:5] if single else items):
@@ -771,7 +785,7 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
             n = f.get("n", i + 1)
             t = mine[0] if single else by_name.get(str(f.get("function")))
             if t is None:
-                r["note_unknown_function"] = f"finding {n} names a function that is not in the list"
+                dropped.append(f"finding {n} names a function that is not in the list")
                 continue
             seen[t["id"]] = seen.get(t["id"], 0) + 1
             if not single and seen[t["id"]] > briefs.PER_FUNCTION:
@@ -782,6 +796,10 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
                    "repro": str(folder / f"finding_{n}.py")}
             row.update(repro_grade(ctx, folder / f"finding_{n}.py", python, repro_timeout, import_root))
             out.append(row)
+        if dropped:
+            # Not `note`: the run reviewed its functions. The record must still show each finding that was dropped.
+            r["note_unknown_function"] = "; ".join(dropped)
+            ctx.save(r["run"], r)
         return out
 
     for rows in pool_map(ctx, gate, records):
@@ -794,7 +812,9 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
               "reused": sum(1 for _, n in results if not n), "group": group, "findings": len(findings),
               "grade_1": sum(1 for f in findings if f["grade"] == 1),
               "grade_0": [{"id": f["id"], "reason": f["reason"]} for f in findings if f["grade"] == 0],
-              "failed_runs": failed}
+              "failed_runs": failed,
+              "dropped_findings": [{"run": r["run"], "reason": r["note_unknown_function"]}
+                                   for r in records if r.get("note_unknown_function")]}
     report.update(adapter_report(ctx, adapter))
     report.update(costs(records))
     return report
@@ -1031,23 +1051,40 @@ def change_grade(ctx: Context, base: Path, snippet: Path, kind: Any, python: str
     return row
 
 
-def changed_definition(ctx: Context, base: Path, file: str, name: str) -> Optional[int]:
+def changed_definition(ctx: Context, base: Path, file: str, name: str,
+                       renames: Optional[Dict[str, Optional[str]]] = None) -> Optional[int]:
     """The first line of the one definition with the name `name` in `file` that the change made or edited, else None.
 
     A finding of the change review names a function and no line. A property getter and its setter share one name,
-    and the change review is about the definition that the change touched."""
-    texts = []
-    for root in (ctx.src, base):
+    and the change review is about the definition that the change touched.
+
+    `renames`: the old path of each changed file of `git diff -M` (None for an added file), as `cmd_change` gives
+    it. A file that it does not list kept its path, and so did each file when there is no map."""
+    old_file = (renames or {}).get(file, file)
+    old = base / old_file if old_file else None
+    fns, lines = [], []
+    for path in (ctx.src / file, old):
         try:
-            source = source_text(root / file)
+            source = source_text(path) if path is not None else ""
         except OSError:
             source = ""
-        lines = source.split("\n")
-        texts.append([(fn, "\n".join(lines[fn["start"] - 1:fn["end"]])) for fn in functions_of(source)
-                      if fn["function"] == name or fn["function"].endswith("." + name)])
-    before = {text for _, text in texts[1]}
-    changed = [fn for fn, text in texts[0] if text not in before]
-    return changed[0]["start"] if len(changed) == 1 else None
+        fns.append(functions_of(source))
+        lines.append(source.split("\n"))
+    # Each new definition is compared with its own old version, paired by its lines as `cmd_targets` pairs them: a
+    # text equal to another old definition does not make it unchanged. The hunks are those of a `-U0` diff.
+    matcher = difflib.SequenceMatcher(None, lines[1], lines[0], autojunk=False)
+    hunks = [(i1 if i1 == i2 else i1 + 1, i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag != "equal"]
+    pairs = pair_definitions(fns[1], fns[0], hunks)
+
+    def text(k: int, fn: Dict[str, Any]) -> str:
+        return "\n".join(lines[k][fn["start"] - 1:fn["end"]])
+
+    changed = [fn for j, fn in enumerate(fns[0]) if j not in pairs or text(0, fn) != text(1, pairs[j])]
+    # As in `place_claim`: the exact name comes first, and a method with the name counts only when none has it.
+    named = [fn for fn in changed if fn["function"] == name]
+    if not any(fn["function"] == name for fn in fns[0]):
+        named = [fn for fn in changed if fn["function"].endswith("." + name)]
+    return named[0]["start"] if len(named) == 1 else None
 
 
 def survey_done(r: Dict[str, Any]) -> bool:
@@ -1148,6 +1185,17 @@ def cmd_change(ctx: Context, changed: str, model: Optional[str], repro_timeout: 
     results += pool_map(ctx, attempt, tried)
     records = [r for r, _ in results]
     by_text = {q["promise"]: q for q in promises}
+    renames: List[Dict[str, Optional[str]]] = []
+    renames_lock = threading.Lock()
+
+    def old_paths() -> Dict[str, Optional[str]]:
+        # The old path of each file of the diff, as git paired them with -M. Read one time, and only for a finding
+        # that needs it.
+        with renames_lock:
+            if not renames:
+                renames.append({f["new"]: f["old"] for f in changed_files(repo, commits[0], commits[1], audit["paths"])
+                                if f["new"]})
+            return renames[0]
 
     def gate(r: Dict[str, Any]) -> List[Dict[str, Any]]:
         folder = Path(r["folder"])
@@ -1177,7 +1225,9 @@ def cmd_change(ctx: Context, changed: str, model: Optional[str], repro_timeout: 
             claim, why = place_claim(ctx, audit, entry)
             line = None
             if claim is None and "functions have the name" in str(why) and not Path(file).is_absolute():
-                line = changed_definition(ctx, base, file.replace("\\", "/"), entry["function"])
+                # The map of git has plain paths, and a worker can give `./pkg/m.py`.
+                line = changed_definition(ctx, base, posixpath.normpath(file.replace("\\", "/")), entry["function"],
+                                          old_paths())
             if line is not None:
                 # Several definitions have the name, and the change touched one of them.
                 claim, why = place_claim(ctx, audit, dict(entry, line=line))
@@ -1268,6 +1318,30 @@ def claim_key(c: Dict[str, Any]) -> str:
         repro = b""
     # A finding of grade 0 can have no `expected`, and `status` compares its key with the key of a verdict.
     return digest("claim", c["claim"], c.get("expected"), c.get("reached"), repro)
+
+
+def repro_digest(path: Path) -> Optional[str]:
+    """The sha256 of the bytes of a repro file, or None when it cannot be read."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def repro_matches(findings: Optional[List[Dict[str, Any]]], b: Dict[str, Any], rp: Dict[str, Any]) -> bool:
+    """True when the repro `rp` of the confirmed bug `b` is still the file that the verifiers read.
+
+    `review --redo` can write another repro to the path of a finding, also with no finding listed for it. `verify`
+    stores the digest of each repro. An entry of an older `verify` has none: its repro must still fit a claim key of
+    the bug, as `claim_key` holds the repro. With no claim keys, or no finding with the id, the older rule holds and
+    the repro counts."""
+    if rp.get("repro_digest") is not None:
+        return repro_digest(Path(rp["path"])) == rp["repro_digest"]
+    keys = b.get("claim_keys")
+    now_ = [f for f in findings or [] if f.get("id") == rp.get("finding")]
+    if keys is None or not now_:
+        return True
+    return any(claim_key(f) in keys for f in now_)
 
 
 def given_verdicts(r: Dict[str, Any]) -> Dict[int, Dict[str, Any]]:
@@ -1394,7 +1468,8 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
                          "what_goes_wrong": info.get("what_goes_wrong"), "caller": info.get("caller"),
                          "severity": info.get("severity"), "fix_idea": info.get("fix_idea"),
                          "repros": [{"finding": x["id"], "k": x["k"], "path": x["repro"], "result_now": x["result_now"],
-                                     "result_flags": x["result_flags"]} for x in members]})
+                                     "result_flags": x["result_flags"], "repro_digest": repro_digest(Path(x["repro"]))}
+                                    for x in members]})
     write_json(ctx.out / "verify.json", {"adapter": adapter, "models": mids, "group": group, "staged": staged,
                                          "runs": [r["run"] for r in records],
                                          "claims": claims_out})
@@ -1627,8 +1702,9 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         g = groups.setdefault(b["file"], {"slug": s, "file": b["file"],
                                           "test_file": f"{tests_dir}/test_hpfix_{s.replace('-', '_')}.py", "bugs": []})
         g["bugs"].append(b)
+    findings = all_findings(ctx)
 
-    def one(g: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    def one(g: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[bool]]:
         # The models and the rules change the fix, so a run with others does not reuse the stored one.
         rid = digest("fix", audit["commit"], base_commit, g["slug"], *adapter_key(adapter, template, ctx.effort),
                      *sorted(b["id"] for b in g["bugs"]), *fix_key(adapter, model, judge_model, rules_text))
@@ -1659,7 +1735,14 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             result.update(status="error", refused=True, error=f"the branch {branch} has commits that are not in "
                           f"the base {base_commit[:12]}, and hpflow does not delete them: delete or rename the branch, "
                           "or give a --base that holds its commits, then run `fix` again")
-            return result, True
+            # None: no worker ran, and no stored run was reused.
+            return result, None
+        moved = [f"{b['id']} claim {rp['k']}" for b in g["bugs"] for rp in b["repros"] if not repro_matches(findings, b, rp)]
+        if moved:
+            # As in `gate`: the worker must not fix the bug against the repro of another claim.
+            result.update(status="error", refused=True, error="the repro files of " + ", ".join(moved) + " are not the "
+                          "ones that the verifiers read: run `verify` again, then run `fix` again")
+            return result, None
         info = ctx.out / "fixinfo" / g["slug"]
         # No run owns the worktree until this run saves its record: a run with the same id can stop half way.
         set_owner(ctx, tree, None)
@@ -1675,7 +1758,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             result.update(status="error", error="worktree", detail=out[-300:])
             ctx.save(rid, result)
             set_owner(ctx, tree, rid)
-            return result, True
+            return result, None
         if info.exists():
             shutil.rmtree(info)
         info.mkdir(parents=True)
@@ -1726,7 +1809,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
     ok = all(not r.get("error") and (r.get("check") or {}).get("verdict") == "accept" and r.get("judge") == "PASS"
              for r in records)
     report = {"command": "fix", "ok": ok, "base": base_commit, "worktrees": rows,
-              "worker_runs": sum(1 for _, n in results if n), "reused": sum(1 for _, n in results if not n),
+              "worker_runs": sum(1 for _, n in results if n), "reused": sum(1 for _, n in results if n is False),
               "note": "hpflow does not commit, push or merge. Review each worktree and commit it yourself."}
     report.update(adapter_report(ctx, adapter))
     report.update(costs(records))
@@ -1956,6 +2039,7 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
     waivers = read_json(ctx.out / "waivers.json", {})
     fix = read_json(ctx.out / "fix.json")
     fixed = accepted_fixes(fix_records(ctx, fix), confirmed, ctx.out)
+    findings = all_findings(ctx)
     tree: Optional[Path] = None
     commit: Optional[str] = None
     python = ""
@@ -1982,14 +2066,23 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
                     # No repro ran, so it does not show a new result.
                     unknown.append(f"claim {rp['k']}: no repro file {rp['path']}")
                     continue
+                if not repro_matches(findings, b, rp):
+                    # The repro of another claim says nothing about this bug.
+                    unknown.append(f"claim {rp['k']}: the repro file is not the one that the verifiers read (run `verify` again)")
+                    continue
                 first = got = run_snippet(tree, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
                                           import_root=audit.get("import_root") or "")
                 if got.get("ok") and isinstance(got.get("result"), str):
                     got = dict(got, result=snapshot_result(got["result"], tree, ctx.src))
                 state = repro_state(got, rp["result_now"], rp.get("result_flags"))
                 if state == "new" and got.get("ok"):
-                    # A result that changes from run to run is new on each run, also on the audited commit.
-                    reason = unsteady(ctx, tree, Path(rp["path"]), python, repro_timeout, audit.get("import_root") or "", first)
+                    # A result that changes from run to run is new on each run, also on the audited commit. So the
+                    # repro must still give the stored result on the snapshot of the audited commit. A second run on
+                    # the new commit does not tell: a fix can put a value of the run, such as a commit id, in the result.
+                    # An audit folder with no snapshot has only the new commit, so there the second run is the check.
+                    where, before = (ctx.src, {"result": rp["result_now"]}) if ctx.src.is_dir() else (tree, first)
+                    reason = unsteady(ctx, where, Path(rp["path"]), python, repro_timeout, audit.get("import_root") or "",
+                                      before)
                     if reason:
                         unknown.append(f"claim {rp['k']}: {reason}")
                         continue

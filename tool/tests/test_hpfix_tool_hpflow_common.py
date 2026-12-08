@@ -503,5 +503,66 @@ class EscapedPathTest(unittest.TestCase):
             self.assertEqual(common.snapshot_result("1", tree, src), "1")
 
 
+class ByteOrderMarkTest(unittest.TestCase):
+    """Bug 09682741919554342522: a snippet with a UTF-8 byte order mark did not compile."""
+
+    def run_bytes(self, data: bytes) -> dict:
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            root = Path(tmp).resolve()
+            (root / "tree").mkdir()
+            (root / "r.py").write_bytes(data)
+            return run_snippet(root / "tree", root / "r.py", root / "home", sys.executable)
+
+    def test_a_snippet_with_a_byte_order_mark_runs(self):
+        got = self.run_bytes(b"\xef\xbb\xbfdef run():\n    return 'ran'\n")
+        self.assertEqual((got.get("ok"), got.get("result")), (True, "ran"), got)
+        # Near inputs keep their old result: a file without the mark runs, a mark inside the code is an error.
+        got = self.run_bytes("def run():\n    return 'caf\xe9'\n".encode("utf-8"))
+        self.assertEqual((got.get("ok"), got.get("result")), (True, "caf\xe9"), got)
+        got = self.run_bytes(b"def run():\n    return 1\n\xef\xbb\xbfx = 1\n")
+        self.assertEqual((got.get("ok"), got.get("error")), (False, "SyntaxError"), got)
+
+
+class QuotedAndBytesPathTest(unittest.TestCase):
+    """Bugs 17304509151374396899, 15384394031798283351 and 02750498325655426774: an apostrophe that repr() escapes
+    and a path in the repr of bytes were not mapped."""
+
+    folders = EscapedPathTest.folders
+
+    def test_an_escaped_apostrophe_is_mapped(self):
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            tree, src = self.folders(tmp, "o'brien")
+            result = repr(['File "%s", line 1' % (tree / "m.py")])
+            self.assertIn("\\'", result)
+            self.assertTrue(any(form in result for form in common.path_forms(tree)))
+            got = common.snapshot_result(result, tree, src)
+            self.assertEqual(got, repr(['File "%s", line 1' % (src / "m.py")]))
+            # Near inputs keep their old result: the apostrophe without a double quote is not escaped.
+            self.assertEqual(common.snapshot_result(str(tree / "m.py"), tree, src), str(src / "m.py"))
+            self.assertEqual(common.snapshot_result(repr([str(tree / "m.py")]), tree, src), repr([str(src / "m.py")]))
+
+    def test_a_non_ascii_path_in_a_bytes_repr_is_mapped(self):
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            tree, src = self.folders(tmp, "caf\xe9")
+            got = common.snapshot_result(repr(os.fsencode(str(tree / "m.py"))), tree, src)
+            self.assertEqual(got, repr(os.fsencode(str(src / "m.py"))))
+            # On Windows the text with slashes is another text, so its bytes need a form of their own.
+            got = common.snapshot_result(repr(os.fsencode((tree / "m.py").as_posix())), tree, src)
+            self.assertEqual(got, repr(os.fsencode((src / "m.py").as_posix())))
+            # Near inputs keep their old result: a text result and a bytes result without a path.
+            self.assertEqual(common.snapshot_result(str(tree / "m.py"), tree, src), str(src / "m.py"))
+            self.assertEqual(common.snapshot_result("b'1'", tree, src), "b'1'")
+
+    def test_an_escaped_apostrophe_and_a_non_ascii_byte_in_a_bytes_repr_are_mapped(self):
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            tree, src = self.folders(tmp, "caf\xe9 o'brien")
+            for tree_path, src_path in ((str(tree / "m.py"), str(src / "m.py")),
+                                        ((tree / "m.py").as_posix(), (src / "m.py").as_posix())):
+                result = repr(b'File "' + os.fsencode(tree_path) + b'", line 1')
+                self.assertIn("\\'", result)
+                got = common.snapshot_result(result, tree, src)
+                self.assertEqual(got, repr(b'File "' + os.fsencode(src_path) + b'", line 1'))
+
+
 if __name__ == "__main__":
     unittest.main()

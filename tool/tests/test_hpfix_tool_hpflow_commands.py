@@ -692,6 +692,10 @@ class GateCase(unittest.TestCase):
         self.put("review.json", {"runs": [], "findings": []})
         self.snippet = self.out / "claim.py"
         self.snippet.write_text("def run():\n    import m\n    return repr(m.f())\n")
+        # The snapshot of the audited commit: the gate runs a repro with a new result on it too.
+        (self.out / "src").mkdir()
+        (self.out / "src" / "m.py").write_text("def f():\n    return 1\n")
+        (self.out / "src" / "extra.py").write_text("X = 1\n")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -725,6 +729,14 @@ class GateRefTest(GateCase):
         self.put("confirmed.json", [self.bug("b1", self.snippet)])
         self.commit({"m.py": "def f():\n    return 2\n"})
         self.assertEqual(self.gate("HEAD"), ["pass", ["closed"]])
+
+    def test_with_no_snapshot_of_the_audited_commit_a_second_run_on_the_new_commit_is_the_check(self):
+        shutil.rmtree(self.out / "src")
+        self.put("confirmed.json", [self.bug("b1", self.snippet)])
+        self.commit({"m.py": "def f():\n    return 2\n"})
+        self.assertEqual(self.gate("HEAD"), ["pass", ["closed"]])
+        self.commit({"m.py": "import os\n\n\ndef f():\n    return os.urandom(8).hex()\n"})
+        self.assertEqual(self.gate("HEAD"), ["fail", ["open"]])
 
     def test_a_module_that_does_not_compile_leaves_the_bug_open(self):
         self.put("confirmed.json", [self.bug("b1", self.snippet)])
@@ -2196,6 +2208,11 @@ class GateUnsteadyReproTest(unittest.TestCase):
         self.assertEqual((verdict, state), ("fail", "open"))
         self.assertIn("two results on one source", reason)
 
+    def test_a_fix_that_puts_a_value_of_the_run_in_the_result_closes_the_bug(self):
+        old = "def tags():\n    return 'steady'\n"
+        new = "import os\n\n\ndef tags():\n    return os.urandom(8).hex()\n"
+        self.assertEqual(self.gate(old, new)[:2], ("pass", "closed"))
+
     def test_a_steady_repro_still_closes_a_fixed_bug(self):
         old = "def tags():\n    return tuple(sorted('tag%d' % i for i in range(3)))\n"
         new = "def tags():\n    return sorted('tag%d' % i for i in range(3))\n"
@@ -2280,6 +2297,372 @@ class ReviewRepeatedNTest(unittest.TestCase):
 
     def test_distinct_n_keep_their_ids(self):
         self.assertEqual(self.ids([1, 2]), [("1", "finding_1.py"), ("2", "finding_2.py")])
+
+
+class FixRefusedCountTest(unittest.TestCase):
+    """A refused fix run started no worker and reused no run (bug 01220972152414417586)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name).resolve()
+        self.repo, self.out = root / "repo", root / "out"
+        self.out.mkdir()
+        commit = commit_files(self.repo, {"pkg/m.py": "x = 1\n"})
+        put(self.out, "audit.json", {"repo": str(self.repo), "commit": commit, "paths": ["pkg"], "python": sys.executable,
+                                     "test_cmd": "{python} -m unittest {tests}"})
+        put(self.out, "confirmed.json", [{"id": "b1", "file": "pkg/m.py", "function": "f", "claims": [1], "repros": [],
+                                          "what_goes_wrong": "w", "claim": "c", "result_now": "r", "caller": "c",
+                                          "fix_idea": "i"}])
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def redo(self) -> dict:
+        ctx = commands.Context(self.out, FixRunner())
+        ctx.redo = True
+        return commands.cmd_fix(ctx, None, None, None, None, None)
+
+    def test_a_refused_run_is_no_worker_run(self):
+        first = commands.cmd_fix(commands.Context(self.out, FixRunner()), None, None, None, None, None)
+        gitc(first["worktrees"][0]["worktree"], "commit", "-q", "--allow-empty", "-m", "user")
+        rep = self.redo()
+        self.assertIn("has commits", rep["worktrees"][0]["error"])
+        self.assertEqual((rep["worker_runs"], rep["reused"]), (0, 0))
+
+    def test_a_rebuilt_run_is_still_a_worker_run(self):
+        commands.cmd_fix(commands.Context(self.out, FixRunner()), None, None, None, None, None)
+        rep = self.redo()
+        self.assertEqual((rep["worker_runs"], rep["reused"], rep["worktrees"][0]["error"]), (1, 0, None))
+
+    def fix_with_repro(self, rewrite: bool, stored_digest: bool = False) -> dict:
+        repro = self.out / "runs" / "r1" / "finding_1.py"
+        repro.parent.mkdir(parents=True)
+        repro.write_text("def run():\n    return '1'\n")
+        finding = {"id": "r1-1", "claim": "c", "expected": "e", "repro": str(repro), "grade": 1}
+        key = commands.claim_key(finding)
+        entry = {"finding": "r1-1", "k": 1, "path": str(repro), "result_now": "'1'"}
+        if stored_digest:
+            entry["repro_digest"] = commands.repro_digest(repro)
+        if rewrite:
+            # `review --redo` wrote another repro to the path.
+            repro.write_text("def run():\n    return '2'\n")
+        put(self.out, "review.json", {"runs": [], "findings": [] if stored_digest else [finding]})
+        put(self.out, "confirmed.json", [{"id": "b1", "file": "pkg/m.py", "function": "f", "claims": [1], "claim_keys": [key],
+                                          "repros": [entry],
+                                          "what_goes_wrong": "w", "claim": "c", "result_now": "r", "caller": "c",
+                                          "fix_idea": "i"}])
+        return commands.cmd_fix(commands.Context(self.out, FixRunner()), None, None, None, None, None)
+
+    def test_a_rewritten_repro_starts_no_fix(self):
+        rep = self.fix_with_repro(rewrite=True)
+        self.assertIn("not the ones that the verifiers read", rep["worktrees"][0]["error"])
+        self.assertEqual(rep["worker_runs"], 0)
+
+    def test_a_rewritten_repro_with_its_stored_digest_starts_no_fix(self):
+        rep = self.fix_with_repro(rewrite=True, stored_digest=True)
+        self.assertIn("not the ones that the verifiers read", rep["worktrees"][0]["error"])
+        self.assertEqual(rep["worker_runs"], 0)
+
+    def test_the_repro_with_its_stored_digest_starts_a_fix(self):
+        rep = self.fix_with_repro(rewrite=False, stored_digest=True)
+        self.assertEqual((rep["worker_runs"], rep["worktrees"][0]["error"]), (1, None))
+
+    def test_the_repro_of_the_claim_starts_a_fix(self):
+        rep = self.fix_with_repro(rewrite=False)
+        self.assertEqual((rep["worker_runs"], rep["worktrees"][0]["error"]), (1, None))
+
+
+class TargetsRenamedClassTest(unittest.TestCase):
+    """A method that a class rename moved to a new qualified name is a target (bug 14471872307144646958)."""
+
+    def targets(self, old: str, new: str) -> tuple:
+        with tempfile.TemporaryDirectory() as t:
+            repo, out = Path(t).resolve() / "repo", Path(t).resolve() / "out"
+            out.mkdir()
+            a = commit_files(repo, {"pkg/m.py": old})
+            b = commit_files(repo, {"pkg/m.py": new})
+            put(out, "audit.json", {"repo": str(repo), "commit": b, "paths": ["pkg"]})
+            r = commands.cmd_targets(commands.Context(out, None), f"{a}..{b}", None, None, 150, None)
+            return r["targets"], r["skipped"]
+
+    def test_a_renamed_class_makes_its_method_a_target(self):
+        self.assertEqual(self.targets("class A:\n    def f(self):\n        return 1\n",
+                                      "class B:\n    def f(self):\n        return 1\n"),
+                         (["pkg/m.py:B.f"], [{"file": "pkg/m.py", "function": "A.f", "reason": "removed"}]))
+
+    def test_an_old_file_that_did_not_parse_gives_only_the_edited_function(self):
+        self.assertEqual(self.targets("def f(:\n    return 1\n\n\ndef g():\n    return 2\n",
+                                      "def f():\n    return 1\n\n\ndef g():\n    return 2\n"), (["pkg/m.py:f"], []))
+
+    def test_a_change_outside_the_class_gives_no_target(self):
+        self.assertEqual(self.targets("class A:\n    def f(self):\n        return 1\n",
+                                      "class A:\n    def f(self):\n        return 1\n\n\nX = 2\n"), ([], []))
+
+
+def definition_line(old: dict, new: dict, name: str):
+    """changed_definition on a base tree with the files `old` and a snapshot with the files `new`."""
+    with tempfile.TemporaryDirectory() as t:
+        ctx = commands.Context(Path(t) / "out", None)
+        base = Path(t) / "base"
+        for root, files in ((base, old), (ctx.src, new)):
+            root.mkdir(parents=True, exist_ok=True)
+            for file, text in files.items():
+                (root / file).parent.mkdir(parents=True, exist_ok=True)
+                (root / file).write_bytes(text.encode("utf-8"))
+        file = "pkg/new.py" if "pkg/new.py" in new else "pkg/m.py"
+        # As git gives it: an added file has no old path, and each other file kept its path.
+        return commands.changed_definition(ctx, base, file, name, {} if file in old else {file: None})
+
+
+class ChangedDefinitionTest(unittest.TestCase):
+    GETTER = "class C:\n    @property\n    def x(self):\n        return 1\n\n\n"
+    SETTER = "    @x.setter\n    def x(self, v):\n        %s\n"
+    TWO = "class A:\n    def f(self):\n        return 1\n\n\nclass B:\n    def f(self):\n        return %d\n"
+    THREE = "def f():\n    return 1\n\n\ndef f():\n    return %d\n\n\nclass C:\n    def f(self):\n        return %d\n"
+
+    # Bug 17461375409776021187: a renamed file is compared with its old path.
+    def test_the_old_path_of_the_rename_map_is_read(self):
+        with tempfile.TemporaryDirectory() as t:
+            ctx = commands.Context(Path(t) / "out", None)
+            base = Path(t) / "base"
+            old = "A = 1\nB = 2\n\n\n" + self.GETTER + self.SETTER % "self.v = v"
+            for path, text in ((base / "pkg/old.py", old), (ctx.src / "pkg/new.py", self.GETTER + self.SETTER % "pass")):
+                path.parent.mkdir(parents=True)
+                path.write_text(text)
+            self.assertEqual(commands.changed_definition(ctx, base, "pkg/new.py", "C.x", {"pkg/new.py": "pkg/old.py"}), 7)
+            self.assertIsNone(commands.changed_definition(ctx, base, "pkg/new.py", "C.x", {"pkg/new.py": None}))
+
+    def test_the_change_review_places_a_finding_in_a_renamed_file(self):
+        getter, setter = self.GETTER, self.SETTER
+        repro = "def run():\n    from pkg import n\n    c = n.C()\n    c.x = 2\n    return repr(c.__dict__.get('v'))\n"
+
+        class Runner(OneFindingRunner):
+            def run(self, graph, folder):
+                done = super().run(graph, folder)
+                (folder / "findings.json").write_text(json.dumps([{"n": 1, "file": named, "function": "C.x",
+                                                                   "claim": "c", "expected": "e"}]))
+                return done
+
+        # A worker can give the path with `./`, and the map of git has the plain path.
+        for named in ("pkg/n.py", "./pkg/n.py"):
+            with tempfile.TemporaryDirectory() as t:
+                repo = Path(t).resolve() / "repo"
+                commit_files(repo, {"pkg/__init__.py": "", "pkg/m.py": getter + setter % "self.v = v"})
+                gitc(repo, "mv", "pkg/m.py", "pkg/n.py")
+                commit_files(repo, {"pkg/n.py": getter + setter % "pass"})
+                ctx = commands.Context(Path(t).resolve() / "out", Runner("C.x", repro))
+                commands.cmd_init(ctx, str(repo), "HEAD", ["pkg"], sys.executable, None)
+                commands.cmd_change(ctx, "HEAD~1..HEAD", None, 30, max_promises=0)
+                row = json.loads((ctx.out / "change.json").read_text())["findings"][0]
+            self.assertEqual((row["function"], row["target"] is not None, row["grade"]), ("C.x", True, 1), named)
+
+    def test_a_new_file_has_each_definition_new(self):
+        self.assertIsNone(definition_line({"pkg/other.py": "Y = 1\n"},
+                                          {"pkg/new.py": self.GETTER + self.SETTER % "pass"}, "C.x"))
+
+    # Bug 10183013976528695477: each definition is compared with its own old version.
+    def test_a_definition_edited_to_the_text_of_another_is_changed(self):
+        self.assertEqual(definition_line({"pkg/m.py": self.TWO % 2}, {"pkg/m.py": self.TWO % 1}, "f"), 7)
+
+    def test_the_edited_definition_is_found_when_it_equals_a_later_one(self):
+        # The change edits the first f to the text of the second one, which it does not touch.
+        two = "def f():\n    return %d\n\n\ndef f():\n    return 2\n"
+        self.assertEqual(definition_line({"pkg/m.py": two % 1}, {"pkg/m.py": two % 2}, "f"), 1)
+
+    def test_an_added_definition_before_an_unchanged_one_is_the_changed_one(self):
+        old = "def f():\n    return 1\n"
+        new = "def f():\n    return 9\n\n\n" + old
+        self.assertEqual(definition_line({"pkg/m.py": old}, {"pkg/m.py": new}, "f"), 1)
+
+    def test_two_edited_methods_stay_ambiguous(self):
+        both = "class A:\n    def f(self):\n        return 5\n\n\nclass B:\n    def f(self):\n        return 6\n"
+        self.assertIsNone(definition_line({"pkg/m.py": self.TWO % 2}, {"pkg/m.py": both}, "f"))
+
+    # Bug 14781278795427957002: the exact name comes first.
+    def test_the_exact_name_comes_before_the_methods(self):
+        self.assertEqual(definition_line({"pkg/m.py": self.THREE % (2, 3)}, {"pkg/m.py": self.THREE % (20, 30)}, "f"), 5)
+
+    def test_with_no_exact_name_the_methods_count(self):
+        self.assertEqual(definition_line({"pkg/m.py": self.TWO % 2}, {"pkg/m.py": self.TWO % 3}, "f"), 7)
+
+    def test_two_edited_exact_names_stay_ambiguous(self):
+        both = "def f():\n    return 9\n\n\ndef f():\n    return 20\n\n\nclass C:\n    def f(self):\n        return 3\n"
+        self.assertIsNone(definition_line({"pkg/m.py": self.THREE % (2, 3)}, {"pkg/m.py": both}, "f"))
+
+
+class ReproGradeReasonTest(unittest.TestCase):
+    def reason(self, source: str, snippet_text: str) -> tuple:
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t).resolve()
+            ctx = commands.Context(out, None)
+            (ctx.src / "pkg").mkdir(parents=True)
+            (ctx.src / "pkg" / "__init__.py").write_text(source)
+            snippet = out / "r.py"
+            snippet.write_text(snippet_text)
+            got = commands.repro_grade(ctx, snippet, sys.executable, 60, "")
+            return got["grade"], got.get("reason")
+
+    # Bug 15564868323969086985: an AttributeError of the function is not a failed import.
+    def test_an_attribute_error_of_the_function_is_no_import_failure(self):
+        grade, reason = self.reason("def f(x):\n    return x.strip()\n",
+                                    "def run():\n    from pkg import f\n    return repr(f(None))\n")
+        self.assertEqual(grade, 0)
+        self.assertNotIn("cannot import", reason)
+        self.assertTrue(reason.startswith("run() raised AttributeError"), reason)
+
+    def test_a_missing_name_in_the_import_is_still_an_import_failure(self):
+        grade, reason = self.reason("def f(x):\n    return x\n",
+                                    "def run():\n    from pkg import g\n    return repr(g(1))\n")
+        self.assertEqual(grade, 0)
+        self.assertTrue(reason.startswith("the repro cannot import the function: ImportError"), reason)
+
+    # Bug 08345487227103270000: a stopped interpreter raised nothing.
+    def test_a_stopped_interpreter_ended_without_a_result(self):
+        grade, reason = self.reason("import os\n\n\ndef f():\n    os._exit(3)\n",
+                                    "def run():\n    from pkg import f\n    return repr(f())\n")
+        self.assertEqual(grade, 0)
+        self.assertTrue(reason.startswith("the repro process ended without a result"), reason)
+        self.assertNotIn("raised", reason)
+
+    def test_an_exit_of_a_command_module_is_no_import_failure(self):
+        # The `<module>` frame of the command marks the run `not_imported`, but SystemExit is no missing name.
+        (grade, reason) = self.reason("import sys\n\nsys.exit(2)\n",
+                                      "def run():\n    import runpy\n    runpy.run_module('pkg', run_name='__main__')\n    return '1'\n")
+        self.assertEqual((grade, reason), (0, "run() raised SystemExit: 2"))
+
+    def test_a_raised_error_is_still_named(self):
+        grade, reason = self.reason("def f():\n    raise ValueError('bad')\n",
+                                    "def run():\n    from pkg import f\n    return repr(f())\n")
+        self.assertEqual((grade, reason), (0, "run() raised ValueError: bad"))
+
+
+class GateRewrittenReproTest(unittest.TestCase):
+    """A repro that `review --redo` rewrote does not close a bug (bug 00253320573948048105)."""
+
+    def gate(self, rewrite: bool, keys: bool = True, fixed: bool = False) -> tuple:
+        from hpflow.common import write_json
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t).resolve()
+            repo, out = root / "repo", root / "out"
+            commit = commit_files(repo, {"pkg/__init__.py": "def f():\n    return 1\n"})
+            checked = commit_files(repo, {"pkg/__init__.py": "def f():\n    return 2\n"}) if fixed else commit
+            repro = out / "runs" / "r1" / "finding_1.py"
+            repro.parent.mkdir(parents=True)
+            repro.write_text("def run():\n    import pkg\n    return repr(pkg.f())\n")
+            old = {"id": "r1-1", "claim": "f gives 1", "expected": "2", "repro": str(repro), "grade": 1}
+            key = commands.claim_key(old)
+            now_ = old
+            if rewrite:
+                repro.write_text("def run():\n    raise ValueError('bad repro')\n")
+                now_ = dict(old, claim="other claim", grade=0)
+            write_json(out / "audit.json", {"repo": str(repo), "commit": commit, "paths": ["pkg"], "python": sys.executable})
+            (out / "src" / "pkg").mkdir(parents=True)
+            (out / "src" / "pkg" / "__init__.py").write_text("def f():\n    return 1\n")
+            write_json(out / "targets.json", {"targets": [{"id": "t"}]})
+            write_json(out / "records" / "r1.json", {"run": "r1", "target": "t"})
+            write_json(out / "review.json", {"runs": ["r1"], "findings": [now_]})
+            write_json(out / "verify.json", {"runs": [], "models": ["m"], "claims": [
+                {"id": "r1-1", "k": 1, "claim": old["claim"], "claim_key": key, "grade": 2, "target": "t",
+                 "file": "pkg/__init__.py", "verdicts": {"m": "real"}}]})
+            bug = {"id": "bug-1", "file": "pkg/__init__.py", "function": "f",
+                   "repros": [{"finding": "r1-1", "k": 1, "path": str(repro), "result_now": "1", "result_flags": []}]}
+            if keys:
+                bug["claim_keys"] = [key]
+            write_json(out / "confirmed.json", [bug])
+            got = commands.cmd_gate(commands.Context(out, None), checked, 60)
+            return got["verdict"], got["bugs"][0]["state"], got["bugs"][0]["reason"]
+
+    def test_a_rewritten_repro_does_not_close_the_bug(self):
+        verdict, state, reason = self.gate(rewrite=True)
+        self.assertEqual((verdict, state), ("fail", "open"))
+        self.assertIn("not the one that the verifiers read", reason)
+
+    def test_the_repro_of_the_claim_still_closes_a_fixed_bug(self):
+        self.assertEqual(self.gate(rewrite=False, fixed=True)[:2], ("pass", "closed"))
+        self.assertEqual(self.gate(rewrite=False)[:2], ("fail", "open"))
+
+    def test_a_bug_of_an_older_verify_keeps_the_older_rule(self):
+        self.assertEqual(self.gate(rewrite=True, keys=False)[:2], ("pass", "closed"))
+
+    def digest_gate(self, rewrite: bool, fixed: bool) -> tuple:
+        """A repro entry with the digest that `verify` stores, and a review that lists no finding for the file."""
+        from hpflow.common import write_json
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t).resolve()
+            repo, out = root / "repo", root / "out"
+            commit = commit_files(repo, {"pkg/__init__.py": "def f():\n    return 1\n"})
+            checked = commit_files(repo, {"pkg/__init__.py": "def f():\n    return 2\n"}) if fixed else commit
+            repro = out / "runs" / "r1" / "finding_1.py"
+            repro.parent.mkdir(parents=True)
+            repro.write_text("def run():\n    import pkg\n    return repr(pkg.f())\n")
+            stored = commands.repro_digest(repro)
+            if rewrite:
+                repro.write_text("def run():\n    raise ValueError('bad repro')\n")
+            write_json(out / "audit.json", {"repo": str(repo), "commit": commit, "paths": ["pkg"], "python": sys.executable})
+            (out / "src" / "pkg").mkdir(parents=True)
+            (out / "src" / "pkg" / "__init__.py").write_text("def f():\n    return 1\n")
+            write_json(out / "targets.json", {"targets": [{"id": "t"}]})
+            write_json(out / "records" / "r1.json", {"run": "r1", "target": "t"})
+            write_json(out / "review.json", {"runs": ["r1"], "findings": []})
+            write_json(out / "verify.json", {"runs": [], "models": ["m"], "claims": []})
+            write_json(out / "confirmed.json", [{
+                "id": "bug-1", "file": "pkg/__init__.py", "function": "f", "claim_keys": ["k"],
+                "repros": [{"finding": "r1-1", "k": 1, "path": str(repro), "result_now": "1", "result_flags": [],
+                            "repro_digest": stored}]}])
+            got = commands.cmd_gate(commands.Context(out, None), checked, 60)
+            return got["verdict"], got["bugs"][0]["state"]
+
+    def test_a_rewritten_repro_with_no_listed_finding_does_not_close_the_bug(self):
+        self.assertEqual(self.digest_gate(rewrite=True, fixed=False), ("fail", "open"))
+
+    def test_the_repro_with_its_digest_still_closes_a_fixed_bug(self):
+        self.assertEqual(self.digest_gate(rewrite=False, fixed=True), ("pass", "closed"))
+
+
+class ReviewDroppedFindingTest(unittest.TestCase):
+    """A finding on a function outside the list is dropped, and the record and the report say so
+    (bug 15700809078313078859)."""
+
+    def review(self, *functions: str) -> tuple:
+        from hpflow.common import read_json, write_json
+        from hpflow.runner import Runner
+
+        class Fake(Runner):
+            def run(self, graph, folder):
+                write_json(folder / "findings.json", [{"n": i + 1, "function": function, "claim": "c", "expected": "e"}
+                                                      for i, function in enumerate(functions)])
+                (folder / "finding_1.py").write_text("def run():\n    return '1'\n")
+                return {"status": "done", "cost_usd": 0, "seconds": 0}
+
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d).resolve()
+            (out / "src").mkdir()
+            (out / "src" / "m.py").write_text("def f():\n    return 1\n")
+            write_json(out / "audit.json", {"commit": "c0", "python": sys.executable})
+            target = {"id": "t1", "file": "m.py", "function": "f", "of": 1, "nth": 1, "top": "m", "lines": [1, 2]}
+            write_json(out / "targets.json", {"targets": [target]})
+            ctx = commands.Context(out, Fake())
+            report = commands.cmd_review(ctx, None, True, 1, 30, "file")
+            record = read_json(ctx.record_path(read_json(out / "review.json")["runs"][0]))
+            return report, record
+
+    def test_a_dropped_finding_is_in_the_record_and_the_report(self):
+        report, record = self.review("m.f")
+        self.assertEqual(report["findings"], 0)
+        self.assertEqual(record.get("note_unknown_function"), "finding 1 names a function that is not in the list")
+        self.assertNotIn("note", record)
+        self.assertEqual(report["dropped_findings"], [{"run": record["run"], "reason": record["note_unknown_function"]}])
+
+    def test_each_dropped_finding_is_in_the_note(self):
+        report, record = self.review("m.f", "f", "m.g")
+        self.assertEqual(report["findings"], 1)
+        self.assertEqual(record["note_unknown_function"], "finding 1 names a function that is not in the list; "
+                                                          "finding 3 names a function that is not in the list")
+
+    def test_a_finding_on_a_listed_function_is_kept(self):
+        report, record = self.review("f")
+        self.assertEqual((report["findings"], report.get("dropped_findings", [])), (1, []))
+        self.assertNotIn("note_unknown_function", record)
 
 
 if __name__ == "__main__":
