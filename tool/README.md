@@ -751,20 +751,29 @@ The audit folder holds these entries:
 - `src/`: the slot. At rest it holds a copy of the snapshot. A run replaces
   its entries, and the folder itself stays.
 - `slot/holds.json`: what the slot holds (`"snapshot"`, the path of another
-  tree, or null while it changes).
-- `slot/lock`: the lock of the slot. Runs on the snapshot share it. A run on
-  another tree holds it alone, so the fix checks of parallel worktrees and the
-  runs of `change` wait in turn. On Windows each hold is alone.
+  tree, or null while it changes), and a stamp of the entries of the slot when
+  it got the snapshot.
+- `slot/lock`: the lock of the slot. Each run holds it alone, so the fix
+  checks of parallel worktrees, the runs of `change` and the repro runs of a
+  review wait in turn.
 
-A fix worker can run the script check itself, and the check writes `src/` and
-`slot/`. `fix` makes the two folders before the first worker starts. A Codex
-fix worker gets them as writable roots of its sandbox
-(`sandbox_workspace_write.writable_roots`). The sandbox lets a worker write in
-a folder but not remove the folder, so the slot is filled in place. A check
-that cannot write the slot rejects the fix and names the error.
+A repro, or the code that it calls, can write in the slot. Each hold compares
+the slot with its stamp, and a slot that changed gets a copy of the snapshot
+again. So a write of one run does not change the tree of a later run.
+
+A fix worker can run the script check itself, and the check writes `src/`,
+`slot/` and the home folder `home/` of the repros. `fix` makes the three
+folders before the first worker starts. A Codex fix worker gets them with
+`--add-dir`, which adds them to the writable roots of its sandbox and keeps the
+roots of the configuration of the user. The sandbox lets a worker write in a
+folder but not remove the folder, so the slot is filled in place. A check that
+cannot write the slot rejects the fix and names the error.
 
 A symbolic link is copied as a link, as a git checkout writes it, also when
 its target is missing.
+
+`init --redo` writes the new snapshot to `snapshot.new/`, and it takes the
+place of `snapshot/` only when it is complete.
 
 After a run on another tree, the slot gets a copy of the snapshot again. If
 a process stops in the middle, the system releases its lock. The next hold

@@ -147,8 +147,9 @@ def payload(adapter: str, judge: bool = False, shell: bool = True, lean: bool = 
     read-only."""
     out = PAYLOADS[adapter](judge, shell, lean, commands, reviewer)
     if adapter == "codex" and writable and not judge:
-        # A TOML array: a JSON string is a TOML string.
-        out["extra_args"] += ["-c", "sandbox_workspace_write.writable_roots=" + json.dumps([str(w) for w in writable])]
+        # `--add-dir`: Codex adds each folder to the writable roots of the config of the user. A `-c` value of
+        # `sandbox_workspace_write.writable_roots` replaces them (both probed with codex-cli 0.160.0).
+        out["add_dirs"] = [str(w) for w in writable]
     if adapter == COMMAND:
         out["command"] = agent_cmd
     else:

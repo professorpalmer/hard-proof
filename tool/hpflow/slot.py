@@ -10,14 +10,17 @@ The layout of an audit folder:
 - `<out>/src`: the slot. It holds the snapshot, or for the time of a run another tree. Its entries are replaced,
   and the folder itself stays: the sandbox of a Codex fix worker lets the worker write in the folder, not remove it.
 - `<out>/slot/holds.json`: what the slot holds (`holds`: `"snapshot"`, the path of another tree, or null while it
-  changes), and whether the audit folder had a snapshot (`snapshot`).
-- `<out>/slot/lock`: the lock of the slot. Runs on the snapshot hold it shared, and a run on another tree holds it
-  alone. The system releases it when its holder stops, so a holder that finds a slot that does not hold the snapshot
-  knows that the last holder stopped before it put the snapshot back. `settle` puts it back, and a second call
-  changes nothing.
+  changes), whether the audit folder had a snapshot (`snapshot`), and a stamp of the entries of the slot when it got
+  the snapshot (`stamp`).
+- `<out>/slot/lock`: the lock of the slot. Each run holds it alone, so a run that writes in the slot cannot change
+  the tree of another run. The system releases it when its holder stops, so a holder that finds a slot that does not
+  hold the snapshot knows that the last holder stopped before it put the snapshot back. `settle` puts it back, and a
+  second call changes nothing.
 
-On Windows `msvcrt.locking` has no shared lock, so there each hold is exclusive. A folder that a process holds open
-cannot be removed there, so a removal of the slot is tried again for some seconds.
+A repro, or the code that it calls, can write in the slot. Then the stamp of the slot is not the stored one, and the
+next hold fills the slot again from the snapshot.
+
+A folder that a process holds open cannot be removed on Windows, so a removal there is tried again for some seconds.
 
 An audit folder of hpflow 0.7 or older has the snapshot only in `<out>/src`. The first call copies it to
 `<out>/snapshot`, under the lock. A lost snapshot is written again from the audited commit. An audit folder that
@@ -26,13 +29,14 @@ never had a snapshot does not get one: there a run on another tree leaves the sl
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import shutil
 import stat
 import sys
 import time
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from .common import WINDOWS, UsageError, copy_tree, read_json, write_commit, write_json
 
@@ -47,16 +51,20 @@ HOLDS_SNAPSHOT = "snapshot"
 # On Windows a process that just ended can hold a folder open for a short time.
 REMOVE_TRIES = 40 if WINDOWS else 1
 REMOVE_WAIT = 0.25
+OPEN = stat.S_IRWXU
 
 
 @contextlib.contextmanager
-def file_lock(path: Path, shared: bool) -> Iterator[None]:
-    """Hold the lock file `path` until the block ends: shared or alone, across threads and processes.
+def file_lock(path: Path, wait: bool = True) -> Iterator[bool]:
+    """Hold the lock file `path` alone until the block ends, across threads and processes. The block gets True.
+
+    `wait` False: when another holder has the lock, the block gets False at once and holds nothing.
 
     Each hold opens the file again. A lock of `flock` and of `msvcrt.locking` belongs to one open file, so two
     threads of one process wait for each other as two processes do."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o666)
+    got = False
     try:
         if WINDOWS:
             import msvcrt
@@ -64,15 +72,22 @@ def file_lock(path: Path, shared: bool) -> Iterator[None]:
                 os.lseek(fd, 0, os.SEEK_SET)
                 try:
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                    got = True
                     break
                 except OSError:
+                    if not wait:
+                        break
                     time.sleep(0.05)
         else:
             import fcntl
-            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
-        yield
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
+            except BlockingIOError:
+                pass
+        yield got
     finally:
-        if WINDOWS:
+        if WINDOWS and got:
             import msvcrt
             os.lseek(fd, 0, os.SEEK_SET)
             try:
@@ -83,49 +98,91 @@ def file_lock(path: Path, shared: bool) -> Iterator[None]:
         os.close(fd)
 
 
+def _record(out: Path) -> Dict[str, Any]:
+    record = read_json(out / MARK)
+    return record if isinstance(record, dict) else {}
+
+
 def holds(out: Path) -> Optional[str]:
     """What the slot holds, as the marker says. None while it changes, and with no marker (hpflow 0.7 or older)."""
-    record = read_json(out / MARK)
-    value = record.get("holds") if isinstance(record, dict) else None
+    value = _record(out).get("holds")
     return value if isinstance(value, str) else None
 
 
-def mark(out: Path, value: Optional[str]) -> None:
+def mark(out: Path, value: Optional[str], stamp: Optional[str] = None) -> None:
     """Write the marker. It keeps the record that the audit folder had a snapshot."""
-    record = read_json(out / MARK)
-    had = (out / SNAPSHOT).is_dir() or (isinstance(record, dict) and record.get("snapshot") is True)
-    write_json(out / MARK, {"holds": value, "snapshot": had})
+    had = (out / SNAPSHOT).is_dir() or _record(out).get("snapshot") is True
+    write_json(out / MARK, {"holds": value, "snapshot": had, "stamp": stamp})
 
 
-def _writable(func: Callable[..., Any], path: str, _: Any) -> None:
-    # A repro can leave a folder with no read or write permission, and its entries cannot be listed or removed then.
-    # The failed step can be a call that takes more than the path (`os.open`), so the entry is removed here. A
-    # permission that cannot be given raises, so the removal stops there.
+def stamp(path: Path) -> str:
+    """A digest of the names, kinds, sizes and change times of the entries below the folder `path`. A write in the
+    folder changes it. A link is not followed."""
+    h = hashlib.sha256()
+    for top, dirs, files in os.walk(path):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            full = os.path.join(top, name)
+            st = os.lstat(full)
+            h.update(f"{os.path.relpath(full, path)}\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\n"
+                     .encode("utf-8", "surrogateescape"))
+    st = os.stat(path)
+    h.update(f".\0{st.st_mode}\0{st.st_mtime_ns}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def clean(out: Path) -> bool:
+    """True when the slot holds the snapshot as it got it: no run wrote in it after."""
+    record = _record(out)
+    slot = out / SLOT
+    return (record.get("holds") == HOLDS_SNAPSHOT and slot.is_dir() and not slot.is_symlink()
+            and record.get("stamp") == stamp(slot))
+
+
+def _open_up(path: Path) -> None:
+    """Give the owner the permissions to list and change each folder below `path`, and `path` itself. A repro can
+    take them, and then the entries cannot be removed. A link is not followed. A permission that cannot be given
+    makes the removal fail later, with its own error."""
     def own(entry: str) -> None:
-        os.chmod(entry, os.stat(entry).st_mode | stat.S_IRWXU)
-    own(os.path.dirname(path) or ".")
-    if not os.path.lexists(path):
+        if not os.path.islink(entry) and not os.access(entry, os.R_OK | os.W_OK | os.X_OK):
+            os.chmod(entry, os.stat(entry).st_mode | OPEN)
+    own(str(path))
+    for top, dirs, _ in os.walk(path):
+        for name in dirs:
+            own(os.path.join(top, name))
+
+
+def _read_only(func: Callable[..., Any], path: str, exc: Any) -> None:
+    # A read-only file on Windows cannot be removed: one more try after it gets the write permission. Each other
+    # error stops the removal, so `remove` can try again.
+    if func in (os.unlink, os.remove, os.rmdir) and os.path.lexists(path) and not os.path.islink(path):
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | (OPEN if func is os.rmdir else 0))
+        func(path)
         return
-    if os.path.isdir(path) and not os.path.islink(path):
-        own(path)
-        os.listdir(path)
-        remove(Path(path))
-    else:
-        os.unlink(path)
+    raise exc[1] if isinstance(exc, tuple) else exc
 
 
 def remove(path: Path) -> None:
-    """Remove the folder `path`, also with entries that have no write permission. On Windows it is tried again."""
+    """Remove `path` (a folder, a file or a link), also with entries that have no permissions. On Windows it is
+    tried again for some seconds."""
     for attempt in range(REMOVE_TRIES):
         if not os.path.lexists(path):
             return
         try:
             if path.is_symlink() or not path.is_dir():
-                path.unlink()
-            elif sys.version_info >= (3, 12):
-                shutil.rmtree(path, onexc=_writable)
+                try:
+                    path.unlink()
+                except PermissionError:
+                    if not WINDOWS:
+                        raise
+                    os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+                    path.unlink()
             else:
-                shutil.rmtree(path, onerror=_writable)
+                _open_up(path)
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(path, onexc=_read_only)
+                else:
+                    shutil.rmtree(path, onerror=_read_only)
             return
         except OSError:
             if attempt == REMOVE_TRIES - 1:
@@ -138,9 +195,7 @@ def _empty(path: Path) -> None:
     if os.path.lexists(path) and (path.is_symlink() or not path.is_dir()):
         remove(path)
     path.mkdir(parents=True, exist_ok=True)
-    if not os.access(path, os.R_OK | os.W_OK | os.X_OK):
-        # A repro can take the permissions of the slot itself.
-        os.chmod(path, os.stat(path).st_mode | stat.S_IRWXU)
+    _open_up(path)
     for child in list(path.iterdir()):
         remove(child)
 
@@ -173,27 +228,27 @@ def _fill(out: Path, tree: Path, paths: Optional[List[str]], value: str) -> None
     mark(out, None)
     _empty(out / SLOT)
     _copy(tree, out / SLOT, paths)
-    mark(out, value)
+    mark(out, value, stamp(out / SLOT) if value == HOLDS_SNAPSHOT else None)
 
 
 def _write_snapshot(out: Path) -> None:
-    """Make `<out>/snapshot` when it is not there. Hold the lock alone.
+    """Make `<out>/snapshot` when it is not there. Hold the lock.
 
     With no marker, the slot is the snapshot of an audit folder of hpflow 0.7 or older, so it is copied. A marker
-    that says that the slot holds the snapshot gives the same copy. Else a marker that records a snapshot shows
-    that it is lost, and it is written again from the commit of audit.json. Else the folder never had one."""
+    that says that the slot holds the snapshot as it got it gives the same copy. Else a marker that records a
+    snapshot shows that it is lost, and it is written again from the commit of audit.json. Else the folder never had
+    one."""
     snap = out / SNAPSHOT
     if snap.is_dir():
         return
     part = out / (SNAPSHOT + ".part")
     remove(part)
-    record = read_json(out / MARK)
-    if (out / SLOT).is_dir() and (record is None or holds(out) == HOLDS_SNAPSHOT):
+    if (out / SLOT).is_dir() and (not (out / MARK).exists() or clean(out)):
         _copy(out / SLOT, part, None)
     else:
         audit = read_json(out / "audit.json")
-        if not (isinstance(record, dict) and record.get("snapshot") is True and isinstance(audit, dict)
-                and audit.get("repo") and audit.get("commit") and isinstance(audit.get("paths"), list)):
+        if not (_record(out).get("snapshot") is True and isinstance(audit, dict) and audit.get("repo")
+                and audit.get("commit") and isinstance(audit.get("paths"), list)):
             return
         part.mkdir(parents=True)
         code, detail = write_commit(Path(audit["repo"]), audit["commit"], audit["paths"], part, out / "snapshot.index")
@@ -204,12 +259,12 @@ def _write_snapshot(out: Path) -> None:
 
 
 def settle(out: Path) -> None:
-    """Make the slot hold the snapshot: the step after each run on another tree, and the recovery after a holder
-    that stopped. Hold the lock alone. A second call changes nothing.
+    """Make the slot hold the snapshot as it got it: the step after each run, and the recovery after a holder that
+    stopped. Hold the lock. A second call changes nothing.
 
     With no snapshot (an audit folder that never had one), the slot is an empty folder."""
     _write_snapshot(out)
-    if holds(out) == HOLDS_SNAPSHOT and (out / SLOT).is_dir():
+    if clean(out):
         return
     if (out / SNAPSHOT).is_dir():
         _fill(out, out / SNAPSHOT, None, HOLDS_SNAPSHOT)
@@ -222,25 +277,26 @@ def snapshot(out: Path) -> Path:
     """The path of the snapshot of the audit folder `out`: `<out>/snapshot`. The folder can be missing.
 
     The first call on an audit folder of hpflow 0.7 or older copies its snapshot from the slot, and a call on a
-    folder whose marker records a lost snapshot writes it again. A slot that holds another tree is not copied, so a
-    call while a thread of this process holds the slot with another tree does not wait for that thread: that hold
-    made the snapshot before it filled the slot."""
+    folder whose marker records a lost snapshot writes it again. When the marker says that the slot holds another
+    tree, the call does not wait for the lock: a holder of another tree made the snapshot before it filled the slot,
+    and that holder can be a caller of this function in the same thread. When no process holds the lock, the holder
+    stopped, and the call writes the snapshot."""
     snap = out / SNAPSHOT
     if snap.is_dir():
         return snap
-    record = read_json(out / MARK)
-    old = (out / SLOT).is_dir() and (not (out / MARK).exists() or holds(out) == HOLDS_SNAPSHOT)
-    lost = isinstance(record, dict) and record.get("snapshot") is True and holds(out) in (None, HOLDS_SNAPSHOT)
-    if old or lost:
-        with file_lock(out / LOCK, shared=False):
-            settle(out)
+    old = (out / SLOT).is_dir() and not (out / MARK).exists()
+    if old or _record(out).get("snapshot") is True:
+        other = holds(out) not in (None, HOLDS_SNAPSHOT)
+        with file_lock(out / LOCK, wait=not other) as got:
+            if got:
+                settle(out)
     return snap
 
 
 def prepare(out: Path) -> None:
     """Make the slot hold the snapshot now, with its folders. A sandbox that lets a worker write in the slot and in
     `<out>/slot` does not let it make them."""
-    with file_lock(out / LOCK, shared=False):
+    with file_lock(out / LOCK):
         settle(out)
 
 
@@ -249,28 +305,20 @@ def held(out: Path, tree: Optional[Path] = None, paths: Optional[List[str]] = No
     """Give the slot `<out>/src` with `tree` in it, and hold its lock until the block ends. A run in the slot then
     gives the path that each stored result has.
 
-    `tree` None: the snapshot, with a shared lock. Another tree: a copy of it (with `paths`, only those paths), with
-    the lock alone. After the block the slot holds the snapshot again.
+    `tree` None: the snapshot. Another tree: a copy of it (with `paths`, only those paths). After the block the slot
+    holds the snapshot again, also when the run wrote in it.
 
     A thread must not hold the slot twice at one time: the second hold waits for the first."""
     out = out.resolve()
-    slot = out / SLOT
-    if tree is None:
-        while True:
-            with file_lock(out / LOCK, shared=True):
-                if holds(out) == HOLDS_SNAPSHOT and (out / SNAPSHOT).is_dir() and slot.is_dir():
-                    yield slot
-                    return
-            with file_lock(out / LOCK, shared=False):
-                settle(out)
+    with file_lock(out / LOCK):
+        # The snapshot must have its own folder before the slot holds another tree.
+        settle(out)
+        try:
+            if tree is None:
                 if not (out / SNAPSHOT).is_dir():
                     raise UsageError(f"no snapshot in {out}: run `init` again")
-    else:
-        with file_lock(out / LOCK, shared=False):
-            # The snapshot must have its own folder before the slot holds another tree.
-            settle(out)
-            try:
+            else:
                 _fill(out, tree, paths, str(tree))
-                yield slot
-            finally:
-                settle(out)
+            yield out / SLOT
+        finally:
+            settle(out)

@@ -51,7 +51,7 @@ class FixGraphEdges(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         tmp = Path(self._tmp.name)
-        ctx = SimpleNamespace(lean=False, effort=adapters.DEFAULT_EFFORT, src=tmp, out=tmp)
+        ctx = SimpleNamespace(lean=False, effort=adapters.DEFAULT_EFFORT, src=tmp, out=tmp, home=tmp / "home")
         audit = {"python": "python", "test_cmd": "{python} -m pytest {tests}", "repo": str(tmp), "paths": ["src"]}
         g = {"bugs": [], "slug": "s", "file": "src/a.py", "test_file": "tests/test_a.py"}
         self.graph = fix_graph(ctx, audit, g, "base", tmp / "info", adapters.DEFAULT_ADAPTER, None, "m", "j", "rules")

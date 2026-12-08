@@ -429,15 +429,30 @@ def text_of(e):
 def in_tree(name):
     return (isinstance(name, str) and os.path.isabs(name)
             and os.path.realpath(name).startswith(os.path.join(os.path.realpath(root), "")))
+# A module that runs as `__main__` (`runpy`, as `python -m` runs it) is not imported: its error is an error of the
+# code, as a `SystemExit` of a command is its result.
 def failed_import(e, tb):
     names = [getattr(e, "filename", None)] if isinstance(e, SyntaxError) else []
     while tb is not None:
-        if tb.tb_frame.f_code.co_name == "<module>":
+        if tb.tb_frame.f_code.co_name == "<module>" and tb.tb_frame.f_globals.get("__name__") != "__main__":
             names.append(tb.tb_frame.f_code.co_filename)
         tb = tb.tb_next
     for name in names:
         if in_tree(name):
             return name
+    return None
+# The import of a module or a name that the tree does not have fails with no frame of the tree. A module whose top
+# package is in the tree belongs to the tree: a missing optional module of another project is not flagged.
+def missing_module(e, tb):
+    if not isinstance(e, ImportError):
+        return None
+    while tb is not None:
+        if in_tree(tb.tb_frame.f_code.co_filename):
+            return None
+        tb = tb.tb_next
+    top = (getattr(e, "name", None) or "").split(".")[0]
+    if top and (os.path.isdir(os.path.join(root, top)) or os.path.isfile(os.path.join(root, top + ".py"))):
+        return os.path.join(root, top)
     return None
 # The last entry of the traceback of a binding error is the frame that made the call, as the function did not
 # start. When that frame is the snippet, the call of the snippet does not fit. When it is code of the tree that
@@ -460,7 +475,7 @@ def in_snippet(frame, event, arg):
         # The snippet can catch the error of an import, so it is kept when it reaches a frame of the snippet.
         # The frame of the snippet itself is not a module of the tree.
         if not not_imported:
-            name = failed_import(arg[1], arg[2].tb_next)
+            name = failed_import(arg[1], arg[2].tb_next) or missing_module(arg[1], arg[2].tb_next)
             if name:
                 not_imported.append(name)
     return in_snippet

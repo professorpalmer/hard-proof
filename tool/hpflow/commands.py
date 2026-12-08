@@ -266,14 +266,19 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
         # The lock of the slot: a repro must not run in the slot while the snapshot changes. `ctx.src` is not read
         # under the lock, as its first read in an older audit folder takes the lock.
         snap = ctx.out / slot.SNAPSHOT
-        with slot.file_lock(ctx.out / slot.LOCK, shared=False):
-            slot.remove(snap)
-            snap.mkdir(parents=True)
-            code, detail = write_commit(root, commit, paths, snap, ctx.out / "src.index")
+        new = ctx.out / (slot.SNAPSHOT + ".new")
+        with slot.file_lock(ctx.out / slot.LOCK):
+            # The new snapshot is written beside the old one, and takes its place only when it is complete. A stop
+            # before that leaves the old snapshot of the old audit.json, or none, which a hold writes again from the
+            # commit of the old audit.json.
+            slot.remove(new)
+            new.mkdir(parents=True)
+            code, detail = write_commit(root, commit, paths, new, ctx.out / "src.index")
             if code != 0:
-                # A partial snapshot beside the old audit.json would be kept by the next `init`.
-                slot.remove(snap)
+                slot.remove(new)
                 raise StepError(f"git checkout-index failed: {detail[-300:]}")
+            slot.remove(snap)
+            new.rename(snap)
             # The slot can hold the old snapshot: a marker that says that it holds none makes `settle` fill it again.
             slot.mark(ctx.out, None)
             slot.settle(ctx.out)
@@ -1390,9 +1395,6 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
     payload = adapters.payload(adapter, shell=True, lean=ctx.lean, effort=ctx.effort, agent_cmd=template)
     key = adapter_key(adapter, template, ctx.effort)
     ctx.keep_adapter()
-    # The slot and the folder of its lock must be there before a worker runs the check: a sandbox can let a worker
-    # write in a folder but not make it.
-    slot.prepare(ctx.out)
     groups: Dict[str, Dict[str, Any]] = {}
     def order(f: Dict[str, Any]) -> Tuple[Any, ...]:
         # A reviewer can write `n` as a number in one finding and as a text in another, and Python does not
@@ -1621,11 +1623,13 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
     fmt = dict(repo=Path(audit["repo"]).name, base=base, n=len(g["bugs"]), file=g["file"], bugs=bug_text(g["bugs"]),
                info=info, test_file=g["test_file"], test_run=test_run, rules=rules, check=check)
     # The check command is in the list, so the worker and the judge can run it as the brief says.
-    commands = (*adapters.FIX_COMMANDS, py, check)
-    # The check runs the repros in the slot of the audit folder (see `slot.held`), so a worker in a sandbox that runs
-    # it must write there. `cmd_fix` made the folders, and a sandbox lets a worker write in them.
+    # The brief writes the Python quoted (`test_run`), so the quoted form is in the list too.
+    commands = tuple(dict.fromkeys((*adapters.FIX_COMMANDS, py, shell_quote(py), check)))
+    # The check runs the repros in the slot of the audit folder (see `slot.held`) with the home of the audit, so a
+    # worker in a sandbox that runs it must write there. `cmd_fix` made the folders, and a sandbox lets a worker
+    # write in them.
     payload = adapters.payload(adapter, shell=True, lean=ctx.lean, commands=commands, effort=ctx.effort, agent_cmd=template,
-                               writable=(ctx.out / slot.SLOT, ctx.out / slot.STATE))
+                               writable=(ctx.out / slot.SLOT, ctx.out / slot.STATE, ctx.home))
     judge_payload = adapters.payload(adapter, judge=True, shell=True, lean=ctx.lean, commands=commands, effort=ctx.effort,
                                      agent_cmd=template)
     files = fix_scope(ctx, audit)
@@ -1723,9 +1727,10 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
     if base_commit is None:
         raise UsageError(f"the base {base_ref} is not a commit of {repo}")
     ctx.keep_adapter()
-    # The slot and the folder of its lock must be there before a worker runs the check: a sandbox can let a worker
-    # write in a folder but not make it.
+    # The slot, the folder of its lock and the home of the repros must be there before a worker runs the check: a
+    # sandbox can let a worker write in a folder but not make it.
     slot.prepare(ctx.out)
+    ctx.home.mkdir(parents=True, exist_ok=True)
     groups: Dict[str, Dict[str, Any]] = {}
     # The new test file goes into the tests folder of the audit paths (for example `tool/tests`), else `tests`.
     tests_dir = next((p for p in audit["paths"] if Path(p).name == "tests"), "tests")

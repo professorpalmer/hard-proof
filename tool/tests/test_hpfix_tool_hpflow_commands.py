@@ -326,7 +326,7 @@ class FixGraphTestCommandTest(unittest.TestCase):
     def task(self, py: str) -> str:
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
-            ctx = type("C", (), {"lean": False, "effort": adapters.DEFAULT_EFFORT, "src": tmp, "out": tmp})()
+            ctx = type("C", (), {"lean": False, "effort": adapters.DEFAULT_EFFORT, "src": tmp, "out": tmp, "home": tmp / "home"})()
             audit = {"python": py, "test_cmd": "{python} -m pytest {tests}", "repo": str(tmp), "paths": ["src"]}
             g = {"bugs": [], "slug": "s", "file": "src/a.py", "test_file": "tests/test_a.py"}
             graph = commands.fix_graph(ctx, audit, g, "base", tmp / "info", adapters.DEFAULT_ADAPTER, None, "m", "j", "r")

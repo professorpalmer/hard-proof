@@ -17,7 +17,7 @@ from unittest import mock
 TOOL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOL))
 
-from hpflow import adapters, commands, common, fixcheck, slot  # noqa: E402
+from hpflow import adapters, commands, common, direct, fixcheck, slot  # noqa: E402
 from hpflow.common import UsageError, WINDOWS, run_snippet  # noqa: E402
 
 
@@ -127,7 +127,7 @@ class RecoveryTest(Folder):
         self.assertFalse((self.out / "snapshot.part").exists())
 
     def test_a_second_settle_changes_nothing(self):
-        with slot.file_lock(self.out / slot.LOCK, shared=False):
+        with slot.file_lock(self.out / slot.LOCK):
             slot.settle(self.out)
             before = os.stat(self.out / "src" / "pkg" / "__init__.py")
             mark = (self.out / slot.MARK).read_bytes()
@@ -191,26 +191,24 @@ class LockTest(Folder):
         t.join(10)
         self.assertEqual(order, [("read", "X = 'snapshot'\n"), ("write", "X = 'other'\n")])
 
-    def test_runs_on_the_snapshot_share_the_lock(self):
-        if WINDOWS:
-            self.skipTest("msvcrt.locking has no shared lock, so each hold is exclusive there")
+    def test_runs_on_the_snapshot_wait_in_turn(self):
+        # A run can write in the slot, so two runs never share it.
         slot.snapshot(self.out)
-        both = threading.Barrier(2, timeout=10)
-        errors = []
+        inside, overlap = [], []
 
         def reader():
-            try:
-                with slot.held(self.out):
-                    both.wait()
-            except threading.BrokenBarrierError as e:
-                errors.append(e)
+            with slot.held(self.out):
+                inside.append(1)
+                overlap.append(len(inside))
+                time.sleep(0.2)
+                inside.pop()
 
-        threads = [threading.Thread(target=reader) for _ in range(2)]
+        threads = [threading.Thread(target=reader) for _ in range(3)]
         for t in threads:
             t.start()
         for t in threads:
             t.join(20)
-        self.assertEqual(errors, [])
+        self.assertEqual(overlap, [1, 1, 1])
 
     def test_processes_on_other_trees_wait_in_turn(self):
         log = self.base / "log"
@@ -353,21 +351,32 @@ class LostSnapshotTest(Folder):
 class SandboxTest(unittest.TestCase):
     def test_a_codex_fix_worker_can_write_the_slot(self):
         roots = [Path("/a/out/src"), Path("/a/out/slot")]
-        worker = adapters.payload("codex", writable=roots)["extra_args"]
-        self.assertIn("sandbox_workspace_write.writable_roots=" + json.dumps([str(r) for r in roots]), worker)
-        judge = adapters.payload("codex", judge=True, writable=roots)["extra_args"]
-        self.assertFalse(any("writable_roots" in a for a in judge))
+        worker = adapters.payload("codex", writable=roots)
+        self.assertEqual(worker["add_dirs"], [str(r) for r in roots])
+        self.assertNotIn("add_dirs", adapters.payload("codex", judge=True, writable=roots))
+        # `--add-dir` is an option of `exec`: it comes before `resume`, and in a new session too.
+        for session in (None, "s1"):
+            cmd = direct.codex_command("codex", None, worker, False, Path("/w"), session, False)
+            first = cmd.index("--add-dir")
+            self.assertEqual(cmd[first:first + 4], ["--add-dir", "/a/out/src", "--add-dir", "/a/out/slot"])
+            if session:
+                self.assertLess(first, cmd.index("resume"))
 
-    def test_the_fix_graph_gives_the_slot_folders(self):
+    def test_the_fix_graph_gives_the_slot_folders_and_the_home(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            ctx = SimpleNamespace(lean=True, effort=adapters.DEFAULT_EFFORT, src=out / "snapshot", out=out)
-            audit = {"python": "python", "test_cmd": "{python} -m pytest {tests}", "repo": str(out), "paths": ["src"]}
+            ctx = SimpleNamespace(lean=True, effort=adapters.DEFAULT_EFFORT, src=out / "snapshot", out=out,
+                                  home=out / "home")
+            audit = {"python": "/my python/bin/python", "test_cmd": "{python} -m pytest {tests}", "repo": str(out),
+                     "paths": ["src"]}
             g = {"bugs": [], "slug": "s", "file": "src/a.py", "test_file": "tests/test_a.py"}
             graph = commands.fix_graph(ctx, audit, g, "base", out / "info", "codex", None, "m", "j", "r")
-            build = graph["nodes"][0]["payload"]["extra_args"]
-            self.assertIn("sandbox_workspace_write.writable_roots="
-                          + json.dumps([str(out / "src"), str(out / "slot")]), build)
+            self.assertEqual(graph["nodes"][0]["payload"]["add_dirs"],
+                             [str(out / "src"), str(out / "slot"), str(out / "home")])
+            # The brief writes the Python quoted, so a Claude Code worker can run it in that form.
+            graph = commands.fix_graph(ctx, audit, g, "base", out / "info", adapters.DEFAULT_ADAPTER, None, "m", "j", "r")
+            allowed = graph["nodes"][0]["payload"]["allowed_tools"]
+            self.assertIn("Bash(%s:*)" % commands.shell_quote(audit["python"]), allowed)
 
     def test_a_check_that_cannot_write_the_audit_folder_gives_a_verdict(self):
         if WINDOWS or ROOT:
@@ -420,6 +429,138 @@ class BaseRunTest(Folder):
                 mock.patch.object(commands, "run_snippet", return_value=dict(base_run, not_bound=[])):
             got = commands.change_grade(ctx, self.other, self.base / "r.py", "regression", sys.executable, 10, "")
         self.assertEqual(got["grade"], 0)
+
+
+class WriteInTheSlotTest(Folder):
+    """A run can write in the slot. The next hold fills it again from the snapshot."""
+
+    def test_a_write_of_a_run_on_the_snapshot_is_undone(self):
+        with slot.held(self.out) as here:
+            (here / "pkg" / "__init__.py").write_text("X = 'changed'\n", encoding="utf-8")
+            (here / "left.txt").write_text("", encoding="utf-8")
+        with slot.held(self.out) as here:
+            self.assertEqual(self.text(here), "X = 'snapshot'\n")
+            self.assertFalse((here / "left.txt").exists())
+
+    def test_a_write_outside_a_hold_is_undone(self):
+        slot.prepare(self.out)
+        (self.out / "src" / "pkg" / "new.py").write_text("", encoding="utf-8")
+        with slot.held(self.out) as here:
+            self.assertEqual(sorted(p.name for p in (here / "pkg").iterdir()), ["__init__.py"])
+
+    def test_a_folder_that_cannot_be_removed_gives_its_error(self):
+        # As a folder that a process holds open on Windows: the removal gives an OSError, and `remove` can try again.
+        slot.prepare(self.out)
+        with mock.patch.object(slot.os, "rmdir", side_effect=PermissionError(13, "held open")), \
+                mock.patch.object(slot, "REMOVE_TRIES", 2), mock.patch.object(slot, "REMOVE_WAIT", 0):
+            with self.assertRaises(PermissionError):
+                slot.remove(self.out / "src" / "pkg")
+
+    def test_a_read_only_file_is_removed(self):
+        slot.prepare(self.out)
+        f = self.out / "src" / "pkg" / "ro.txt"
+        f.write_text("", encoding="utf-8")
+        os.chmod(f, 0o444)
+        slot.remove(self.out / "src" / "pkg")
+        self.assertFalse((self.out / "src" / "pkg").exists())
+
+
+class StoppedHolderTest(Folder):
+    def test_a_lost_snapshot_after_a_stopped_holder_of_another_tree_is_written_again(self):
+        repo = tree_with(self.base / "repo", "X = 'commit'\n")
+        commit = git_repo(repo)
+        (self.out / "audit.json").write_text(json.dumps({"repo": str(repo), "commit": commit, "paths": ["pkg"]}))
+        slot.prepare(self.out)
+        p = child("""
+            import os, sys
+            from pathlib import Path
+            from hpflow import slot
+            with slot.held(Path(sys.argv[1]), Path(sys.argv[2])):
+                os._exit(3)
+        """, str(self.out), str(self.other))
+        p.communicate(timeout=60)
+        slot.remove(self.out / "snapshot")
+        self.assertEqual(slot.holds(self.out), str(self.other))
+        self.assertTrue(slot.snapshot(self.out).is_dir())
+        self.assertEqual(self.text(self.out / "src"), "X = 'commit'\n")
+
+    def test_a_holder_of_another_tree_in_this_thread_does_not_wait(self):
+        slot.prepare(self.out)
+        with slot.held(self.out, self.other):
+            slot.remove(self.out / "snapshot")
+            self.assertFalse(slot.snapshot(self.out).is_dir())
+
+
+class InitTest(unittest.TestCase):
+    def test_a_failed_redo_keeps_the_old_snapshot(self):
+        with tempfile.TemporaryDirectory(prefix="hpflow-slot-") as tmp:
+            repo = tree_with(Path(tmp).resolve() / "repo", "X = 1\n")
+            git_repo(repo)
+            ctx = commands.Context(Path(tmp).resolve() / "out", None)
+            commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
+            ctx.redo = True
+            with mock.patch.object(commands, "write_commit", return_value=(1, "stopped")):
+                with self.assertRaises(commands.StepError):
+                    commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
+            self.assertEqual((ctx.out / "snapshot" / "pkg" / "__init__.py").read_text(), "X = 1\n")
+            self.assertFalse((ctx.out / "snapshot.new").exists())
+
+
+class RunnerFlagTest(unittest.TestCase):
+    def run_repro(self, files: dict, snippet: str) -> dict:
+        with tempfile.TemporaryDirectory(prefix="hpflow-slot-") as tmp:
+            root = Path(tmp).resolve() / "tree"
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            repro = Path(tmp) / "r.py"
+            repro.write_text(snippet, encoding="utf-8")
+            return run_snippet(root, repro, Path(tmp) / "home", sys.executable)
+
+    def test_a_command_run_as_main_is_not_a_failed_import(self):
+        got = self.run_repro({"prod/__init__.py": "", "prod/__main__.py": "import sys\nsys.exit(2)\n"},
+                             "import runpy\n\n\ndef run():\n    try:\n"
+                             "        runpy.run_module('prod', run_name='__main__')\n"
+                             "    except SystemExit as e:\n        return repr(e.code)\n")
+        self.assertEqual(got.get("result"), "2")
+        self.assertNotIn("not_imported", got)
+
+    def test_a_caught_import_of_a_missing_module_of_the_tree_is_flagged(self):
+        snippet = ("def run():\n    try:\n        from pkg.totals import total\n    except ImportError:\n"
+                   "        return 'none'\n    return 'some'\n")
+        self.assertIn("not_imported", self.run_repro({"pkg/__init__.py": ""}, snippet))
+        got = self.run_repro({"pkg/__init__.py": "", "pkg/totals.py": "total = 1\n"}, snippet)
+        self.assertEqual(got.get("result"), "some")
+        self.assertNotIn("not_imported", got)
+        # A missing module of another project is not a module of the tree.
+        other = ("def run():\n    try:\n        import no_such_project_xyz\n    except ImportError:\n"
+                 "        return 'none'\n")
+        self.assertNotIn("not_imported", self.run_repro({"pkg/__init__.py": ""}, other))
+
+
+class LinkPathTest(unittest.TestCase):
+    def test_an_audit_path_that_is_a_dangling_link_runs_as_a_link(self):
+        if WINDOWS:
+            self.skipTest("symbolic links need a privilege on Windows")
+        with tempfile.TemporaryDirectory(prefix="hpflow-slot-") as tmp:
+            base = Path(tmp).resolve()
+            out = base / "audit"
+            for tree in (out / "src", base / "wt"):
+                tree_with(tree, "")
+                os.symlink("../outside.md", tree / "README.md")
+            tree = base / "wt"
+            (tree / "tests").mkdir()
+            (tree / "tests" / "test_new.py").write_text("")
+            info = base / "info"
+            info.mkdir()
+            (info / "r.py").write_text("import os\n\n\ndef run():\n    return repr(os.path.islink('README.md'))\n")
+            (info / "spec.json").write_text(json.dumps({
+                "file": "pkg/__init__.py", "test_file": "tests/test_new.py", "python": sys.executable,
+                "test_cmd": "{python} -m unittest {tests}", "src": str(out / "src"), "paths": ["pkg", "README.md"],
+                "bugs": [{"id": "b1", "repros": [{"file": "r.py", "result_now": "True", "result_flags": []}]}]}))
+            problems = [p for p in fixcheck.check(info, tree)["problems"] if p.startswith("bug b1")]
+            self.assertEqual(len(problems), 1)
+            self.assertIn("still gives the old result", problems[0])
 
 
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,

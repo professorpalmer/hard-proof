@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -141,7 +142,8 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
             not any(f"{f.relative_to(snap).as_posix()}/".startswith(q + "/") for q in paths if q.startswith(p + "/"))
             for f in (snap / p).rglob("*") if f.is_file())]
         paths = spec.get("paths") or paths or [p.name for p in snap.iterdir()]
-        paths = [p for p in paths if (snap / p).exists()]
+        # A link is a path of the snapshot also when its target is not there.
+        paths = [p for p in paths if os.path.lexists(snap / p)]
     import_root = spec.get("import_root") or ""
     for b in spec["bugs"]:
         for r in b["repros"]:
