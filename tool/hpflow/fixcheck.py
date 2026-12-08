@@ -166,6 +166,21 @@ def run_tests(spec: Dict[str, Any], tree: Path, tests: List[str], timeout: int) 
     return subprocess.CompletedProcess(tests, code, out, err)
 
 
+def drop_caches(here: Path, snap: Optional[Path]) -> None:
+    """Remove from the slot `here` each cache folder (`CACHE_PARTS`) and bytecode file that the snapshot `snap` does
+    not have. A test run of the fix worker leaves them in the worktree, and the code under test can list its own
+    folder: an entry that only the worktree has must not make an unchanged repro give a new result."""
+    for root, dirs, files in os.walk(here):
+        rel = Path(root).relative_to(here)
+        for name in [d for d in dirs if d in CACHE_PARTS]:
+            if snap is None or not (snap / rel / name).is_dir():
+                dirs.remove(name)
+                slot.remove(Path(root) / name)
+        for name in files:
+            if name.endswith(".pyc") and (snap is None or not (snap / rel / name).exists()):
+                (Path(root) / name).unlink()
+
+
 def check(info: Path, tree: Path) -> Dict[str, Any]:
     spec = json.loads((info / "spec.json").read_text(encoding="utf-8"))
     try:
@@ -225,6 +240,7 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
             try:
                 # The worktree runs in the slot. Other fix checks wait for the lock of the slot in turn.
                 with slot.held(out, tree, paths) as here:
+                    drop_caches(here, snap)
                     got = run_snippet(here, info / r["file"], home, python, import_root=import_root)
                 state = repro_state(got, r["result_now"], r.get("result_flags"))
                 again = None

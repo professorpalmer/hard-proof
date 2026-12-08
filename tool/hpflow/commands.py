@@ -265,12 +265,14 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
     # The marker stays until the new audit.json is written: a killed or interrupted rewrite leaves a partial snapshot
     # beside the old audit.json, and the next `init` must not keep it.
     # Not `src.incomplete`: in a folder of hpflow 0.7 that name says that the slot is partial, and a failed `init`
-    # here leaves the slot as it was.
-    incomplete = ctx.out / "snapshot.incomplete"
+    # here leaves the slot as it was. While this marker is there, the other commands refuse the snapshot.
+    incomplete = ctx.out / slot.INIT_MARK
     # `ctx.src` is not read: its read can write a lost snapshot from the repository path of the old audit.json,
     # and this call writes the snapshot anyway.
     if ctx.redo or not old or old.get("paths") != paths or not (ctx.out / slot.SNAPSHOT).is_dir() or incomplete.exists():
         ctx.out.mkdir(parents=True, exist_ok=True)
+        # The marker of an earlier `init` that stopped after its renames stays until one is complete.
+        earlier = incomplete.exists()
         incomplete.write_text("", encoding="utf-8")
         # The lock of the slot: a repro must not run in the slot while the snapshot changes.
         snap = ctx.out / slot.SNAPSHOT
@@ -284,6 +286,9 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
             code, detail = write_commit(root, commit, paths, new, ctx.out / "src.index")
             if code != 0:
                 slot.remove(new)
+                # Nothing changed yet: the old snapshot and audit.json still name one commit.
+                if not earlier:
+                    incomplete.unlink(missing_ok=True)
                 raise StepError(f"git checkout-index failed: {detail[-300:]}")
             # The slot can hold the old snapshot: a marker that says that it holds none makes `settle` fill it again.
             # It is written before the renames, so a stop between them cannot leave a marker that calls the slot
@@ -296,7 +301,7 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
             slot.remove(gone)
             slot.settle(ctx.out)
         snapshot = "written"
-    report = {"command": "init", "ok": True, "audit": audit, "snapshot": snapshot, "src": str(ctx.src)}
+    report = {"command": "init", "ok": True, "audit": audit, "snapshot": snapshot, "src": str(ctx.out / slot.SNAPSHOT)}
     if old and old.get("commit") != commit:
         # The results of the steps are of the old commit: `status` and `gate` must not count them for the new one.
         aside = ctx.out / "old" / str(old.get("commit") or "unknown")[:12]
@@ -762,7 +767,9 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
     elif got.get("error") == "no output":
         # The interpreter stopped (os._exit, a crash), so nothing was raised.
         reason = "the repro process ended without a result" + (f": {got.get('message')}" if got.get("message") else "")
-    elif got.get("error") in MISSING and got.get("not_imported"):
+    elif got.get("not_imported") and (got.get("error") in MISSING or got.get("before_run")):
+        # A module of the tree can raise another error at its top level. When that stops the import of the repro,
+        # run() is never called, so "run() raised" would be false.
         reason = f"the repro cannot import the function: {got.get('error')}: {got.get('message')}"
     elif got.get("error") in MISSING:
         # The function can raise such an error itself, so the class name does not show a failed import.
@@ -1068,7 +1075,11 @@ def remove_dead_parts(tree: Path) -> None:
         try:
             os.kill(int(pid), 0)
         except ProcessLookupError:
-            slot.remove(part)
+            try:
+                slot.remove(part)
+            except FileNotFoundError:
+                # A second gate of the audit folder removes it at the same time.
+                pass
         except OSError:
             # The process runs as another user.
             continue
@@ -1077,8 +1088,11 @@ def remove_dead_parts(tree: Path) -> None:
 def commit_tree(ctx: Context, repo: Path, commit: str, paths: List[str], kind: str) -> Path:
     """The folder `<out>/<kind>/<commit>-<paths>` with the audited paths of a commit. A path that the commit does
     not have is left out. The folder is written one time. The paths are a part of the name: an `init` with other
-    paths must not get the folder of the old paths."""
-    tree = ctx.out / kind / f"{commit[:12]}-{digest('paths', *paths)[-8:]}"
+    paths must not get the folder of the old paths.
+
+    hpflow 0.7 ran its repros in such a folder, so a folder of 0.7 can hold what they wrote. The name of 0.8 is
+    another one, and a tree of 0.7 is never used."""
+    tree = ctx.out / kind / f"{commit[:12]}-{digest('tree', *paths)[-8:]}"
     if tree.is_dir():
         return tree
     # A folder of another name until it is complete: an interrupted or killed run must not leave a partial tree.
@@ -1815,6 +1829,13 @@ def kept_fix(r: Dict[str, Any], slugs: set) -> bool:
     return r.get("slug") not in slugs and (not r.get("tree") or Path(r["tree"]).is_dir())
 
 
+def waived(waivers: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """True when the owner waived the bug `b` for its claims. A waiver of a bug with other claims is not a decision
+    about this one. A waiver of 0.7.0 has no keys."""
+    waiver = waivers.get(b["id"])
+    return bool(waiver) and (waiver.get("claim_keys") is None or waiver["claim_keys"] == b.get("claim_keys"))
+
+
 def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model: Optional[str], judge_model: Optional[str],
             rules: Optional[str]) -> Dict[str, Any]:
     audit = ctx.audit()
@@ -1870,11 +1891,28 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         g["test_file"] = name
     findings = all_findings(ctx)
 
-    def one(g: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[bool]]:
+    waivers = read_json(ctx.out / "waivers.json", {}) or {}
+
+    def run_id(g: Dict[str, Any]) -> str:
         # The models and the rules change the fix, so a run with others does not reuse the stored one.
-        rid = digest("fix", audit["commit"], base_commit, g["slug"], *adapter_key(adapter, template, ctx.effort),
-                     *sorted(b["id"] for b in g["bugs"]), *fix_key(adapter, model, judge_model, rules_text))
+        return digest("fix", audit["commit"], base_commit, g["slug"], *adapter_key(adapter, template, ctx.effort),
+                      *sorted(b["id"] for b in g["bugs"]), *fix_key(adapter, model, judge_model, rules_text))
+
+    def one(g: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[bool]]:
         tree = ctx.out / "fix" / g["slug"]
+        # A waived bug needs no fix (the fix brief sends a bug that is by design to `hpf waive`), so the other bugs
+        # of the file get a run of their own. An accepted fix of the whole group stays. `--only` names a bug that
+        # must be fixed, waiver or not.
+        keep = [b for b in g["bugs"] if not waived(waivers, b) or (only and b["id"] in only)]
+        if len(keep) < len(g["bugs"]):
+            with ctx.lock:
+                owners = fix_owners(ctx.out)
+            r = ctx.stored(run_id(g))
+            if (r and tree.exists() and owns_tree(r, owners) and all(fix_matches(ctx.out, r, b) for b in g["bugs"])
+                    and (r.get("check") or {}).get("verdict") == "accept" and r.get("judge") == "PASS"):
+                return r, False
+            g = dict(g, bugs=keep)
+        rid = run_id(g)
         # The audit folder and the id of the run are a part of the branch name. A second audit of the same
         # repository then has branches of its own, and this run never deletes the branch of another audit.
         branch = f"hpfix/{g['slug']}-{digest('branch', str(ctx.out), rid)[:8]}"
@@ -1957,7 +1995,9 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         set_owner(ctx, tree, rid)
         return result, True
 
-    results = pool_map(ctx, one, list(groups.values()))
+    # A file whose bugs are all waived needs no worker.
+    results = pool_map(ctx, one, [g for g in groups.values()
+                                  if any(not waived(waivers, b) or (only and b["id"] in only) for b in g["bugs"])])
     records = [r for r, _ in results]
     # A run of an earlier call stays when this call did not rebuild its worktree and the worktree is still there:
     # `--only` fixes a part of the bugs, and a removed worktree holds no fix. A run refused for the commits of its
@@ -2243,10 +2283,8 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_parti
     for b in confirmed:
         row = {"id": b["id"], "file": b["file"], "function": b["function"], "what_goes_wrong": b.get("what_goes_wrong"),
                "severity": b.get("severity")}
-        waiver = waivers.get(b["id"])
-        # A waiver of a bug with other claims is not a decision about this one. A waiver of 0.7.0 has no keys.
-        if waiver and (waiver.get("claim_keys") is None or waiver["claim_keys"] == b.get("claim_keys")):
-            row.update(state="waived", reason=waiver["reason"])
+        if waived(waivers, b):
+            row.update(state="waived", reason=waivers[b["id"]]["reason"])
         elif tree is not None:
             same, unknown = [], []
             for rp in b["repros"]:

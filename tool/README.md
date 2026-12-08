@@ -787,7 +787,11 @@ does not get the pipe, so it cannot close it. A signal of the repro to its own
 group does not reach the watcher. The watcher keeps the time limit of the
 repro and ends its group there. It also writes the id of the group to a file,
 so hpflow can end the group when the watcher itself is stopped. Windows does
-not have this watch.
+not have this watch. The watch ends only the group of the repro. A process
+that the repro starts in a session or group of its own (`setsid`) can stay
+after the repro ends, and it can then write in the slot. The next hold then
+finds a changed slot and fills it again, but a run that holds the slot at
+that time can see the write.
 
 A repro sees the command line `python <repro file>`: `sys.argv` holds only the
 path of the repro file.

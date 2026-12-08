@@ -43,6 +43,9 @@ from .common import WINDOWS, UsageError, copy_tree, read_json, write_commit, wri
 
 SLOT = "src"
 SNAPSHOT = "snapshot"
+# The marker of an `init` that writes a new snapshot. It stays until the new audit.json is written: while it is there,
+# the snapshot and audit.json can name two commits.
+INIT_MARK = SNAPSHOT + ".incomplete"
 # The folder of the marker and the lock. A fix worker that runs the check needs write access to it and to the slot.
 STATE = "slot"
 MARK = STATE + "/holds.json"
@@ -112,9 +115,10 @@ def holds(out: Path) -> Optional[str]:
 
 def mark(out: Path, value: Optional[str], stamp: Optional[str] = None) -> None:
     """Write the marker. It keeps the record that the audit folder had a snapshot. A folder of hpflow 0.7 or older
-    (no marker yet) has its snapshot in the slot."""
+    (no marker yet) has its snapshot in the slot, or lost it in a killed `init` that left `src.incomplete`."""
+    legacy = not (out / MARK).exists()
     had = ((out / SNAPSHOT).is_dir() or _record(out).get("snapshot") is True
-           or (not (out / MARK).exists() and (out / SLOT).is_dir()))
+           or (legacy and ((out / SLOT).is_dir() or (out / "src.incomplete").exists())))
     write_json(out / MARK, {"holds": value, "snapshot": had, "stamp": stamp})
 
 
@@ -302,6 +306,13 @@ def settle(out: Path) -> None:
         _empty(out / SLOT)
 
 
+def stopped_init(out: Path) -> None:
+    """A usage error when an `init` of `out` stopped before it wrote audit.json: the snapshot can then be of another
+    commit than the one that audit.json names."""
+    if (out / INIT_MARK).exists():
+        raise UsageError(f"an `init` of {out} stopped before it was complete: run `init` again")
+
+
 def snapshot(out: Path) -> Path:
     """The path of the snapshot of the audit folder `out`: `<out>/snapshot`. The folder can be missing.
 
@@ -310,6 +321,7 @@ def snapshot(out: Path) -> Path:
     tree, the call does not wait for the lock: a holder of another tree made the snapshot before it filled the slot,
     and that holder can be a caller of this function in the same thread. When no process holds the lock, the holder
     stopped, and the call writes the snapshot."""
+    stopped_init(out)
     snap = out / SNAPSHOT
     if snap.is_dir():
         return snap
@@ -345,6 +357,7 @@ def held(out: Path, tree: Optional[Path] = None, paths: Optional[List[str]] = No
         settle(out)
         try:
             if tree is None:
+                stopped_init(out)
                 if not (out / SNAPSHOT).is_dir():
                     raise UsageError(f"no snapshot in {out}: run `init` again")
             else:

@@ -632,8 +632,9 @@ class InitSnapshotFailureTest(unittest.TestCase):
             with self.assertRaises(commands.StepError):
                 init(out, repo, redo=True)
             git(repo, "config", "--remove-section", "filter.boom")
+            # The failed rewrite wrote beside the snapshot and changed nothing, so the intact snapshot stays.
             r = init(out, repo)
-            self.assertEqual((r["snapshot"], snapshot(out)), ("written", ["README.md", "pkg/__init__.py"]))
+            self.assertEqual((r["snapshot"], snapshot(out)), ("kept", ["README.md", "pkg/__init__.py"]))
 
     def test_a_second_init_of_a_good_snapshot_keeps_it(self):
         with tempfile.TemporaryDirectory() as t:
@@ -1013,6 +1014,35 @@ class FixReuseTest(unittest.TestCase):
             out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
             run_fix(out, MarkRunner())
             self.assertEqual(run_fix(out, MarkRunner())["reused"], 1)
+
+
+class FixWaiverTest(unittest.TestCase):
+    def test_a_waived_bug_is_left_out_of_a_new_fix_run(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            run_fix(out, MarkRunner("FAIL"))
+            commands.cmd_waive(commands.Context(out, None), "B", "by design", None)
+            r = run_fix(out, MarkRunner())
+            row = r["worktrees"][0]
+            self.assertEqual((r["reused"], row["bugs"], (Path(row["worktree"]) / "pkg" / "FIXED.txt").read_text()),
+                             (0, ["A"], "A"))
+            gate = commands.cmd_gate(commands.Context(out, None), None, 60)
+            self.assertEqual({b["id"]: b["state"] for b in gate["bugs"]}, {"A": "closed", "B": "waived"})
+
+    def test_an_accepted_fix_of_the_whole_file_stays_after_a_waiver(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            run_fix(out, MarkRunner())
+            commands.cmd_waive(commands.Context(out, None), "B", "by design", None)
+            r = run_fix(out, MarkRunner())
+            self.assertEqual((r["reused"], r["worktrees"][0]["bugs"]), (1, ["A", "B"]))
+
+    def test_only_fixes_a_waived_bug(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            commands.cmd_waive(commands.Context(out, None), "B", "by design", None)
+            r = run_fix(out, MarkRunner(), ["B"])
+            self.assertEqual(r["worktrees"][0]["bugs"], ["B"])
 
 
 class FixSlugOnlyTest(unittest.TestCase):
@@ -1501,7 +1531,7 @@ class CommitTreeTest(unittest.TestCase):
             real = common.git
 
             def interrupted(where, *args, **kw):
-                if args[0] == "checkout-index":
+                if "checkout-index" in args:
                     raise KeyboardInterrupt
                 return real(where, *args, **kw)
 

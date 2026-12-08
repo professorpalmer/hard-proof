@@ -367,10 +367,18 @@ def write_commit(repo: Path, commit: str, paths: List[str], dest: Path, index: P
         code, names = git(repo, "ls-files", "-z", "--", *paths, env=env)
         if code != 0 or not names:
             return code, names
-        # checkout-index reads .gitattributes from the index, else from the work tree. An empty work tree keeps
-        # the rules of the current checkout off a commit that has no such file.
+        prefix = f"--prefix={dest.resolve().as_posix()}/"
+        # checkout-index reads .gitattributes from the index, else from the work tree. `--attr-source` takes them
+        # from the commit alone, so the rules of the current checkout stay off a commit that has no such file, and a
+        # filter command still runs in the real work tree (`./filter.sh`, as a checkout runs it).
+        code, out = git(repo, f"--attr-source={commit}", "checkout-index", "-f", "-z", prefix, "--stdin",
+                        env=env, stdin=names)
+        if not (code == 129 and "attr-source" in out):
+            return code, out
+        # A git older than 2.40 has no `--attr-source`. There an empty work tree keeps the rules of the current
+        # checkout off, and a filter command that is relative to the work tree is not found.
         with tempfile.TemporaryDirectory(prefix="hpflow-attr-") as empty:
-            return git(repo, "checkout-index", "-f", "-z", f"--prefix={dest.resolve().as_posix()}/", "--stdin",
+            return git(repo, "checkout-index", "-f", "-z", prefix, "--stdin",
                        env=dict(env, GIT_WORK_TREE=empty), stdin=names)
     finally:
         index.unlink(missing_ok=True)
@@ -464,7 +472,7 @@ import sys
 # removed before any other import, as a module of the tree must not replace a module of the runner.
 if sys.path and sys.path[0] == "":
     del sys.path[0]
-import dis, os, re, json, traceback
+import dis, os, re, json, threading, traceback
 root, path, result_file = sys.argv[1:4]
 # The snippet and the code under test see the command line of `python <snippet>`, not the arguments of the runner:
 # code that reads its command line (argparse) must not get them.
@@ -486,6 +494,8 @@ BINDING = re.compile(r"got an unexpected keyword argument|got multiple values fo
                      r"|positional-only arguments passed as keyword|is an invalid keyword argument for")
 not_bound = []
 not_imported = []
+# Empty while the top level of the snippet runs: an error then came before run() was called.
+called = []
 # The __str__ of an exception of the code under test can fail, and the exception must still be the result.
 def text_of(e):
     try:
@@ -553,20 +563,26 @@ def trace(frame, event, arg):
 try:
     # Python runs a file with a byte order mark, so the runner reads it the same way.
     code = compile(open(path, encoding="utf-8-sig").read(), path, "exec")
-    # The top level of the snippet is traced too, as it can catch a failed import.
+    # The top level of the snippet is traced too, as it can catch a failed import. A thread that the snippet starts
+    # is traced too, as it can make and catch a call that does not fit.
+    threading.settrace(trace)
     sys.settrace(trace)
     try:
         exec(code, ns)
         has_run = "run" in ns
+        called.append(True)
         out = ns["run"]() if has_run else None
     finally:
         sys.settrace(None)
+        threading.settrace(None)
     # A marker of the runner has a space, so no class name of an exception is equal to it.
     result = ({"ok": True, "result": out if isinstance(out, str) else repr(out)} if has_run
               else {"ok": False, "error": "no run", "message": "the repro file defines no run() function"})
 except BaseException as e:
     result = {"ok": False, "error": type(e).__name__, "message": text_of(e)[:300],
               "where": traceback.format_exc().split("\n")[-4:-1]}
+    if not called:
+        result["before_run"] = True
     name = failed_import(e, e.__traceback__)
     if name:
         result["not_imported"] = name
@@ -612,7 +628,10 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
 
     `import_root`: the folder inside `tree` that holds the top-level package, for example `src`.
     The child writes its result to a file of its own. So text that the snippet or the code under test prints
-    is not read as the result."""
+    is not read as the result.
+
+    A limit: the watch ends the process group of the repro, not a process that the repro started in a session or
+    group of its own. Such a process can stay after the run and write in the tree."""
     home.mkdir(parents=True, exist_ok=True)
     # The watch of the child (POSIX, see WATCHER): when this process stops (a kill at the time limit of a fix check),
     # the pipe ends and the watch ends the process group of the repro: nothing then runs in the slot after its lock is

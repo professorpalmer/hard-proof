@@ -704,6 +704,11 @@ class RoundFourTest(Folder):
         with mock.patch.object(slot, "remove", side_effect=remove):
             with self.assertRaises(RuntimeError):
                 commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
+        # audit.json still names the old commit, so the snapshot is refused until an `init` is complete.
+        with self.assertRaises(UsageError):
+            with slot.held(ctx.out):
+                pass
+        commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
         with slot.held(ctx.out) as here:
             self.assertEqual(self.text(here), "X = 2\n")
 
@@ -948,7 +953,7 @@ class RoundSevenTest(Folder):
         dead.wait()
         live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         try:
-            name = f"{commit[:12]}-{common.digest('paths', 'pkg')[-8:]}"
+            name = f"{commit[:12]}-{common.digest('tree', 'pkg')[-8:]}"
             gone = self.out / "gate" / f"{name}.part-{dead.pid}-1"
             kept = self.out / "gate" / f"{name}.part-{live.pid}-1"
             for part in (gone, kept):
@@ -1034,6 +1039,141 @@ class RoundSevenTest(Folder):
         self.assertEqual([t.name for t in got], ["test_uses.py"])
         self.assertTrue(fixcheck.imports_module("from .. import f\n", "pkg", ("pkg", "tests"), ("pkg",)))
         self.assertTrue(fixcheck.imports_module("from .. import mod\n", "mod", ("pkg", "tests"), ("pkg", "mod")))
+
+
+class RoundEightTest(Folder):
+    def test_a_stopped_init_to_a_new_commit_refuses_the_snapshot_until_the_next_init(self):
+        repo = tree_with(self.base / "repo", "X = 'old'\n")
+        git_repo(repo)
+        ctx = commands.Context(self.base / "out2", None)
+        commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
+        (repo / "pkg" / "__init__.py").write_text("X = 'new'\n", encoding="utf-8")
+        git_repo(repo)
+        ctx.redo = True
+        with mock.patch.object(commands, "write_json", side_effect=RuntimeError("stopped")):
+            with self.assertRaises(RuntimeError):
+                commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
+        with self.assertRaises(UsageError):
+            ctx.src
+        with self.assertRaises(UsageError):
+            with slot.held(ctx.out):
+                pass
+        commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
+        self.assertEqual(self.text(ctx.src), "X = 'new'\n")
+
+    def test_a_gate_tree_of_hpflow_0_7_is_not_used(self):
+        repo = tree_with(self.base / "repo", "X = 1\n")
+        commit = git_repo(repo)
+        ctx = commands.Context(self.out, None)
+        old = self.out / "gate" / f"{commit[:12]}-{common.digest('paths', 'pkg')[-8:]}"
+        tree_with(old, "X = 'left by a 0.7 run'\n")
+        tree = commands.commit_tree(ctx, repo, commit, ["pkg"], "gate")
+        self.assertNotEqual(tree, old)
+        self.assertEqual(self.text(tree), "X = 1\n")
+
+    @unittest.skipIf(WINDOWS, "a pid is not tested on Windows")
+    def test_a_dead_part_folder_that_another_gate_removes_is_no_error(self):
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        tree = self.out / "gate" / "abc-12345678"
+        (tree.parent / f"{tree.name}.part-{dead.pid}-1").mkdir(parents=True)
+        with mock.patch.object(slot, "remove", side_effect=FileNotFoundError):
+            commands.remove_dead_parts(tree)
+
+    def test_a_smudge_filter_relative_to_the_work_tree_runs(self):
+        repo = self.base / "repo"
+        repo.mkdir()
+        (repo / "f.sh").write_text("#!/bin/sh\nsed s/raw/SMUDGED/\n", encoding="utf-8")
+        (repo / "f.sh").chmod(0o755)
+        (repo / ".gitattributes").write_text("*.txt filter=f\n", encoding="utf-8")
+        (repo / "a.txt").write_text("raw\n", encoding="utf-8")
+        commit = git_repo(repo)
+        for key, value in (("filter.f.smudge", "./f.sh"), ("filter.f.required", "true")):
+            subprocess.run(["git", "config", key, value], cwd=repo, check=True)
+        if WINDOWS:
+            self.skipTest("a shell script is not a filter command on Windows")
+        dest = self.base / "dest"
+        dest.mkdir()
+        code, detail = common.write_commit(repo, commit, ["a.txt"], dest, self.base / "idx")
+        self.assertEqual(code, 0, detail)
+        self.assertEqual((dest / "a.txt").read_text(), "SMUDGED\n")
+
+    def test_a_git_with_no_attr_source_writes_with_an_empty_work_tree(self):
+        repo = tree_with(self.base / "repo", "X = 1\n")
+        commit = git_repo(repo)
+        real = common.git
+        calls = []
+
+        def old_git(repo, *args, **kw):
+            calls.append(args[0])
+            if args[0].startswith("--attr-source"):
+                return 129, "unknown option: " + args[0]
+            return real(repo, *args, **kw)
+        dest = self.base / "dest"
+        dest.mkdir()
+        with mock.patch.object(common, "git", side_effect=old_git):
+            code, detail = common.write_commit(repo, commit, ["pkg"], dest, self.base / "idx")
+        self.assertEqual(code, 0, detail)
+        self.assertEqual(self.text(dest), "X = 1\n")
+        self.assertEqual(calls[-2:], [f"--attr-source={commit}", "checkout-index"])
+
+    def test_a_module_that_raises_at_import_is_a_failed_import_and_not_an_error_of_run(self):
+        tree = tree_with(self.base / "boom", "raise RuntimeError('boom')\n")
+        repro = self.base / "r.py"
+        repro.write_text("from pkg import X\n\n\ndef run():\n    return X\n", encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertEqual((got.get("error"), got.get("before_run"), bool(got.get("not_imported"))),
+                         ("RuntimeError", True, True), got)
+        ctx = commands.Context(self.out, None)
+        with mock.patch.object(commands, "run_snippet", return_value=got):
+            row = commands.repro_grade(ctx, repro, sys.executable, 60, "")
+        self.assertEqual(row["reason"], "the repro cannot import the function: RuntimeError: boom")
+        # An error that run() raises keeps its text.
+        raised = {"ok": False, "error": "RuntimeError", "message": "boom"}
+        with mock.patch.object(commands, "run_snippet", return_value=raised):
+            row = commands.repro_grade(ctx, repro, sys.executable, 60, "")
+        self.assertEqual(row["reason"], "run() raised RuntimeError: boom")
+
+    def test_a_call_that_does_not_fit_in_a_thread_of_the_repro_is_flagged(self):
+        tree = tree_with(self.base / "fn", "def save(a):\n    return a\n")
+        repro = self.base / "r.py"
+        repro.write_text(textwrap.dedent("""
+            import threading
+            from pkg import save
+
+
+            def run():
+                out = []
+
+                def work():
+                    try:
+                        save(b=1)
+                    except TypeError:
+                        out.append("caught")
+                t = threading.Thread(target=work)
+                t.start()
+                t.join()
+                return out
+        """), encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertTrue(got.get("not_bound"), got)
+
+    def test_the_fix_check_drops_the_caches_that_the_snapshot_does_not_have(self):
+        here = tree_with(self.base / "slot", "X = 1\n")
+        snap = tree_with(self.base / "snap", "X = 1\n")
+        (here / "pkg" / "__pycache__").mkdir()
+        (here / "pkg" / "__pycache__" / "x.pyc").write_bytes(b"x")
+        (here / "pkg" / "y.pyc").write_bytes(b"y")
+        (here / "pkg" / ".pytest_cache").mkdir()
+        (snap / "pkg" / ".pytest_cache").mkdir()
+        fixcheck.drop_caches(here, snap)
+        self.assertEqual(sorted(p.name for p in (here / "pkg").iterdir()), [".pytest_cache", "__init__.py"])
+
+    def test_a_killed_init_of_hpflow_0_7_with_no_slot_records_a_snapshot(self):
+        (self.out / "src.incomplete").write_text("")
+        slot.remove(self.out / "src")
+        slot.mark(self.out, None)
+        self.assertIs(json.loads((self.out / slot.MARK).read_text())["snapshot"], True)
 
 
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
