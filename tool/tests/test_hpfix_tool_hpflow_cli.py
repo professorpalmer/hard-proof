@@ -61,7 +61,7 @@ def audit_args(passes: int) -> types.SimpleNamespace:
         shell=True, repo="r", ref="x", paths=None, python=None, test_cmd=None, import_root=None,
         changed="a..b", functions=None, files=None, max_lines=150, max_n=None, passes=passes,
         repro_timeout=60, group="function", group_size=6, short_prompt=False, staged=True,
-        findings=None, source=None)
+        findings=None, source=None, change_review=False, change_model=None, max_promises=12)
 
 
 class AuditPassesTest(unittest.TestCase):

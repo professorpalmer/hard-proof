@@ -214,6 +214,29 @@ class TargetsTest(FlowCase):
         code, r = self.hpf("targets", "--function", "pkg/mod.py:nothing")
         self.assertEqual(code, 2, r)
 
+    def test_a_count_or_a_time_below_one_is_a_usage_error(self):
+        self.init()
+        for args in (["targets", "--changed", "HEAD~1..HEAD", "--max", "-1"],
+                     ["targets", "--changed", "HEAD~1..HEAD", "--max", "0"],
+                     ["targets", "--changed", "HEAD~1..HEAD", "--max-lines", "-5"],
+                     ["review", "--repro-timeout", "-1"], ["review", "--repro-timeout", "nan"],
+                     ["gate", "--repro-timeout", "0"]):
+            code, r = self.hpf(*args)
+            self.assertEqual(code, 2, (args, r))
+        self.assertEqual(self.runner.calls, [])
+
+    def test_a_path_given_two_times_is_one_path(self):
+        code, r = self.hpf("init", "--repo", str(self.repo), "--ref", "HEAD", "--paths", "pkg", "pkg/", "tests",
+                           "--python", sys.executable)
+        self.assertEqual((code, r["audit"]["paths"]), (0, ["pkg", "tests"]), r)
+
+    def test_a_named_path_in_another_form_is_one_target(self):
+        self.init()
+        code, r = self.hpf("targets", "--function", "./pkg/mod.py:sub", "pkg/mod.py:sub", "--redo")
+        self.assertEqual((code, r["targets"]), (0, ["pkg/mod.py:sub"]), r)
+        code, r = self.hpf("targets", "--function", "../pkg/mod.py:sub", "--redo")
+        self.assertEqual(code, 2, r)
+
 
 class FixCheckTest(unittest.TestCase):
     def test_a_very_large_related_test_file_is_not_run(self):
@@ -307,6 +330,87 @@ class ImportRootTest(FlowCase):
     def test_an_import_root_that_is_absent_is_a_usage_error(self):
         code, r = self.hpf("init", "--repo", str(self.repo), "--ref", "HEAD", "--import-root", "lib")
         self.assertEqual(code, 2, r)
+
+    def test_an_import_root_that_is_a_file_is_a_usage_error(self):
+        code, r = self.hpf("init", "--repo", str(self.repo), "--ref", "HEAD", "--import-root", "src/pkg/mod.py",
+                           "--paths", "src/pkg")
+        self.assertEqual(code, 2, r)
+        self.assertIn("takes a folder", r["usage_error"])
+        self.assertFalse((self.out / "audit.json").exists())
+
+
+class FunctionsOfTest(unittest.TestCase):
+    def test_a_lone_carriage_return_does_not_move_the_lines(self):
+        from hpflow.commands import functions_of
+        # Lines as git counts them: 1 def f, 2 the docstring with a lone CR, 3 empty, 4 def g, 5 pass.
+        fns = functions_of("def f():\n    '''a\rb'''\n\ndef g():\n    pass\n")
+        self.assertEqual([(f["function"], f["start"], f["end"]) for f in fns], [("f", 1, 2), ("g", 4, 5)])
+        # A line end of Windows stays one line end.
+        fns = functions_of("def f():\r\n    pass\r\n\r\ndef g():\r\n    pass\r\n")
+        self.assertEqual([(f["function"], f["start"]) for f in fns], [("f", 1), ("g", 4)])
+
+    def test_a_lone_carriage_return_after_a_backslash_is_a_line_continuation(self):
+        from hpflow.commands import functions_of
+        # Python reads a backslash and a lone CR as a line continuation. Lines of git: 1 the statement, 2 def f.
+        fns = functions_of("x = 1 + \\\r    2\ndef f():\n    pass\n")
+        self.assertEqual([(f["function"], f["start"], f["end"]) for f in fns], [("f", 2, 3)])
+
+    def test_a_very_deep_expression_gives_no_function(self):
+        from unittest import mock
+        from hpflow import commands
+        # How deep an expression must be for RecursionError differs between Python versions, so the parse raises it.
+        with mock.patch.object(commands.ast, "parse", side_effect=RecursionError("maximum recursion depth exceeded")):
+            self.assertIsNone(commands.parse_module("x = 1\n"))
+            self.assertEqual(commands.functions_of("def f():\n    pass\n"), [])
+
+    def test_the_encoding_line_of_a_file_is_used(self):
+        from hpflow.commands import decode_source, functions_of
+        data = "# -*- coding: latin-1 -*-\ndef café():\n    return 1\n".encode("latin-1")
+        self.assertEqual([f["function"] for f in functions_of(decode_source(data))], ["café"])
+        # No encoding line: UTF-8, also with a byte order mark.
+        self.assertEqual(decode_source("﻿x = 'é'\n".encode("utf-8")), "x = 'é'\n")
+        # An encoding line that names no encoding: UTF-8, as before.
+        self.assertEqual(decode_source(b"# coding: no-such-codec\nx = 1\n"), "# coding: no-such-codec\nx = 1\n")
+        # A codec that does not decode.
+        self.assertEqual(decode_source(b"# coding: undefined\nx = 1\n"), "# coding: undefined\nx = 1\n")
+
+    def test_a_byte_order_mark_is_not_a_syntax_error(self):
+        from hpflow.commands import functions_of
+        fns = functions_of("﻿def f():\n    pass\n\ndef g():\n    pass\n")
+        self.assertEqual([(f["function"], f["start"]) for f in fns], [("f", 1), ("g", 4)])
+
+
+class NamedLinesTest(FlowCase):
+    def test_a_named_file_has_the_line_numbers_of_git(self):
+        (self.repo / "pkg" / "cr.py").write_bytes(b"def f():\n    '''a\rb'''\n\ndef g():\n    pass\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "cr")
+        self.init()
+        code, r = self.hpf("targets", "--file", "pkg/cr.py", "--redo")
+        self.assertEqual(code, 0, r)
+        lines = {t["function"]: t["lines"] for t in json.loads((self.out / "targets.json").read_text())["targets"]}
+        self.assertEqual(lines, {"f": [1, 2], "g": [4, 5]})
+
+    def test_a_file_with_an_encoding_line_gives_its_functions(self):
+        source = "# -*- coding: latin-1 -*-\ndef café():\n    return 1\n"
+        (self.repo / "pkg" / "lat.py").write_bytes(source.encode("latin-1"))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "lat")
+        self.init()
+        code, r = self.hpf("targets", "--file", "pkg/lat.py", "--redo")
+        self.assertEqual((code, r["targets"]), (0, ["pkg/lat.py:café"]), r)
+        code, r = self.hpf("targets", "--changed", "HEAD~1..HEAD", "--redo")
+        self.assertEqual((code, r["targets"]), (0, ["pkg/lat.py:café"]), r)
+
+    def test_a_changed_file_that_does_not_parse_is_not_removed(self):
+        (self.repo / "pkg" / "mod.py").write_text((self.repo / "pkg" / "mod.py").read_text() + "\ndef broken(:\n")
+        git(self.repo, "commit", "-q", "-am", "broken")
+        self.init()
+        code, r = self.hpf("targets", "--changed", "HEAD~1..HEAD")
+        self.assertEqual((code, r["targets"]), (0, []), r)
+        skipped = json.loads((self.out / "targets.json").read_text())["skipped"]
+        self.assertEqual([(s["file"], s["reason"]) for s in skipped],
+                         [("pkg/mod.py", "the file does not parse at the end of the range")])
 
 
 class LadderTest(FlowCase):
@@ -787,7 +891,7 @@ class ProcessGroupTest(unittest.TestCase):
                                f"    open({str(pidfile)!r}, 'w').write(str(p.pid))\n"
                                "    time.sleep(30)\n")
             got = run_snippet(root, snippet, root / "home", sys.executable, timeout=3)
-            self.assertEqual(got["error"], "timeout", got)
+            self.assertEqual(got["error"], "time limit", got)
             self.assertTrue(gone(int(pidfile.read_text())))
 
 

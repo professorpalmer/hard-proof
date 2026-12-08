@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from . import adapters, outside
+from . import adapters, briefs, outside
 from . import commands as c
 from .common import DEFAULT_CONCURRENCY, StepError, UsageError, read_json
 from .direct import DirectRunner, check_template
@@ -53,7 +53,8 @@ def add_init(p: argparse.ArgumentParser) -> None:
     p.add_argument("--paths", nargs="+")
     p.add_argument("--python", help="the Python of the project: it runs each repro and the {python} of --test-cmd, and "
                                      "it is python3 in the shell of each worker, so it must import the dependencies "
-                                     "of the project. Default: .venv/bin/python of "
+                                     "of the project. Default: the stored Python of an earlier init of the same "
+                                     "commit if it still runs, else .venv/bin/python of "
                                      "the repository (.venv\\Scripts\\python.exe on Windows), else the Python of hpflow")
     p.add_argument("--test-cmd", help="template with {python} and {tests}")
 
@@ -68,7 +69,7 @@ def add_findings(p: argparse.ArgumentParser) -> None:
 def add_import(p: argparse.ArgumentParser) -> None:
     add_findings(p)
     p.add_argument("--model", help=f"the model of the worker that writes the repros (default sonnet on claude-code): {MODEL_HELP}")
-    p.add_argument("--repro-timeout", type=float, default=60)
+    p.add_argument("--repro-timeout", type=positive_seconds, default=60)
 
 
 def add_audit_targets(p: argparse.ArgumentParser) -> None:
@@ -81,8 +82,19 @@ def add_targets(p: argparse.ArgumentParser, required: bool = True) -> None:
     g.add_argument("--changed", metavar="A..B")
     g.add_argument("--function", nargs="+", metavar="FILE:NAME", dest="functions")
     g.add_argument("--file", nargs="+", metavar="FILE", dest="files")
-    p.add_argument("--max-lines", type=int, default=150)
-    p.add_argument("--max", type=int, dest="max_n")
+    p.add_argument("--max-lines", type=positive_int, default=150)
+    p.add_argument("--max", type=positive_int, dest="max_n")
+
+
+def positive_seconds(text: str) -> float:
+    """An argparse type for a time in seconds above 0."""
+    try:
+        n = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid float value: {text!r}") from None
+    if not n > 0 or n == float("inf"):
+        raise argparse.ArgumentTypeError("must be a number of seconds above 0")
+    return n
 
 
 def positive_int(text: str) -> int:
@@ -101,7 +113,7 @@ def add_review(p: argparse.ArgumentParser) -> None:
     p.add_argument("--shell", dest="shell", action="store_true", default=True)
     p.add_argument("--no-shell", dest="shell", action="store_false")
     p.add_argument("--passes", type=positive_int, default=1)
-    p.add_argument("--repro-timeout", type=float, default=60)
+    p.add_argument("--repro-timeout", type=positive_seconds, default=60)
     p.add_argument("--group", choices=["function", "file"], default="function",
                    help="one reviewer and verifier session for each function (default), or for the functions of each file. "
                         "The file form costs less and found fewer bugs in our test")
@@ -110,6 +122,42 @@ def add_review(p: argparse.ArgumentParser) -> None:
                    help="Claude Code only: the reviewer gets a short system prompt and a line that tells it to read less. "
                         "In our test a review cost about 25 percent less and found 29 to 35 of 95 known bugs, "
                         "against 34 to 36 with the default prompt")
+
+
+CHANGE_HELP = ("reviewer sessions that read the change as a whole, with the source before and after it: one lists what "
+               "the change says about the product and looks for a behavior that the change lost, then one session "
+               "for each statement tries to break it with a run")
+
+
+def add_change(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--changed", metavar="A..B", required=True, help="the change; B must be the commit of the audit")
+    p.add_argument("--model", help=f"the model of the change reviewer (default sonnet on claude-code): {MODEL_HELP}")
+    p.add_argument("--passes", type=positive_int, default=1)
+    p.add_argument("--repro-timeout", type=positive_seconds, default=60)
+    add_max_promises(p)
+
+
+def whole_number(text: str) -> int:
+    """An argparse type for a whole number of 0 or more."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {text!r}") from None
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return n
+
+
+def add_max_promises(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--max-promises", type=whole_number, default=briefs.PROMISES,
+                   help=f"the most statements of the change that get a session of their own (default {briefs.PROMISES}); "
+                        "0: only the first session, which looks for a behavior that the change lost")
+
+
+def add_audit_change(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--change-review", action="store_true", help=f"with --changed: {CHANGE_HELP}")
+    p.add_argument("--change-model", help="the model of the change reviewer (default: the reviewer model)")
+    add_max_promises(p)
 
 
 def add_verify_group(p: argparse.ArgumentParser) -> None:
@@ -139,18 +187,20 @@ def add_waive(p: argparse.ArgumentParser) -> None:
 
 def add_gate(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ref", help="the commit to check, for example the release candidate")
-    p.add_argument("--repro-timeout", type=float, default=60)
+    p.add_argument("--repro-timeout", type=positive_seconds, default=60)
 
 
 def build_parser() -> Parser:
     parser = Parser(prog="hpflow", description="Take Python functions up the evidence ladder with agent workers.")
     sub = parser.add_subparsers(dest="command", parser_class=Parser)
     for name, adders in (("init", [add_init]), ("targets", [add_targets]), ("review", [add_adapter, add_review]),
+                         ("change", [add_adapter, add_change]),
                          ("import", [add_adapter, add_import]),
                          ("verify", [add_adapter, add_verify, add_verify_group]),
                          ("fix", [add_adapter, add_fix]),
                          ("status", []), ("waive", [add_waive]), ("gate", [add_gate]),
-                         ("audit", [add_adapter, add_init, add_audit_targets, add_review, add_findings, add_verify])):
+                         ("audit", [add_adapter, add_init, add_audit_targets, add_review, add_audit_change, add_findings,
+                                    add_verify])):
         p = sub.add_parser(name)
         add_common(p)
         for add in adders:
@@ -177,6 +227,8 @@ def run_command(args: argparse.Namespace, ctx: c.Context) -> Dict[str, Any]:
             raise UsageError("--passes must be 1 or more")
         return c.cmd_review(ctx, args.model, args.shell, args.passes, args.repro_timeout, args.group, args.group_size,
                                         args.short_prompt)
+    if cmd == "change":
+        return c.cmd_change(ctx, args.changed, args.model, args.repro_timeout, args.passes, args.max_promises)
     if cmd == "import":
         if not args.findings:
             raise UsageError("import needs --findings FILE")
@@ -202,6 +254,10 @@ def run_command(args: argparse.Namespace, ctx: c.Context) -> Dict[str, Any]:
         if adapter == adapters.COMMAND:
             check_template(str(template))
         adapters.model_id(adapter, adapters.model_or_default(adapter, args.model, "sonnet", "--model"))
+        if args.change_review and not args.changed:
+            raise UsageError("--change-review needs --changed A..B: it reviews a change")
+        if args.change_model:
+            adapters.model_id(adapter, args.change_model)
         c.verifier_models(adapter, args.models)
         adapters.payload(adapter, shell=args.shell, lean=ctx.lean, agent_cmd=template)
         for name in args.findings or []:
@@ -214,6 +270,9 @@ def run_command(args: argparse.Namespace, ctx: c.Context) -> Dict[str, Any]:
                 lambda: c.cmd_targets(ctx, args.changed, args.functions, args.files, args.max_lines, args.max_n),
                 lambda: c.cmd_review(ctx, args.model, args.shell, args.passes, args.repro_timeout, args.group, args.group_size,
                                      args.short_prompt)]
+        if args.change_review:
+            calls.append(lambda: c.cmd_change(ctx, args.changed, args.change_model or args.model, args.repro_timeout,
+                                               args.passes, args.max_promises))
         if args.findings:
             calls.append(lambda: c.cmd_import(ctx, args.findings, args.source, args.model, args.repro_timeout))
         calls.append(lambda: c.cmd_verify(ctx, args.models, args.group, args.staged))
@@ -223,14 +282,14 @@ def run_command(args: argparse.Namespace, ctx: c.Context) -> Dict[str, Any]:
             if not r.get("ok"):
                 break
         return {"command": "audit", "ok": all(s.get("ok") for s in steps) and len(steps) == len(calls), "steps": steps}
-    raise UsageError("give a command: init, targets, review, import, verify, fix, audit, status, waive or gate")
+    raise UsageError("give a command: init, targets, review, change, import, verify, fix, audit, status, waive or gate")
 
 
 def main(argv: Optional[List[str]] = None, runner: Optional[Runner] = None) -> int:
     try:
         args = build_parser().parse_args(argv)
         if not args.command:
-            raise UsageError("give a command: init, targets, review, import, verify, fix, audit, status, waive or gate")
+            raise UsageError("give a command: init, targets, review, change, import, verify, fix, audit, status, waive or gate")
         if args.command == "audit" and not (args.changed or args.functions or args.files or args.findings):
             raise UsageError("audit needs --changed, --function, --file or --findings")
         if args.concurrency < 1:

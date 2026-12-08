@@ -504,6 +504,78 @@ a claim through the caller. This is the limit of the step: a claim that the
 worker does not show does not reach a verifier. Read the `not_shown` list of
 the report.
 
+### A review of the change as a whole
+
+`hpf review` reads one changed function at a time. Some faults do not show
+there: a statement of the changelog that breaks in code that the change did
+not touch, or a behavior that the old code had and the new code lost. The
+change review looks for these two kinds. It is an option:
+
+```sh
+hpf audit --repo . --ref HEAD --changed v1.2.3..HEAD --change-review --out ~/audits/next
+```
+
+On an audit folder that is there, `hpf change --changed A..B` adds the
+findings, and `hpf verify` then judges them. `B` must be the commit of the
+audit.
+
+Each worker of the change review has three things in its folder: the source
+after the change (`project/`), the source before it (`base/`) and the diff
+(`change.diff`).
+
+1. The first session writes `promises.json`: each statement that the change
+   makes about the product, from the changelog, the documentation, the
+   docstrings and the names of the new tests. It also looks for a
+   regression: it runs one check on `base/` and on `project/`.
+2. Then one session for each statement tries to break it with a run
+   (`--max-promises`, default 12). The brief tells the worker to run the code
+   that reads what the changed code writes, and, for a statement that a thing
+   does not change, to get that thing from the product before and after the
+   changed code runs.
+
+A finding names the function where the fix belongs, so the two verifiers, the
+fix step and the gate handle it like a finding of `review`. It also names
+how normal use reaches the fault (`reached`), because a verifier says `real`
+only when it finds that way. A repro of this step can start a command of the
+product. So the script gate is stricter than for `review`:
+
+- the repro must give the same result on two runs;
+- the script also runs it on the source before the change and stores that
+  result (`result_base`), and the verifier gets it;
+- a finding of the first session whose repro gives the same result on the
+  source before the change is not a regression, and stays at grade 0.
+
+What we measured (Claude models, the default model and effort,
+`study/v2/change_review/result.json`). The step was written after another
+review tool found two faults in one release range of Puppetmaster
+(v1.50.0..v1.51.1, 17 files, 20 changed functions) that three audits with
+`review` did not find: a child process that stays alive after a stop of its
+caller, and a changed routing result after a command that says it changes
+none. So that range is not a fair test of the step. On it:
+
+- 13 sessions (1 and 12 statements) cost 2.43 US dollars and took 3.9
+  minutes. They gave 10 findings, and each repro ran.
+- The two verifiers cost 2.39 US dollars and confirmed 4 findings as 4 bugs.
+  A blind judge step with two models (the method of `study/v2/h2h`)
+  confirmed the same 4. One is the routing fault. 3 of the 4 are not among
+  the 6 bugs that two `review` passes of the range confirmed for 10.71 US
+  dollars.
+- The first session found the child process fault, and its repro gave
+  another result on the source before the change. The verifiers did not
+  confirm it: the finding named no way from normal use. The key `reached`
+  came after this run. A second run of the first session (0.20 US dollars)
+  named `flow.py:2302`, and the two verifiers confirmed the finding (0.40).
+
+On a range that the briefs were not written on (v1.52.0..v1.53.0, 23 files),
+with the briefs before the key `reached`: 13 sessions cost 3.46 US dollars
+and took 8.6 minutes, with 6 findings. The verifiers cost 1.30 US dollars and
+confirmed 2 bugs. Each of the 2 is about a flow run that an older release
+left on the disk.
+
+These are two ranges of one product, with one run each. We did not measure
+the step on the 95 known bugs, so it has no detection rate, and it is off by
+default.
+
 ### Commands
 
 All commands take `--out DIR` (the audit folder), `--redo`,
@@ -532,7 +604,7 @@ about 25 percent less again, and it found fewer bugs in our test (see
 repository root: `--import-root src` for a `src/` layout, or the folder of the package in a larger
 repository. A repro then imports the package with that folder first on the import path.
 
-The commands that start workers (`review`, `import`, `verify`, `fix`, `audit`) also take
+The commands that start workers (`review`, `change`, `import`, `verify`, `fix`, `audit`) also take
 `--adapter claude-code|codex|command`, `--agent-cmd TEMPLATE` and
 `--effort low|medium|high|xhigh` (default `medium`; not for `command`).
 
@@ -547,14 +619,18 @@ does not repeat a worker run that has a stored result. `--redo` makes the
 runs again. A stored run with a launch error runs again.
 
 - `init --repo PATH --ref REF [--paths ...] [--python PATH] [--test-cmd "..."]`:
-  write `audit.json` and the snapshot `src/` (`git archive` of the paths at
-  the commit of `REF`). The default paths are each top-level folder with an
+  write `audit.json` and the snapshot `src/` (the files of the paths at the
+  commit of `REF`, as a checkout writes them, also a file with
+  `export-ignore`). The default paths are each top-level folder with an
   `__init__.py`, and `tests`, `docs`, `README.md` and `pyproject.toml` when
   they are present. `--python` is the Python of the project: it runs each
   repro and the test command, and it is `python3` in the shell of each
   worker. The default is `.venv/bin/python` of the
   repository (`.venv\Scripts\python.exe` on Windows), else the Python that
-  runs `hpflow`. The test command is a
+  runs `hpflow`. A second `init` of the same commit without `--python` keeps
+  the stored Python if it still runs. `init --redo` with another commit moves
+  the result files of the steps to `old/<commit>/` in the audit folder, so
+  `status` and `gate` do not count them for the new commit. The test command is a
   template with `{python}` and `{tests}`; the default is
   `{python} -m pytest -q -p no:cacheprovider {tests}`.
 - `targets (--changed A..B | --function FILE:NAME ... | --file FILE ...) [--max-lines 150] [--max N]`:
@@ -567,9 +643,21 @@ runs again. A stored run with a launch error runs again.
   `--group-size` functions in one run), and for each pass. `--group function`
   gives one run for each function. Each finding has a repro file
   `finding_<n>.py` with `run()`. A script runs each repro on `src/` in a
-  separate process. A finding has grade 1 when `run()` returns. Else it stays
-  at grade 0 with the reason (no repro file, an import error, a timeout, or
-  an exception).
+  separate process. A finding has grade 1 when `run()` returns, and a second
+  run gives the same result. Else it stays
+  at grade 0 with the reason (no repro file, a repro file with no `run()`, an
+  import error, a run past `--repro-timeout` (the error `time limit`), an
+  exception, or two results on one source). Each repro runs with a fixed hash
+  seed, so the text of a set of strings is the same on each run. The report
+  lists each finding that was dropped because it names a function that is
+  not in the list of the run (`dropped_findings`).
+- `change --changed A..B [--adapter NAME] [--model sonnet] [--passes 1] [--max-promises 12] [--repro-timeout 60]`:
+  the review of the change as a whole (see the section with that name) and
+  write `change.json`. One session lists the statements of the change and
+  looks for a regression. Then one session for each statement tries to break
+  it, at most `--max-promises` (0: only the first session). A script runs each
+  repro two times on `src/` and one time on the source before the change.
+  A range that changes no file of the audited paths starts no worker.
 - `import --findings FILE ... [--source NAME] [--adapter NAME] [--model sonnet] [--repro-timeout 60]`:
   read the findings of another reviewer (see "Findings of another reviewer")
   and write `imports.json`. One worker run for the claims about each function
@@ -577,8 +665,8 @@ runs again. A stored run with a launch error runs again.
   grades each repro. The files of the last call are the import of the audit
   folder. A stored worker result is used again.
 - `verify [--adapter NAME] [--models sonnet opus] [--group file|function] [--all-verifiers]`:
-  one verifier run for each file with grade-1 findings, from `review` and
-  from `import`. The first model runs
+  one verifier run for each file with grade-1 findings, from `review`, from
+  `change` and from `import`. The first model runs
   for each group. The other models run only for a group in which the first
   model says `real` for one claim or more, because a claim that the first
   verifier does not call `real` cannot be confirmed. `--all-verifiers` runs
@@ -586,20 +674,39 @@ runs again. A stored run with a launch error runs again.
   stored review. A finding has grade 2 when each verifier says `real`. Duplicates fold into one bug (the `duplicate_of` field of the
   first model). Writes `verify.json`, `confirmed.json` and `REPORT.md` (one
   table for each class: confirmed, real but not reachable, by design, mixed).
+  Each repro in `confirmed.json` has the digest of its file. When a repro
+  file no longer has that digest (`review --redo` wrote another file there),
+  `gate --ref` keeps the bug open and `fix` refuses it: run `verify` again.
 - `fix [--adapter NAME] [--base REF] [--only BUG ...] [--model opus] [--judge-model sonnet] [--rules TEXT]`:
   for each source file with confirmed bugs, a git worktree `fix/<slug>` on a
   new branch `hpfix/<slug>` from `--base` (default: the audited commit), in
   the audited repository. A build worker writes the fix and the test file
-  `tests/test_hpfix_<slug>.py`. A script check (`python3 -m hpflow.fixcheck`)
+  `tests/test_hpfix_<slug>.py`. When the base commit already holds that file
+  (an earlier fix that was committed), the test file gets the first free name
+  `test_hpfix_<slug>_2.py`, `_3` and so on. A name is not free when it is the
+  test file name of another file with a confirmed bug. A script check (`python3 -m hpflow.fixcheck`)
   runs each repro (it must give a new result), the new test file and the
-  related tests. A related test file of more than 400 KB is not run, and the
+  related tests. The repros run with the home folder of the audit, on a copy
+  that holds only the audit paths of the worktree, as the snapshot holds them.
+  `spec.json` stores the audit paths (`paths`). Related
+  tests come from the tests folder of the audit (else `tests`), from a
+  `tests`, `test` or `testing` folder in each package folder above the changed file, and from the
+  test files that are directly in the folders above the changed file (such as
+  `pkg/test_mod.py`) when they name or import the changed module. Each folder
+  that holds related test files, a subfolder also, runs in its own commands. Exit code 5 (no test ran) from a related
+  test command is not a failure. A related test file of more than 400 KB is not run, and the
   report names it: such a file can run for a long time, and the CI of the
   repository runs it. A judge reviews the diff with a rubric. A failed check or a
   FAIL or PARTIAL review goes back to the builder. `hpflow` never commits,
-  pushes or merges. The report lists each worktree, its diff stat, its new
+  pushes or merges. If the branch of a worktree has commits that are not in
+  the base, `fix` does not delete the branch: the report gives an error for
+  that worktree. The report lists each worktree, its diff stat, its new
   files, the check verdict and the judge verdict.
 - `audit ...`: `init`, `targets`, `review` and `verify` in one call, with the
   options of each. It stops at the first step that fails. With
+  `--changed A..B --change-review`, the call also has the `change` step after
+  `review` (`--change-model`, default: the reviewer model, and
+  `--max-promises`; `--passes` applies to the two reviews). With
   `--findings FILE`, the call also has the `import` step, and it needs no
   targets: then it is `init`, `import` and `verify`.
 - `status`: the adapter of the audit folder, the count of findings at each
@@ -608,7 +715,15 @@ runs again. A stored run with a launch error runs again.
   confirmed bug stays as it is. A waiver needs a reason.
 - `gate [--ref REF] [--repro-timeout 60]`: pass only when the audit is
   complete and each confirmed bug is closed or waived. The report lists each
-  bug with its state and the reason. No model call.
+  bug with its state and the reason. No model call. With `--ref`, a repro
+  that gives a new result also runs on a copy of the snapshot of the audited
+  commit, in a folder with the name of the checked tree.
+  When it does not give the stored result there, the result changes from run
+  to run, or with the name of the folder, and does not close the bug. A repro
+  that raises an error on the checked commit has the same check: an error of
+  the environment also comes on the snapshot. The
+  fix check has the same rule. An audit folder with no snapshot gets a
+  second run on the commit of `--ref`, and two results there do not close the bug.
 
 Model names: on the `claude-code` adapter, `haiku`, `sonnet` and `opus` map to
 `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`. A full model id
