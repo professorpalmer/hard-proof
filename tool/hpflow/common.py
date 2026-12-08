@@ -440,6 +440,14 @@ except BaseException as e:
     name = failed_import(e, e.__traceback__)
     if name:
         result["not_imported"] = name
+    elif isinstance(e, ImportError):
+        # An import error with no frame of the tree is one of the snippet's own import, as of a missing name. One
+        # that a function of the tree raised came after the import, so it is not flagged.
+        tb = e.__traceback__
+        while tb is not None and (tb.tb_frame.f_code.co_filename == path or not in_tree(tb.tb_frame.f_code.co_filename)):
+            tb = tb.tb_next
+        if tb is None:
+            result["not_imported"] = path
 if result["ok"] and not_imported:
     result["not_imported"] = not_imported[0]
 if not_bound:

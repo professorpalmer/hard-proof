@@ -960,7 +960,8 @@ def fix_folder(root: Path, files: list) -> Path:
     repo = make_repo(root, {f: "x = 1\n" for f in files})
     out = root / "out"
     (out / "src" / "pkg").mkdir(parents=True)
-    (root / "r.py").write_text("def run():\n    return 'new'\n")
+    # The repro gives `result_now` on the code under audit and a new result after a fix (the runner works in the tree).
+    (root / "r.py").write_text("import os\n\n\ndef run():\n    return 'new' if os.path.exists(os.path.join('pkg', 'FIXED.txt')) else 'old'\n")
     bugs = [{"id": i, "file": f, "function": "f", "claims": [1], "what_goes_wrong": "w", "claim": "c",
              "result_now": "old", "caller": "x", "fix_idea": "y",
              "repros": [{"finding": i, "k": 1, "path": str(root / "r.py"), "result_now": "old"}]}
@@ -2663,6 +2664,193 @@ class ReviewDroppedFindingTest(unittest.TestCase):
         report, record = self.review("f")
         self.assertEqual((report["findings"], report.get("dropped_findings", [])), (1, []))
         self.assertNotIn("note_unknown_function", record)
+
+
+class ChangedTailTest(unittest.TestCase):
+    """An added `def` line that takes the tail of a function touches that function (bug 14587831361469775305)."""
+
+    def targets(self, old: str, new: str) -> list:
+        with tempfile.TemporaryDirectory() as d:
+            repo, out = Path(d) / "repo", Path(d) / "out"
+            repo.mkdir()
+            out.mkdir()
+            gitc(repo, "init", "-q")
+            a = commit_files(repo, {"pkg/m.py": old})
+            b = commit_files(repo, {"pkg/m.py": new})
+            (out / "audit.json").write_text(json.dumps({"repo": str(repo), "commit": b, "paths": ["pkg"]}))
+            return commands.cmd_targets(commands.Context(out, None), f"{a}..{b}", None, None, 150, None)["targets"]
+
+    def test_a_function_that_loses_its_tail_is_a_target(self):
+        got = self.targets("def f(x):\n    y = x + 1\n    return y\n",
+                           "def f(x):\n    y = x + 1\ndef g(y):\n    return y\n")
+        self.assertEqual(got, ["pkg/m.py:f", "pkg/m.py:g"])
+
+    def test_a_function_added_after_another_leaves_that_one_out(self):
+        got = self.targets("def f(x):\n    return x\n", "def f(x):\n    return x\n\n\ndef g(y):\n    return y\n")
+        self.assertEqual(got, ["pkg/m.py:g"])
+
+
+class ReproImportErrorTest(unittest.TestCase):
+    """An import error that the called function raises is not a failed import of the repro
+    (bug 10020277611136478035)."""
+
+    def grade(self, code: str, snippet: str) -> tuple:
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t).resolve()
+            ctx = commands.Context(out, None)
+            (ctx.src / "pkg").mkdir(parents=True)
+            (ctx.src / "pkg" / "__init__.py").write_text(code)
+            path = out / "r.py"
+            path.write_text(snippet)
+            got = commands.repro_grade(ctx, path, sys.executable, 60, "")
+            return got["grade"], got.get("reason")
+
+    def test_an_import_error_of_the_function_is_raised_by_run(self):
+        got = self.grade("def f():\n    raise ImportError('install the extra')\n",
+                         "def run():\n    from pkg import f\n    return repr(f())\n")
+        self.assertEqual(got, (0, "run() raised ImportError (a name may be missing): install the extra"))
+
+    def test_a_lazy_import_of_a_missing_module_in_the_function_is_raised_by_run(self):
+        grade, reason = self.grade("def f():\n    import hpflow_no_such_module\n",
+                                   "def run():\n    from pkg import f\n    return repr(f())\n")
+        self.assertEqual(grade, 0)
+        self.assertTrue(reason.startswith("run() raised ModuleNotFoundError"), reason)
+
+    def test_a_missing_name_in_the_import_of_the_repro_cannot_be_imported(self):
+        grade, reason = self.grade("def f():\n    return 1\n", "def run():\n    from pkg import g\n    return repr(g())\n")
+        self.assertEqual(grade, 0)
+        self.assertTrue(reason.startswith("the repro cannot import the function: ImportError"), reason)
+
+    def test_a_missing_module_in_the_import_of_the_repro_cannot_be_imported(self):
+        grade, reason = self.grade("def f():\n    return 1\n", "def run():\n    import pkg.nothere\n    return '1'\n")
+        self.assertEqual(grade, 0)
+        self.assertTrue(reason.startswith("the repro cannot import the function: ModuleNotFoundError"), reason)
+
+
+class GateRootNameTest(unittest.TestCase):
+    """A result that holds the name of the root folder does not close a bug on the audited commit
+    (bug 09972092244167443675)."""
+
+    def gate(self, code: str, repro: str, fixed: str = "", gone: bool = False) -> tuple:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, out = root / "repo", root / "out"
+            repo.mkdir()
+            gitc(repo, "init", "-q")
+            audited = commit_files(repo, {"pkg/__init__.py": code})
+            checked = commit_files(repo, {"pkg/__init__.py": fixed}) if fixed else audited
+            if gone:
+                # The repository no longer has the audited commit, as after a rewrite of its history.
+                checked = commit_files(repo, {"pkg/__init__.py": code + "\n"})
+                audited = "0" * 40
+            (out / "src" / "pkg").mkdir(parents=True)
+            (out / "src" / "pkg" / "__init__.py").write_bytes(code.encode())
+            snippet = root / "claim.py"
+            snippet.write_text(repro)
+            before = commands.run_snippet(out / "src", snippet, out / "home", sys.executable)
+            (out / "audit.json").write_text(json.dumps({"repo": str(repo), "commit": audited, "paths": ["pkg"],
+                                                        "python": sys.executable}))
+            (out / "confirmed.json").write_text(json.dumps([{
+                "id": "b1", "file": "pkg/__init__.py", "function": "label",
+                "repros": [{"finding": "f1", "k": 1, "path": str(snippet), "result_now": before["result"],
+                            "result_flags": [], "repro_digest": commands.repro_digest(snippet)}]}]))
+            report = commands.cmd_gate(commands.Context(out, None), checked, 60)
+            return report["bugs"][0]["state"], report["closed"]
+
+    def test_a_result_with_the_root_folder_name_leaves_the_bug_open_on_the_audited_commit(self):
+        code = "from pathlib import Path\n\n\ndef label():\n    return Path(__file__).parents[1].name\n"
+        self.assertEqual(self.gate(code, "def run():\n    import pkg\n    return repr(pkg.label())\n"), ("open", 0))
+
+    def test_with_no_audited_commit_in_the_repository_a_root_folder_name_leaves_the_bug_open(self):
+        code = "from pathlib import Path\n\n\ndef label():\n    return Path(__file__).parents[1].name\n"
+        repro = "def run():\n    import pkg\n    return repr(pkg.label())\n"
+        self.assertEqual(self.gate(code, repro, gone=True), ("open", 0))
+
+    def test_a_fix_that_changes_a_steady_result_closes_the_bug(self):
+        repro = "def run():\n    import pkg\n    return repr(pkg.label())\n"
+        self.assertEqual(self.gate("def label():\n    return 1\n", repro, fixed="def label():\n    return 2\n"),
+                         ("closed", 1))
+
+    def test_an_unfixed_steady_result_leaves_the_bug_open(self):
+        repro = "def run():\n    import pkg\n    return repr(pkg.label())\n"
+        self.assertEqual(self.gate("def label():\n    return 1\n", repro), ("open", 0))
+
+
+class IdleShortPromptTest(unittest.TestCase):
+    """--short-prompt that changes neither the brief nor the payload reuses the stored record
+    (bug 14035479705126020621)."""
+
+    def runs(self, lean: bool) -> tuple:
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            (out / "src").mkdir()
+            (out / "audit.json").write_text(json.dumps({"commit": "abc", "paths": ["m.py"], "python": sys.executable}))
+            t = {"id": "1", "file": "m.py", "function": "f", "top": "m", "lines": [1, 2]}
+            (out / "targets.json").write_text(json.dumps({"targets": [t]}))
+            r = CountingRunner()
+            ctx = commands.Context(out, r, lean=lean)
+            commands.cmd_review(ctx, None, True, 1, 5, short_prompt=False)
+            rep = commands.cmd_review(ctx, None, True, 1, 5, short_prompt=True)
+            return rep["worker_runs"], rep["reused"], r.n
+
+    def test_with_the_user_settings_the_short_prompt_reuses_the_record(self):
+        self.assertEqual(self.runs(lean=False), (0, 1, 1))
+
+    def test_on_the_lean_default_adapter_the_short_prompt_runs_again(self):
+        self.assertEqual(self.runs(lean=True), (1, 0, 2))
+
+    def test_an_idle_short_prompt_record_of_an_older_hpflow_is_reused(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            (out / "src").mkdir()
+            (out / "audit.json").write_text(json.dumps({"commit": "abc", "paths": ["m.py"], "python": sys.executable}))
+            t = {"id": "1", "file": "m.py", "function": "f", "top": "m", "lines": [1, 2]}
+            (out / "targets.json").write_text(json.dumps({"targets": [t]}))
+            r = CountingRunner()
+            ctx = commands.Context(out, r, lean=False)
+            commands.cmd_review(ctx, None, True, 1, 5, short_prompt=True)
+            # An older hpflow stored this record under an id with `short_prompt` in it.
+            mid = adapters.model_id(adapters.DEFAULT_ADAPTER, adapters.model_or_default(adapters.DEFAULT_ADAPTER, None,
+                                                                                        "sonnet", "--model"))
+            old = commands.digest("review", "abc", "1", 1, "short_prompt", mid, "shell")
+            new = json.loads((out / "review.json").read_text())["runs"][0]
+            ctx.record_path(new).replace(ctx.record_path(old))
+            rep = commands.cmd_review(ctx, None, True, 1, 5, short_prompt=True)
+            self.assertEqual((rep["worker_runs"], rep["reused"], r.n), (0, 1, 1))
+
+
+class FixcheckRootNameTest(unittest.TestCase):
+    """The fix check does not take a result with the name of the root folder as a fix
+    (bug 09972092244167443675, the same path mapping in fixcheck.py)."""
+
+    def check(self, code: str, fixed: str) -> list:
+        from hpflow import fixcheck
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src, tree, info = root / "src", root / "worktree", root / "info"
+            for folder, text in ((src, code), (tree, fixed)):
+                (folder / "pkg").mkdir(parents=True)
+                (folder / "pkg" / "__init__.py").write_text(text)
+            (tree / "tests").mkdir()
+            (tree / "tests" / "test_new.py").write_text("import unittest\n\n\nclass T(unittest.TestCase):\n"
+                                                        "    def test_x(self):\n        pass\n")
+            info.mkdir()
+            (info / "r.py").write_text("def run():\n    import pkg\n    return repr(pkg.label())\n")
+            result_now = commands.run_snippet(src, info / "r.py", root / "home", sys.executable)["result"]
+            (info / "spec.json").write_text(json.dumps({
+                "file": "pkg/__init__.py", "test_file": "tests/test_new.py", "python": sys.executable,
+                "test_cmd": "{python} -m unittest {tests}", "src": str(src),
+                "bugs": [{"id": "b1", "repros": [{"file": "r.py", "result_now": result_now, "result_flags": []}]}]}))
+            return [p for p in fixcheck.check(info, tree)["problems"] if p.startswith("bug b1")]
+
+    def test_a_result_with_the_root_folder_name_on_unfixed_code_is_no_fix(self):
+        code = "from pathlib import Path\n\n\ndef label():\n    return Path(__file__).parents[1].name\n"
+        problems = self.check(code, code)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("on a copy of the code under audit", problems[0])
+
+    def test_a_fix_that_changes_a_steady_result_is_accepted(self):
+        self.assertEqual(self.check("def label():\n    return 1\n", "def label():\n    return 2\n"), [])
 
 
 if __name__ == "__main__":

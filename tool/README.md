@@ -708,9 +708,11 @@ runs again. A stored run with a launch error runs again.
 - `gate [--ref REF] [--repro-timeout 60]`: pass only when the audit is
   complete and each confirmed bug is closed or waived. The report lists each
   bug with its state and the reason. No model call. With `--ref`, a repro
-  that gives a new result also runs on the snapshot of the audited commit.
+  that gives a new result also runs on a copy of the snapshot of the audited
+  commit, in a folder with the name of the checked tree.
   When it does not give the stored result there, the result changes from run
-  to run and does not close the bug. An audit folder with no snapshot gets a
+  to run, or with the name of the folder, and does not close the bug. The
+  fix check has the same rule. An audit folder with no snapshot gets a
   second run on the commit of `--ref`, and two results there do not close the bug.
 
 Model names: on the `claude-code` adapter, `haiku`, `sonnet` and `opus` map to

@@ -13,10 +13,11 @@ import ast
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .common import (UsageError, git_status, path_forms, project_python, repro_state, run_group, run_snippet,
+from .common import (UsageError, copy_tree, git_status, path_forms, project_python, repro_state, run_group, run_snippet,
                      shell_quote, snapshot_result)
 
 MAX_RELATED_BYTES = 400_000
@@ -127,6 +128,23 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                                     "spec.json has no snapshot path (src) to compare it with")
                     continue
             state = repro_state(got, r["result_now"], r.get("result_flags"))
+            if state == "new" and got.get("ok") and spec.get("src") and Path(spec["src"]).is_dir():
+                # As in the release gate: the snapshot must still give the stored result from a copy named as this
+                # worktree, as a result can hold a part of the path (the name of the root folder) that is not mapped.
+                with tempfile.TemporaryDirectory(prefix="hpflow-fixcheck-") as tmp:
+                    base = Path(tmp) / tree.name
+                    copy_tree(Path(spec["src"]), base)
+                    again = run_snippet(base, info / r["file"], home, python, import_root=spec.get("import_root") or "")
+                    before = (snapshot_result(again["result"], base, Path(spec["src"]))
+                              if again.get("ok") and isinstance(again.get("result"), str) else None)
+                if before != r["result_now"]:
+                    if before is None:
+                        # The run gave no result text: the error is what it gave.
+                        before = again.get("error") if not again.get("ok") else repr(again.get("result"))
+                    problems.append(f"bug {b['id']}: the repro {r['file']} gives {str(before)[:150]!r} on a copy of the "
+                                    f"code under audit, not {r['result_now'][:150]!r}, so its new result does not show "
+                                    "a fix. Make the result independent of the folder that holds the code")
+                    continue
             if state == "same":
                 problems.append(f"bug {b['id']}: the repro {r['file']} still gives the old result {r['result_now']!r}")
             elif state == "unknown":

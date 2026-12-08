@@ -572,7 +572,8 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
                     return old_parsed
                 if not moves:
                     moves.extend((k, new_line(k, f.get("hunks") or [])) for k in range(1, old_text.count("\n") + 2))
-                return any(x is not None and not was["start"] <= k <= was["end"] and fn["start"] <= x <= fn["end"]
+                # An old line can also leave it: an added `def` line takes the tail of the function.
+                return any(x is not None and (was["start"] <= k <= was["end"]) != (fn["start"] <= x <= fn["end"])
                            for k, x in moves)
 
             if is_test_file(path):
@@ -665,6 +666,9 @@ def unsteady(ctx: Context, tree: Path, snippet: Path, python: str, repro_timeout
     change from run to run. Such a result cannot show later that the code changed. (The hash seed is fixed, see
     `snippet_env`, so the repr of a set of strings is steady.)"""
     again = run_snippet(tree, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
+    if again.get("ok") and isinstance(again.get("result"), str):
+        # `first` is a result of the snapshot, so a path of another tree is that path of the snapshot.
+        again = dict(again, result=snapshot_result(again["result"], tree, ctx.src))
     if again.get("ok") and again.get("result") == first["result"]:
         return None
     second = again.get("result") if again.get("ok") else again.get("error")
@@ -699,7 +703,7 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
     elif got.get("error") == "no output":
         # The interpreter stopped (os._exit, a crash), so nothing was raised.
         reason = "the repro process ended without a result" + (f": {got.get('message')}" if got.get("message") else "")
-    elif got.get("error") in ("ImportError", "ModuleNotFoundError") or (got.get("error") in MISSING and got.get("not_imported")):
+    elif got.get("error") in MISSING and got.get("not_imported"):
         reason = f"the repro cannot import the function: {got.get('error')}: {got.get('message')}"
     elif got.get("error") in MISSING:
         # The function can raise such an error itself, so the class name does not show a failed import.
@@ -723,9 +727,12 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
     mid = adapters.model_id(adapter, adapters.model_or_default(adapter, model, "sonnet", "--model"))
     payload = adapters.payload(adapter, shell=shell, lean=ctx.lean, effort=ctx.effort, agent_cmd=template, reviewer=short_prompt)
     key = adapter_key(adapter, template, ctx.effort)
-    if short_prompt:
+    if short_prompt and ctx.lean and adapter == adapters.DEFAULT_ADAPTER:
         # The short prompt changes the system prompt and the brief, so its records are not those of the default prompt.
+        # It changes neither on another adapter or with the user's settings, and the record of that prompt is reused.
         key.append("short_prompt")
+    # An older hpflow put `short_prompt` in the id also where it had no effect, and such a record is reused too.
+    keys = [key] + ([key + ["short_prompt"]] if short_prompt and "short_prompt" not in key else [])
     ctx.keep_adapter()
     arm = "shell" if shell else "plain"
     arm_text = briefs.REVIEW_ARM[arm] + (adapters.review_hint(adapter) if ctx.lean and short_prompt else "")
@@ -735,11 +742,12 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
         ts, p = job
         t = ts[0]
         single = group == "function"
-        rid = (digest("review", audit["commit"], t["id"], p, *key, mid, arm) if single
-               else digest("review", audit["commit"], "file", *[x["id"] for x in ts], p, *key, mid, arm))
-        r = ctx.stored(rid)
-        if r:
-            return r, False
+        rids = [digest("review", audit["commit"], t["id"], p, *k, mid, arm) if single
+                else digest("review", audit["commit"], "file", *[x["id"] for x in ts], p, *k, mid, arm) for k in keys]
+        rid = rids[0]
+        for r in map(ctx.stored, rids):
+            if r:
+                return r, False
         folder = ctx.out / "runs" / rid
         prepare_folder(ctx, folder)
         if single:
@@ -2070,8 +2078,8 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
                     # The repro of another claim says nothing about this bug.
                     unknown.append(f"claim {rp['k']}: the repro file is not the one that the verifiers read (run `verify` again)")
                     continue
-                first = got = run_snippet(tree, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
-                                          import_root=audit.get("import_root") or "")
+                got = run_snippet(tree, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
+                                  import_root=audit.get("import_root") or "")
                 if got.get("ok") and isinstance(got.get("result"), str):
                     got = dict(got, result=snapshot_result(got["result"], tree, ctx.src))
                 state = repro_state(got, rp["result_now"], rp.get("result_flags"))
@@ -2080,9 +2088,17 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
                     # repro must still give the stored result on the snapshot of the audited commit. A second run on
                     # the new commit does not tell: a fix can put a value of the run, such as a commit id, in the result.
                     # An audit folder with no snapshot has only the new commit, so there the second run is the check.
-                    where, before = (ctx.src, {"result": rp["result_now"]}) if ctx.src.is_dir() else (tree, first)
-                    reason = unsteady(ctx, where, Path(rp["path"]), python, repro_timeout, audit.get("import_root") or "",
-                                      before)
+                    # The snapshot runs from a copy named as the gate tree, as a result can hold a part of the path
+                    # (the name of the root folder) that the mapping of the whole path does not reach.
+                    if ctx.src.is_dir():
+                        with tempfile.TemporaryDirectory(prefix="hpflow-gate-") as tmp:
+                            where = Path(tmp) / tree.name
+                            copy_tree(ctx.src, where)
+                            reason = unsteady(ctx, where, Path(rp["path"]), python, repro_timeout,
+                                              audit.get("import_root") or "", {"result": rp["result_now"]})
+                    else:
+                        reason = unsteady(ctx, tree, Path(rp["path"]), python, repro_timeout,
+                                          audit.get("import_root") or "", got)
                     if reason:
                         unknown.append(f"claim {rp['k']}: {reason}")
                         continue
