@@ -217,10 +217,11 @@ def kill_group(p: subprocess.Popen) -> None:
 
 def run_group(cmd: Union[str, List[str]], cwd: Optional[Path] = None, timeout: float = 600, shell: bool = False,
               env: Optional[Dict[str, str]] = None, stdin: Optional[str] = None,
-              exact: bool = False) -> Tuple[Optional[int], str, str]:
+              exact: bool = False, pass_fds: Sequence[int] = ()) -> Tuple[Optional[int], str, str]:
     """Run a command in its own process group. At the timeout the whole group ends.
 
-    `stdin` is the text on the standard input; with None the input is empty.
+    `stdin` is the text on the standard input; with None the input is empty. `pass_fds`: file descriptors that the
+    command gets (POSIX).
     `exact`: the output keeps each carriage return. Without it the output has the newlines of text mode.
     Returns (exit code, stdout, stderr). The exit code is None after a timeout.
     """
@@ -231,7 +232,7 @@ def run_group(cmd: Union[str, List[str]], cwd: Optional[Path] = None, timeout: f
         # another text than the prompt file. The output is UTF-8 on each system, with the newlines of text mode.
         p = subprocess.Popen(cmd, cwd=str(cwd) if cwd else None, shell=shell, env=env,
                              stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, **group)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=tuple(pass_fds), **group)
     except OSError as e:
         return 127, "", str(e)
     # Threads read the pipes, so the wait ends when the leader exits, not when the last holder of a pipe closes it:
@@ -404,6 +405,17 @@ if sys.path and sys.path[0] == "":
     del sys.path[0]
 import dis, os, re, json, traceback
 root, path, result_file = sys.argv[1:4]
+if len(sys.argv) > 4 and sys.argv[4]:
+    import signal, threading
+    def watch(fd):
+        # The read returns only when the runner of hpflow stopped (see run_snippet).
+        try:
+            while os.read(fd, 1):
+                pass
+        except OSError:
+            pass
+        os.killpg(os.getpgrp(), signal.SIGKILL)
+    threading.Thread(target=watch, args=(int(sys.argv[4]),), daemon=True).start()
 sys.path.insert(0, root)
 sys.dont_write_bytecode = True
 ns = {}
@@ -533,16 +545,25 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
     The child writes its result to a file of its own. So text that the snippet or the code under test prints
     is not read as the result."""
     home.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="hpflow-repro-") as tmp:
-        result_file = Path(tmp) / "result.json"
-        # The child runs in `tree`, so each path that it gets is absolute.
-        # -s instead of -I: the environment is the small one of snippet_env, and its hash seed must take effect.
-        code, _, err = run_group([python, "-s", "-c", RUNNER, str((tree / import_root).resolve()),
-                                  str(snippet.resolve()), str(result_file)], tree, timeout, env=snippet_env(home))
-        try:
-            result = clean_text(json.loads(result_file.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
-            result = None
+    # The watch of the child (POSIX): the child reads a pipe whose other end only this process holds. When this
+    # process stops (a kill at the time limit of a fix check), the pipe ends and the child ends its process group:
+    # nothing then runs in the slot after its lock is free. Windows has no `pass_fds`.
+    watch = None if WINDOWS else os.pipe()
+    try:
+        with tempfile.TemporaryDirectory(prefix="hpflow-repro-") as tmp:
+            result_file = Path(tmp) / "result.json"
+            # The child runs in `tree`, so each path that it gets is absolute.
+            # -s instead of -I: the environment is the small one of snippet_env, and its hash seed must take effect.
+            code, _, err = run_group([python, "-s", "-c", RUNNER, str((tree / import_root).resolve()),
+                                      str(snippet.resolve()), str(result_file), str(watch[0]) if watch else ""],
+                                     tree, timeout, env=snippet_env(home), pass_fds=watch[:1] if watch else ())
+            try:
+                result = clean_text(json.loads(result_file.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                result = None
+    finally:
+        for fd in watch or ():
+            os.close(fd)
     # A thread that is not a daemon can keep the interpreter alive after run() returned and its result was written.
     if code is None and not (isinstance(result, dict) and isinstance(result.get("ok"), bool)):
         # The markers of the runner have a space, so no class name of an exception (socket.timeout) is equal to one.

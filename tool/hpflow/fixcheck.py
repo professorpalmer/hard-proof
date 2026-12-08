@@ -82,6 +82,9 @@ def imports_module(source: str, stem: str, package: Sequence[str] = ()) -> bool:
             if any(stem in alias.name.split(".") for alias in node.names):
                 return True
         elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module == "__future__":
+                # A feature of the compiler, not a module.
+                continue
             name = (node.module or "").split(".")
             if node.level and node.level - 1 <= len(package):
                 name = [*package[:len(package) - node.level + 1], *name]

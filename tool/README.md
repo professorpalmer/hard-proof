@@ -759,7 +759,13 @@ The audit folder holds these entries:
 
 A repro, or the code that it calls, can write in the slot. Each hold compares
 the slot with its stamp, and a slot that changed gets a copy of the snapshot
-again. So a write of one run does not change the tree of a later run.
+again. So a write of one run does not change the tree of a later run. The
+second run of a repro (the check for a result that changes from run to run)
+has a hold of its own for the same reason.
+
+On POSIX a repro process ends when the hpflow process that started it stops,
+for example at the time limit of a fix check: nothing runs in the slot after
+its lock is free. Windows does not have this watch.
 
 A fix worker can run the script check itself, and the check writes `src/`,
 `slot/` and the home folder `home/` of the repros. `fix` makes the three

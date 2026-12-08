@@ -260,25 +260,29 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
     # The marker stays until the new audit.json is written: a killed or interrupted rewrite leaves a partial snapshot
     # beside the old audit.json, and the next `init` must not keep it.
     incomplete = ctx.out / "src.incomplete"
-    if ctx.redo or not old or old.get("paths") != paths or not ctx.src.is_dir() or incomplete.exists():
+    # `ctx.src` is not read: its read can write a lost snapshot from the repository path of the old audit.json,
+    # and this call writes the snapshot anyway.
+    if ctx.redo or not old or old.get("paths") != paths or not (ctx.out / slot.SNAPSHOT).is_dir() or incomplete.exists():
         ctx.out.mkdir(parents=True, exist_ok=True)
         incomplete.write_text("", encoding="utf-8")
-        # The lock of the slot: a repro must not run in the slot while the snapshot changes. `ctx.src` is not read
-        # under the lock, as its first read in an older audit folder takes the lock.
+        # The lock of the slot: a repro must not run in the slot while the snapshot changes.
         snap = ctx.out / slot.SNAPSHOT
-        new = ctx.out / (slot.SNAPSHOT + ".new")
+        new, gone = ctx.out / (slot.SNAPSHOT + ".new"), ctx.out / (slot.SNAPSHOT + ".old")
         with slot.file_lock(ctx.out / slot.LOCK):
-            # The new snapshot is written beside the old one, and takes its place only when it is complete. A stop
-            # before that leaves the old snapshot of the old audit.json, or none, which a hold writes again from the
-            # commit of the old audit.json.
+            # The new snapshot is written beside the old one, and takes its place only when it is complete. Two
+            # renames swap them, so `snapshot` is never partial: a stop between them leaves no snapshot, which a hold
+            # writes again from the commit of the old audit.json.
             slot.remove(new)
             new.mkdir(parents=True)
             code, detail = write_commit(root, commit, paths, new, ctx.out / "src.index")
             if code != 0:
                 slot.remove(new)
                 raise StepError(f"git checkout-index failed: {detail[-300:]}")
-            slot.remove(snap)
+            slot.remove(gone)
+            if snap.is_dir():
+                snap.rename(gone)
             new.rename(snap)
+            slot.remove(gone)
             # The slot can hold the old snapshot: a marker that says that it holds none makes `settle` fill it again.
             slot.mark(ctx.out, None)
             slot.settle(ctx.out)
@@ -694,17 +698,19 @@ def review_groups(targets: List[Dict[str, Any]], group: str, group_size: int) ->
     return out
 
 
-def unsteady(ctx: Context, here: Path, snippet: Path, python: str, repro_timeout: float, import_root: str,
+def unsteady(ctx: Context, tree: Optional[Path], snippet: Path, python: str, repro_timeout: float, import_root: str,
              first: Dict[str, Any]) -> Optional[str]:
     """The reason when a second run of a repro that ran gives another result on the same tree, else None.
 
-    `here`: the slot, which the caller holds with the tree of `first` in it (see `slot.held`). Each run is in the
-    slot, so two results are compared as plain text.
+    `tree`: the tree of `first`, None for the snapshot (see `slot.held`). Each run is in the slot, so two results are
+    compared as plain text. The second run has a hold of its own, so a write of the first run in the slot does not
+    change the tree of the second.
 
     Each repro runs in a new process, so a result that holds a time, a random value or the address of an object can
     change from run to run. Such a result cannot show later that the code changed. (The hash seed is fixed, see
     `snippet_env`, so the repr of a set of strings is steady.)"""
-    again = run_snippet(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
+    with slot.held(ctx.out, tree) as here:
+        again = run_snippet(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
     if again.get("ok") and again.get("result") == first["result"]:
         return None
     second = again.get("result") if again.get("ok") else again.get("error")
@@ -729,8 +735,8 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
         return {"grade": 0, "reason": "no repro file"}
     with slot.held(ctx.out) as here:
         got = run_snippet(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
-        # The later steps compare a new run with this result.
-        reason = unsteady(ctx, here, snippet, python, repro_timeout, import_root, got) if got.get("ok") else None
+    # The later steps compare a new run with this result.
+    reason = unsteady(ctx, None, snippet, python, repro_timeout, import_root, got) if got.get("ok") else None
     if got.get("ok"):
         if reason:
             return {"run_result": got, "grade": 0, "result": got["result"], "reason": reason}
@@ -1071,7 +1077,10 @@ def change_grade(ctx: Context, base: Path, snippet: Path, kind: Any, python: str
         row["result_base"] = before["result"]
         # A base run that did not reach the code (a call that did not fit, a failed import) shows nothing about
         # the old behavior, also when its result is the same text.
-        reached = not before.get("not_bound") and not before.get("not_imported")
+        # A caught class name of a missing name (`AttributeError`, as `repro_state` reads it) can come from a
+        # function that the base does not have yet.
+        missing = before["result"] in [q + n + q for n in MISSING for q in ("", "'", '"')]
+        reached = not before.get("not_bound") and not before.get("not_imported") and not missing
         if kind == "regression" and reached and row["result_base"] == row["result"]:
             return dict(row, grade=0, reason="the finding says regression, and the repro gives the same result on the source before the change")
     else:
@@ -1623,8 +1632,9 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
     fmt = dict(repo=Path(audit["repo"]).name, base=base, n=len(g["bugs"]), file=g["file"], bugs=bug_text(g["bugs"]),
                info=info, test_file=g["test_file"], test_run=test_run, rules=rules, check=check)
     # The check command is in the list, so the worker and the judge can run it as the brief says.
-    # The brief writes the Python quoted (`test_run`), so the quoted form is in the list too.
-    commands = tuple(dict.fromkeys((*adapters.FIX_COMMANDS, py, shell_quote(py), check)))
+    # The brief writes the Python quoted, and the test command as the user gave it (`test_run`, which can start
+    # with an environment variable), so those forms are in the list too.
+    commands = tuple(dict.fromkeys((*adapters.FIX_COMMANDS, py, shell_quote(py), test_run, check)))
     # The check runs the repros in the slot of the audit folder (see `slot.held`) with the home of the audit, so a
     # worker in a sandbox that runs it must write there. `cmd_fix` made the folders, and a sandbox lets a worker
     # write in them.
@@ -2131,19 +2141,18 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
                 with slot.held(ctx.out, tree) as here:
                     got = run_snippet(here, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
                                       import_root=import_root)
-                    state = repro_state(got, rp["result_now"], rp.get("result_flags"))
-                    if state == "new" and got.get("ok") and not has_snapshot:
-                        # An audit folder with no snapshot has only the new commit, so there the second run is the
-                        # check. A failed run has no result to compare a second run with.
-                        reason = unsteady(ctx, here, Path(rp["path"]), python, repro_timeout, import_root, got)
+                state = repro_state(got, rp["result_now"], rp.get("result_flags"))
+                if state == "new" and got.get("ok") and not has_snapshot:
+                    # An audit folder with no snapshot has only the new commit, so there the second run is the
+                    # check. A failed run has no result to compare a second run with.
+                    reason = unsteady(ctx, tree, Path(rp["path"]), python, repro_timeout, import_root, got)
                 # A result that changes from run to run is new on each run, also on the audited commit. So the repro
                 # must still give the stored result on the snapshot of the audited commit. A second run on the new
                 # commit does not tell: a fix can put a value of the run, such as a commit id, in the result. A raised
                 # error is checked too: an error of the environment also comes on the unchanged snapshot.
                 if state == "new" and has_snapshot:
-                    with slot.held(ctx.out) as here:
-                        reason = unsteady(ctx, here, Path(rp["path"]), python, repro_timeout, import_root,
-                                          {"result": rp["result_now"]})
+                    reason = unsteady(ctx, None, Path(rp["path"]), python, repro_timeout, import_root,
+                                      {"result": rp["result_now"]})
                 if reason:
                     unknown.append(f"claim {rp['k']}: {reason}")
                     continue

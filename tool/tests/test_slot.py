@@ -563,6 +563,94 @@ class LinkPathTest(unittest.TestCase):
             self.assertIn("still gives the old result", problems[0])
 
 
+class RoundThreeTest(Folder):
+    def test_a_folder_that_cannot_be_searched_is_given_back_its_permissions(self):
+        if WINDOWS or ROOT:
+            self.skipTest("POSIX permissions of a user that is not root")
+        with slot.held(self.out) as here:
+            (here / "pkg" / "deep").mkdir()
+            (here / "pkg" / "deep" / "f").write_text("", encoding="utf-8")
+            os.chmod(here / "pkg" / "deep", 0o600)
+        with slot.held(self.out) as here:
+            self.assertEqual(sorted(p.name for p in (here / "pkg").iterdir()), ["__init__.py"])
+
+    def test_the_second_run_of_a_repro_does_not_see_a_write_of_the_first(self):
+        repro = self.base / "r.py"
+        repro.write_text("import os\n\n\ndef run():\n    n = len(os.listdir('.'))\n"
+                         "    open('mark%d' % n, 'w').close()\n    return repr(n)\n", encoding="utf-8")
+        ctx = commands.Context(self.out, None)
+        got = commands.repro_grade(ctx, repro, sys.executable, 60, "")
+        self.assertEqual((got["grade"], got.get("result")), (1, "1"))
+
+    def test_a_missing_name_on_the_base_is_no_proof(self):
+        slot.prepare(self.out)
+        ctx = SimpleNamespace(out=self.out, home=self.base / "home")
+        row = {"grade": 2, "result": "'AttributeError'"}
+        with mock.patch.object(commands, "repro_grade", return_value=dict(row)), \
+                mock.patch.object(commands, "run_snippet", return_value={"ok": True, "result": "'AttributeError'"}):
+            got = commands.change_grade(ctx, self.other, self.base / "r.py", "regression", sys.executable, 10, "")
+        self.assertEqual(got["grade"], 2)
+
+    def test_init_with_a_moved_clone_writes_the_snapshot_from_the_new_path(self):
+        repo = tree_with(self.base / "repo", "X = 'commit'\n")
+        commit = git_repo(repo)
+        ctx = commands.Context(self.base / "out2", None)
+        commands.cmd_init(ctx, str(repo), commit, None, None, None)
+        moved = self.base / "moved"
+        repo.rename(moved)
+        slot.remove(ctx.out / "snapshot")
+        slot.remove(ctx.out / "src")
+        report = commands.cmd_init(ctx, str(moved), commit, None, None, None)
+        self.assertEqual(report["snapshot"], "written")
+        self.assertEqual((ctx.out / "snapshot" / "pkg" / "__init__.py").read_text(), "X = 'commit'\n")
+
+    def test_a_future_import_does_not_relate_a_module_named_annotations(self):
+        self.assertFalse(fixcheck.imports_module("from __future__ import annotations\n", "annotations"))
+        self.assertTrue(fixcheck.imports_module("from pkg import annotations\n", "annotations"))
+
+    def test_the_test_command_of_the_brief_is_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            ctx = SimpleNamespace(lean=True, effort=adapters.DEFAULT_EFFORT, src=out / "snapshot", out=out,
+                                  home=out / "home")
+            audit = {"python": "python", "test_cmd": "PYTHONPATH=src {python} -m pytest {tests}", "repo": str(out),
+                     "paths": ["src"]}
+            g = {"bugs": [], "slug": "s", "file": "src/a.py", "test_file": "tests/test_a.py"}
+            graph = commands.fix_graph(ctx, audit, g, "base", out / "info", adapters.DEFAULT_ADAPTER, None, "m", "j", "r")
+            for node in (graph["nodes"][0], graph["nodes"][2]):
+                self.assertIn("Bash(PYTHONPATH=src python -m pytest tests/test_a.py:*)", node["payload"]["allowed_tools"])
+
+    def test_a_repro_ends_when_its_runner_is_killed(self):
+        if WINDOWS:
+            self.skipTest("the watch of the child is POSIX only")
+        pid_file = self.base / "pid"
+        repro = self.base / "r.py"
+        repro.write_text("import os, time\n\n\ndef run():\n    open(%r, 'w').write(str(os.getpid()))\n"
+                         "    time.sleep(60)\n" % str(pid_file), encoding="utf-8")
+        p = child("""
+            import sys
+            from pathlib import Path
+            from hpflow.common import run_snippet
+            run_snippet(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.executable, timeout=120)
+        """, str(self.other), str(repro), str(self.base / "home"))
+        deadline = time.time() + 30
+        while not pid_file.exists() or not pid_file.read_text():
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.05)
+        pid = int(pid_file.read_text())
+        p.kill()
+        p.communicate(timeout=30)
+        deadline = time.time() + 10
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            # A child that ended is a zombie until its parent reaps it; a zombie of a parent that is gone is reaped.
+            self.assertLess(time.time(), deadline, "the repro still runs after its runner was killed")
+            time.sleep(0.05)
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

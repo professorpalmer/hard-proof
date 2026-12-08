@@ -135,8 +135,13 @@ def clean(out: Path) -> bool:
     """True when the slot holds the snapshot as it got it: no run wrote in it after."""
     record = _record(out)
     slot = out / SLOT
-    return (record.get("holds") == HOLDS_SNAPSHOT and slot.is_dir() and not slot.is_symlink()
-            and record.get("stamp") == stamp(slot))
+    if record.get("holds") != HOLDS_SNAPSHOT or not slot.is_dir() or slot.is_symlink():
+        return False
+    try:
+        return record.get("stamp") == stamp(slot)
+    except OSError:
+        # A run can take the permissions of a folder in the slot. The fill gives them back.
+        return False
 
 
 def _open_up(path: Path) -> None:
