@@ -403,12 +403,20 @@ def copy_tree(src: Path, dest: Path) -> None:
 # this process. A thread reads a pipe whose other end only the runner of hpflow holds. The read ends when that runner
 # stopped, and then the thread ends the group of the repro. The watch runs no code of the repro, so the repro cannot
 # block it (the lock of the interpreter) or close its pipe. The watch ends the group at the time limit and writes
-# `<group file>.limit`. argv: the pipe, the group file, the time limit, the command of the repro.
+# `<group file>.limit`. argv: the pipe, the group file, the time limit, LC_CTYPE as JSON (null: not set), the
+# command of the repro.
 WATCHER = r'''
-import os, signal, subprocess, sys, threading
-fd, group_file, limit = int(sys.argv[1]), sys.argv[2], float(sys.argv[3])
+import json, os, signal, subprocess, sys, threading
+fd, group_file, limit, ctype = int(sys.argv[1]), sys.argv[2], float(sys.argv[3]), json.loads(sys.argv[4])
+# The locale coercion of this Python (a C locale) sets LC_CTYPE. The repro gets the value that hpflow gave, so it
+# starts as it does with no watch (a C locale gives it the UTF-8 mode).
+env = dict(os.environ)
+if ctype is None:
+    env.pop("LC_CTYPE", None)
+else:
+    env["LC_CTYPE"] = ctype
 try:
-    child = subprocess.Popen(sys.argv[4:], preexec_fn=os.setpgrp)
+    child = subprocess.Popen(sys.argv[5:], env=env, preexec_fn=os.setpgrp)
 except OSError as e:
     sys.stderr.write(str(e))
     os._exit(127)
@@ -608,12 +616,14 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
             cmd = [python, "-s", "-c", RUNNER, str((tree / import_root).resolve()), str(snippet.resolve()),
                    str(result_file)]
             group_file = Path(tmp) / "group"
+            env = snippet_env(home)
             if watch:
-                cmd = [python, "-I", "-c", WATCHER, str(watch[0]), str(group_file), str(timeout), *cmd]
+                cmd = [python, "-I", "-c", WATCHER, str(watch[0]), str(group_file), str(timeout),
+                       json.dumps(env.get("LC_CTYPE")), *cmd]
             try:
                 # The watch keeps the time limit. The limit of run_group is a second one, for a watch that hangs.
                 code, _, err = run_group(cmd, tree, timeout + WATCH_MARGIN if watch else timeout,
-                                         env=snippet_env(home), pass_fds=watch[:1] if watch else ())
+                                         env=env, pass_fds=watch[:1] if watch else ())
             finally:
                 # The file stays only when the watch did not end the group itself: the second limit ended the watch.
                 if watch:

@@ -833,6 +833,57 @@ class RoundFiveTest(Folder):
         with slot.held(self.out) as here:
             self.assertEqual(self.text(here), "X = 'old'\n")
 
+class RoundSixTest(Folder):
+    def test_two_gates_on_other_commits_each_get_their_own_tree(self):
+        repo = tree_with(self.base / "repo", "X = 'a'\n")
+        a = git_repo(repo)
+        (repo / "pkg" / "__init__.py").write_text("X = 'b'\n", encoding="utf-8")
+        b = git_repo(repo)
+        code = """
+            import sys
+            from pathlib import Path
+            from hpflow import commands, slot
+            ctx = commands.Context(Path(sys.argv[1]), None)
+            bad = 0
+            for _ in range(15):
+                tree = commands.commit_tree(ctx, Path(sys.argv[2]), sys.argv[3], ["pkg"], "gate")
+                bad += (tree / "pkg" / "__init__.py").read_text() != sys.argv[4]
+                slot.remove(tree)
+            print(bad)
+        """
+        procs = [child(code, str(self.out), str(repo), c, f"X = '{x}'\n") for c, x in ((a, "a"), (b, "b"))]
+        for p in procs:
+            out, err = p.communicate(timeout=120)
+            self.assertEqual(p.returncode, 0, err)
+            self.assertEqual(out.strip(), "0", err)
+
+    def test_a_test_of_another_subpackage_is_related(self):
+        tree = tree_with(self.base / "wt", "")
+        (tree / "pkg" / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+        (tree / "pkg" / "sub" / "tests").mkdir(parents=True)
+        (tree / "pkg" / "sub" / "tests" / "test_user.py").write_text("from ...mod import f\n", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "pkg/mod.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_user.py"])
+
+    def test_the_repro_starts_with_the_locale_of_a_run_with_no_watch(self):
+        body = "import os, sys\n\n\ndef run():\n    return repr((sys.flags.utf8_mode, os.environ.get('LC_CTYPE')))\n"
+        direct = subprocess.run([sys.executable, "-s", "-c", "import os, sys\n"
+                                 "print(repr((sys.flags.utf8_mode, os.environ.get('LC_CTYPE'))))"],
+                                env=common.snippet_env(self.base / "home"), capture_output=True, text=True)
+        repro = self.base / "r.py"
+        repro.write_text(body, encoding="utf-8")
+        got = run_snippet(self.other, repro, self.base / "home", sys.executable)
+        self.assertEqual(got.get("result"), direct.stdout.strip(), got)
+
+    def test_a_killed_init_of_hpflow_0_7_with_no_slot_is_written_again(self):
+        repo = tree_with(self.base / "repo", "X = 'commit'\n")
+        commit = git_repo(repo)
+        (self.out / "audit.json").write_text(json.dumps({"repo": str(repo), "commit": commit, "paths": ["pkg"]}))
+        (self.out / "src.incomplete").write_text("")
+        slot.remove(self.out / "src")
+        snap = slot.snapshot(self.out)
+        self.assertEqual(self.text(snap), "X = 'commit'\n")
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

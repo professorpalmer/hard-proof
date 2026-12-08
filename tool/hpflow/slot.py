@@ -300,7 +300,8 @@ def snapshot(out: Path) -> Path:
     snap = out / SNAPSHOT
     if snap.is_dir():
         return snap
-    old = (out / SLOT).is_dir() and not (out / MARK).exists()
+    # A killed `init` of hpflow 0.7 can also leave `src.incomplete` with no slot at all.
+    old = ((out / SLOT).is_dir() or (out / "src.incomplete").exists()) and not (out / MARK).exists()
     if old or _record(out).get("snapshot") is True:
         other = holds(out) not in (None, HOLDS_SNAPSHOT)
         with file_lock(out / LOCK, wait=not other) as got:

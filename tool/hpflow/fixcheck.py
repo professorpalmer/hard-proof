@@ -119,6 +119,10 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     # A test can sit beside its module (`pkg/test_mod.py`), so each folder above the changed file is searched
     # too. Not its subfolders: they are searched as tests folders, or they hold other modules.
     dirs += [(tree / d, False) for d in Path(file).parents]
+    # A test of another subpackage (`pkg/sub/tests`) can import the module too, so the folder of the top package is
+    # searched as a whole. Not the root: it holds each other folder of the repository (a venv also).
+    top = Path(file).parts[:1] if len(Path(file).parts) > 1 else ()
+    dirs += [(tree / top[0], True)] if top else []
     seen = set()
     found: List[Path] = []
     for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):

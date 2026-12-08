@@ -5,6 +5,7 @@ import ast
 import difflib
 import hashlib
 import io
+import os
 import posixpath
 import re
 import shlex
@@ -1052,15 +1053,28 @@ def commit_tree(ctx: Context, repo: Path, commit: str, paths: List[str], kind: s
     if tree.is_dir():
         return tree
     # A folder of another name until it is complete: an interrupted or killed run must not leave a partial tree.
-    part = tree.with_name(tree.name + ".part")
-    if part.exists():
-        shutil.rmtree(part)
+    # Each process and thread has its own part folder and git index: two gates of one audit folder can write a tree at one
+    # time, and one must not write its commit into the tree of the other.
+    own = f"{os.getpid()}-{threading.get_ident()}"
+    part = tree.with_name(f"{tree.name}.part-{own}")
+    index = ctx.out / f"{kind}.{own}.index"
+    slot.remove(part)
     part.mkdir(parents=True)
-    code, detail = write_commit(repo, commit, paths, part, ctx.out / f"{kind}.index")
+    try:
+        code, detail = write_commit(repo, commit, paths, part, index)
+    finally:
+        for f in (index, index.with_name(index.name + ".lock")):
+            f.unlink(missing_ok=True)
     if code != 0:
-        shutil.rmtree(part, ignore_errors=True)
+        slot.remove(part)
         raise StepError(f"git checkout-index failed: {detail[-300:]}")
-    part.rename(tree)
+    try:
+        part.rename(tree)
+    except OSError:
+        # Another process wrote the same tree first: it holds the same files.
+        slot.remove(part)
+        if not tree.is_dir():
+            raise
     return tree
 
 

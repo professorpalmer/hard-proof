@@ -702,7 +702,8 @@ runs again. A stored run with a launch error runs again.
   tests come from the tests folder of the audit (else `tests`), from a
   `tests`, `test` or `testing` folder in each package folder above the changed file, and from the
   test files that are directly in the folders above the changed file (such as
-  `pkg/test_mod.py`) when they name or import the changed module. The search
+  `pkg/test_mod.py`), and from each test file in the folder of the top package
+  (such as `pkg/sub/tests`), when they name or import the changed module. The search
   runs for the file of the bug and for each other source file that the worker
   changed, deleted or renamed. A name match does not count the `test_` prefix
   or the `_test` suffix of the test file. Each folder
