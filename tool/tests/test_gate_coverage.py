@@ -134,6 +134,15 @@ class CodeCellTest(unittest.TestCase):
     def test_spaces_at_the_two_ends_are_kept(self):
         self.assertEqual(commands.code_cell(" x "), "`  x  `")
 
+    def test_a_run_of_spaces_stays_and_a_line_feed_is_one_space(self):
+        self.assertEqual(commands.code_cell("'a  b'"), "`'a  b'`")
+        self.assertEqual(commands.code_cell("a\n\tb"), "`a  b`")
+
+    def test_a_dunder_name_in_not_reviewed_is_code(self):
+        text = commands.report_md(ReportNotReviewedTest.AUDIT, ["m1"], [], [],
+                                  [{"file": "pkg/b.py", "function": "Foo.__init__", "reason": "over --max 1"}])
+        self.assertIn("| `pkg/b.py` | `Foo.__init__` | over --max 1 |", text)
+
     def test_no_text_gives_no_span(self):
         self.assertEqual((commands.code_cell(None), commands.code_cell("  ")), ("", ""))
 
@@ -146,7 +155,7 @@ class ReportNotReviewedTest(unittest.TestCase):
                                   [{"file": "pkg/b.py", "function": "g", "reason": "over --max 12"},
                                    {"file": "pkg/c.py", "function": None, "reason": "the file does not parse"}])
         self.assertIn("## Not reviewed (2)", text)
-        self.assertIn("| `pkg/b.py` | g | over --max 12 |", text)
+        self.assertIn("| `pkg/b.py` | `g` | over --max 12 |", text)
         self.assertIn("| `pkg/c.py` | (the file) | the file does not parse |", text)
 
     def test_the_header_does_not_count_the_verifiers(self):

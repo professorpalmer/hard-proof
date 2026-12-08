@@ -1543,8 +1543,10 @@ def code_cell(x: Any) -> str:
     Markdown does not process a backslash escape in a code span, so a backslash stays as it is. Only a bar gets
     its escape: the table reads `\\|` as a bar of the cell, also in a code span. The fence is one backtick longer
     than the longest run of backticks in the text. Markdown removes one space at each end of a code span when the
-    two ends have one, so a space goes at each end when the text has a backtick or a space at its two ends."""
-    text = re.sub(r"\s+", " ", str("" if x is None else x))[:300]
+    two ends have one, so a space goes at each end when the text has a backtick or a space at its two ends.
+    A table row is one line, so each other space character (a line feed, a tab) becomes one space. A run of
+    spaces stays as it is."""
+    text = re.sub(r"[^\S ]", " ", str("" if x is None else x))[:300]
     if not text.strip():
         return ""
     fence = "`" * (max((len(r) for r in re.findall(r"`+", text)), default=0) + 1)
@@ -1583,7 +1585,7 @@ def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, A
     if unreviewed:
         lines += ["`hpf gate` fails while this list is not empty, unless `--allow-partial`.", "",
                   "| File | Function | Reason |", "| --- | --- | --- |"]
-        lines += [f"| {code_cell(x.get('file'))} | {cell(x.get('function') or '(the file)')} | {cell(x.get('reason'))} |"
+        lines += [f"| {code_cell(x.get('file'))} | {code_cell(x['function']) if x.get('function') else '(the file)'} | {cell(x.get('reason'))} |"
                   for x in unreviewed]
     else:
         lines.append("None.")
