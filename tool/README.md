@@ -643,9 +643,11 @@ runs again. A stored run with a launch error runs again.
   `--group-size` functions in one run), and for each pass. `--group function`
   gives one run for each function. Each finding has a repro file
   `finding_<n>.py` with `run()`. A script runs each repro on `src/` in a
-  separate process. A finding has grade 1 when `run()` returns. Else it stays
-  at grade 0 with the reason (no repro file, an import error, a timeout, or
-  an exception).
+  separate process. A finding has grade 1 when `run()` returns, and a second
+  run gives the same result. Else it stays
+  at grade 0 with the reason (no repro file, an import error, a timeout, an
+  exception, or two results on one source). Each repro runs with a fixed hash
+  seed, so the text of a set of strings is the same on each run.
 - `change --changed A..B [--adapter NAME] [--model sonnet] [--passes 1] [--max-promises 12] [--repro-timeout 60]`:
   the review of the change as a whole (see the section with that name) and
   write `change.json`. One session lists the statements of the change and
@@ -675,7 +677,11 @@ runs again. A stored run with a launch error runs again.
   the audited repository. A build worker writes the fix and the test file
   `tests/test_hpfix_<slug>.py`. A script check (`python3 -m hpflow.fixcheck`)
   runs each repro (it must give a new result), the new test file and the
-  related tests. A related test file of more than 400 KB is not run, and the
+  related tests. The repros run with the home folder of the audit. Related
+  tests come from the tests folder of the audit (else `tests`) and from a
+  `tests` folder in each package folder above the changed file. Each of these
+  folders runs in its own commands. Exit code 5 (no test ran) from a related
+  test command is not a failure. A related test file of more than 400 KB is not run, and the
   report names it: such a file can run for a long time, and the CI of the
   repository runs it. A judge reviews the diff with a rubric. A failed check or a
   FAIL or PARTIAL review goes back to the builder. `hpflow` never commits,
@@ -696,7 +702,9 @@ runs again. A stored run with a launch error runs again.
   confirmed bug stays as it is. A waiver needs a reason.
 - `gate [--ref REF] [--repro-timeout 60]`: pass only when the audit is
   complete and each confirmed bug is closed or waived. The report lists each
-  bug with its state and the reason. No model call.
+  bug with its state and the reason. No model call. With `--ref`, a repro
+  that gives a new result runs a second time: a result that changes from run
+  to run does not close the bug.
 
 Model names: on the `claude-code` adapter, `haiku`, `sonnet` and `opus` map to
 `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`. A full model id

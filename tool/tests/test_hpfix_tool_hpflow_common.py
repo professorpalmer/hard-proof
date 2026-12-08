@@ -409,5 +409,99 @@ class CaughtSyntaxErrorTest(unittest.TestCase):
                          ("SyntaxError", False, "new"), got)
 
 
+class HashSeedTest(unittest.TestCase):
+    """Bug 13839301970700938630: the child had a random hash seed."""
+
+    def test_a_set_of_strings_gives_one_result_on_each_run(self):
+        snippet = "def run():\n    return set('abcdefghijkl')\n"
+        results = {run_repro("", snippet).get("result") for _ in range(4)}
+        self.assertEqual(len(results), 1, results)
+
+    def test_the_folder_of_the_child_is_not_on_the_import_path(self):
+        # As with -I, a module in the folder that the child runs in is not importable when the import root is
+        # another folder.
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            root = Path(tmp)
+            (root / "tree" / "src").mkdir(parents=True)
+            (root / "tree" / "stray.py").write_text("X = 1\n", encoding="utf-8")
+            (root / "tree" / "src" / "mod.py").write_text("X = 2\n", encoding="utf-8")
+            (root / "r.py").write_text("def run():\n    import mod\n    try:\n        import stray\n"
+                                       "    except ImportError:\n        return repr(mod.X)\n    return 'stray'\n",
+                                       encoding="utf-8")
+            got = run_snippet(root / "tree", root / "r.py", root / "home", sys.executable, import_root="src")
+        self.assertEqual(got.get("result"), "2", got)
+
+    def test_a_module_of_the_tree_does_not_replace_a_module_of_the_runner(self):
+        # The current folder is the tree. It must be off the import path before the runner imports its modules.
+        for import_root in ("src", ""):
+            with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+                root = Path(tmp)
+                (root / "tree" / "src").mkdir(parents=True)
+                for name in ("json", "dis", "traceback", "tokenize", "opcode"):
+                    (root / "tree" / f"{name}.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
+                (root / "r.py").write_text("def run():\n    return '1'\n", encoding="utf-8")
+                got = run_snippet(root / "tree", root / "r.py", root / "home", sys.executable, import_root=import_root)
+            self.assertEqual((got.get("ok"), got.get("result")), (True, "1"), (import_root, got))
+
+
+class FlagsOfTheAuditRunTest(unittest.TestCase):
+    """Bug 03904797595949738217: a caught binding error that equals the old result read as "same"."""
+    SNIPPET = ("def run():\n    from mod import f\n    try:\n        return repr(f(value=None))\n"
+               "    except Exception as e:\n        return type(e).__name__\n")
+
+    def test_a_call_that_no_longer_fits_is_unknown(self):
+        got = run_repro("def f(item):\n    return item\n", self.SNIPPET)
+        self.assertEqual((got.get("result"), "not_bound" in got), ("TypeError", True), got)
+        self.assertEqual(repro_state(got, "TypeError", []), "unknown")
+
+    def test_an_import_that_now_fails_is_unknown(self):
+        snippet = ("def run():\n    try:\n        from mod import f\n    except Exception as e:\n"
+                   "        return type(e).__name__\n    return 'ok'\n")
+        got = run_repro("raise ValueError('x')\n", snippet)
+        self.assertEqual((got.get("result"), "not_imported" in got), ("ValueError", True), got)
+        self.assertEqual(repro_state(got, "ValueError", []), "unknown")
+
+    def test_the_same_flag_on_the_audit_run_stays_same(self):
+        got = run_repro("def f(item):\n    return item\n", self.SNIPPET)
+        self.assertEqual(repro_state(got, "TypeError", ["not_bound"]), "same")
+        self.assertEqual(common.run_flags(got), ["not_bound"])
+
+    def test_a_record_of_an_older_hpflow_keeps_the_older_rule(self):
+        # An older record has no result_flags, so the caller passes None and the same result stays "same".
+        got = run_repro("def f(item):\n    return item\n", self.SNIPPET)
+        self.assertEqual(repro_state(got, "TypeError", None), "same")
+        self.assertEqual(repro_state(got, "TypeError", {}.get("result_flags")), "same")
+
+    def test_a_type_error_of_the_body_stays_same(self):
+        got = run_repro("def f(value):\n    return value + 1\n", self.SNIPPET)
+        self.assertEqual((got.get("result"), "not_bound" in got), ("TypeError", False), got)
+        self.assertEqual(repro_state(got, "TypeError"), "same")
+
+
+class EscapedPathTest(unittest.TestCase):
+    """Bug 03960460683032213433: a path that repr() escapes was not mapped."""
+
+    def folders(self, tmp: str, name: str) -> tuple:
+        out = Path(tmp).resolve() / name
+        tree, src = out / "gate", out / "src"
+        tree.mkdir(parents=True)
+        src.mkdir()
+        return tree, src
+
+    def test_a_no_break_space_in_a_repr_result_is_mapped(self):
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            tree, src = self.folders(tmp, "my\xa0audit")
+            got = common.snapshot_result(repr([str(tree / "m.py")]), tree, src)
+            self.assertEqual(got, repr([str(src / "m.py")]))
+            self.assertTrue(any(form in repr([str(tree / "m.py")]) for form in common.path_forms(tree)))
+
+    def test_a_plain_path_is_mapped_as_before(self):
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            tree, src = self.folders(tmp, "audit")
+            for result in (str(tree / "m.py"), repr([str(tree / "m.py")]), (tree / "m.py").as_posix()):
+                self.assertNotIn(str(tree), common.snapshot_result(result, tree, src).replace("\\\\", "\\"))
+            self.assertEqual(common.snapshot_result("1", tree, src), "1")
+
+
 if __name__ == "__main__":
     unittest.main()

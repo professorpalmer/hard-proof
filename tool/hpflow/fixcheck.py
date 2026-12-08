@@ -16,8 +16,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .common import (UsageError, git_status, project_python, repro_state, run_group, run_snippet, shell_quote,
-                     snapshot_result)
+from .common import (UsageError, git_status, path_forms, project_python, repro_state, run_group, run_snippet,
+                     shell_quote, snapshot_result)
 
 MAX_RELATED_BYTES = 400_000
 # The number of related test files in one test command.
@@ -111,20 +111,22 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
     elif stray:
         problems.append("the change touches files outside the write scope (" + ", ".join(spec["scope"]) + "): "
                         + ", ".join(stray[:20]) + ". Put these files back as they were, or delete the new ones")
+    # `result_now` was recorded with the home of the audit (`<audit>/home`, next to the snapshot `<audit>/src`),
+    # so a repro that reads the home folder gives the same result only with that home.
+    home = Path(spec["src"]).parent / "home" if spec.get("src") else info / "home"
     for b in spec["bugs"]:
         for r in b["repros"]:
-            got = run_snippet(tree, info / r["file"], info / "home", python, import_root=spec.get("import_root") or "")
+            got = run_snippet(tree, info / r["file"], home, python, import_root=spec.get("import_root") or "")
             if got.get("ok") and isinstance(got.get("result"), str):
                 # As in the release gate: a path of this worktree in a result is the same path of the snapshot.
                 if spec.get("src"):
                     got = dict(got, result=snapshot_result(got["result"], tree, Path(spec["src"])))
-                elif any(form in got["result"] for form in (str(tree.resolve()), str(tree.resolve()).replace("\\", "\\\\"),
-                                                            tree.resolve().as_posix())):
+                elif any(form in got["result"] for form in path_forms(tree)):
                     # With no snapshot path the result cannot be compared, so it does not show that the bug is closed.
                     problems.append(f"bug {b['id']}: the repro {r['file']} returns a path of the worktree and "
                                     "spec.json has no snapshot path (src) to compare it with")
                     continue
-            state = repro_state(got, r["result_now"])
+            state = repro_state(got, r["result_now"], r.get("result_flags"))
             if state == "same":
                 problems.append(f"bug {b['id']}: the repro {r['file']} still gives the old result {r['result_now']!r}")
             elif state == "unknown":
@@ -145,23 +147,32 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
         # The stem must be a whole `_`-delimited part of the test name. An underscore at an end of the stem is
         # already a delimiter, so `_utils` still matches `test_utils`.
         part = ("" if stem.startswith("_") else "_") + stem + ("" if stem.endswith("_") else "_")
-        related = []
-        tests_dir = tree / (spec.get("tests_dir") or "tests")
-        if tests_dir.is_dir():
+        # A package can hold its own tests folder (`pkg/tests`), so the `tests` folder in each folder above the
+        # changed file is searched too. The root has no such folder of its own: its tests folder is `tests_dir`.
+        dirs = [tree / (spec.get("tests_dir") or "tests")]
+        dirs += [tree / d / "tests" for d in Path(spec["file"]).parents if d != Path(".")]
+        seen = set()
+        batches = []
+        for tests_dir in (d for d in dirs if d.is_dir()):
+            related = []
             # A file named *_test.py is a test file too (see common.is_test_file).
             for t in sorted(set(tests_dir.rglob("test_*.py")) | set(tests_dir.rglob("*_test.py"))):
-                if t == test_file:
+                if t == test_file or t in seen:
                     continue
+                seen.add(t)
                 if stem and (part in f"_{t.stem}_" or imports_module(t.read_text(encoding="utf-8-sig", errors="replace"), stem)):
                     if t.stat().st_size > MAX_RELATED_BYTES:
                         # A very large test file can run for a long time. The CI of the repository runs it.
                         skipped.append(t.relative_to(tree).as_posix())
                         continue
                     related.append(t.relative_to(tree).as_posix())
-        # Each related test file runs. The parts keep a command line below the limit of the Windows shell.
-        for start in range(0, len(related), RELATED_PART):
-            p = run_tests(spec, tree, related[start:start + RELATED_PART], 1500)
-            if p.returncode != 0:
+            # Each related test file runs. The parts keep a command line below the limit of the Windows shell.
+            # Each folder has commands of its own: pytest stops when two folders hold test files of one name.
+            batches += [related[i:i + RELATED_PART] for i in range(0, len(related), RELATED_PART)]
+        for batch in batches:
+            p = run_tests(spec, tree, batch, 1500)
+            # Exit code 5: no test ran, as for a helper file with a test name. That is no failure.
+            if p.returncode not in (0, 5):
                 problems.append("tests of the repository fail after the change:\n" + (p.stdout + p.stderr)[-2000:])
                 break
     return {"verdict": "accept" if not problems else "reject", "problems": problems, "large_test_files_not_run": skipped}

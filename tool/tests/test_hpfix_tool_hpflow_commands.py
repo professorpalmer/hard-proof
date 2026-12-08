@@ -1935,5 +1935,352 @@ class TargetsSameNameTest(unittest.TestCase):
         self.assertEqual(self.targets(old, new), (["pkg/m.py:f"], []))
 
 
+class FixRefusedRunTest(unittest.TestCase):
+    """A run refused for the commits of its branch leaves fix.json as it was for its worktree."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name).resolve()
+        self.repo, self.out = root / "repo", root / "out"
+        self.out.mkdir()
+        commit = commit_files(self.repo, {"pkg/m.py": "x = 1\n"})
+        put(self.out, "audit.json", {"repo": str(self.repo), "commit": commit, "paths": ["pkg"], "python": sys.executable,
+                                     "test_cmd": "{python} -m unittest {tests}"})
+        put(self.out, "confirmed.json", [
+            {"id": i, "file": "pkg/m.py", "function": "f", "claims": [1], "claim_keys": [i], "repros": [],
+             "what_goes_wrong": "w", "claim": "c", "result_now": "r", "caller": "c", "fix_idea": "f"} for i in ("b1", "b2")])
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def fix(self, only) -> dict:
+        return commands.cmd_fix(commands.Context(self.out, FixRunner()), None, only, None, None, None)
+
+    def listed(self) -> list:
+        return [commands.read_json(self.out / "records" / f"{i}.json")["bugs"]
+                for i in commands.read_json(self.out / "fix.json")["runs"]]
+
+    def test_a_refused_run_does_not_replace_the_run_that_built_the_worktree(self):
+        first = self.fix(None)
+        gitc(Path(first["worktrees"][0]["worktree"]), "commit", "-q", "--allow-empty", "-m", "user")
+        self.fix(["b1"])
+        self.assertEqual(self.listed(), [["b1"]])
+        third = self.fix(None)
+        self.assertIn("has commits", third["worktrees"][0]["error"])
+        self.assertEqual(self.listed(), [["b1"]])
+
+    def test_a_run_that_rebuilds_the_worktree_still_replaces_the_earlier_run(self):
+        self.fix(None)
+        self.assertEqual(self.listed(), [["b1", "b2"]])
+        self.fix(["b1"])
+        self.assertEqual(self.listed(), [["b1"]])
+
+
+class FixOwnerAfterRefusalTest(unittest.TestCase):
+    def owner(self, hour_b: int) -> str:
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t).resolve()
+            tree = out / "fix" / "a"
+            tree.mkdir(parents=True)
+            for rid, bugs, hour in (("runA", ["b1", "b2"], 1), ("runB", ["b1"], hour_b)):
+                put(out, f"records/{rid}.json", {"run": rid, "tree": str(tree), "bugs": bugs,
+                                                 "finished": "2026-01-01T0%d:00:00" % hour})
+            # A 0.7.0 folder (no fixtrees.json) in which fix.json lists a run that did not build the worktree last.
+            put(out, "fix.json", {"runs": ["runA"]})
+            return commands.fix_owners(out).get(str(tree))
+
+    def test_the_record_that_rebuilt_the_worktree_later_owns_it(self):
+        self.assertEqual(self.owner(2), "runB")
+
+    def test_the_listed_run_still_wins_a_tie(self):
+        self.assertEqual(self.owner(1), "runA")
+
+
+class FixOfOlderVerifyTest(unittest.TestCase):
+    """`fix` on a confirmed.json with no claim keys stored None for the bug, and a later `verify` added the keys."""
+
+    def folder(self, out: Path, ran: bytes, stored) -> tuple:
+        repro = out / "repro.py"
+        repro.write_bytes(b"def run():\n    return '1'\n")
+        put(out, "fixinfo/a/spec.json", {"file": "a.py", "bugs": [{"id": "b1", "repros": [{"k": 1, "file": "b1_claim_1.py"}]}]})
+        (out / "fixinfo" / "a" / "b1_claim_1.py").write_bytes(ran)
+        rec = {"slug": "a", "file": "a.py", "bugs": ["b1"], "claim_keys": {"b1": stored},
+               "check": {"verdict": "accept"}, "judge": "PASS"}
+        bug = {"id": "b1", "claim_keys": ["key1"], "repros": [{"k": 1, "path": str(repro)}]}
+        return rec, bug
+
+    def both(self, ran: bytes, stored=None) -> tuple:
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t).resolve()
+            rec, bug = self.folder(out, ran, stored)
+            return commands.fix_matches(out, rec, bug), commands.accepted_fixes([rec], [bug], out)
+
+    def test_the_same_repro_files_match(self):
+        self.assertEqual(self.both(b"def run():\n    return '1'\n"), (True, {"b1"}))
+
+    def test_other_repro_files_do_not_match(self):
+        self.assertEqual(self.both(b"def run():\n    return '2'\n"), (False, set()))
+
+    def test_stored_keys_still_decide(self):
+        self.assertEqual(self.both(b"def run():\n    return '1'\n", ["key0"]), (False, set()))
+        self.assertEqual(self.both(b"def run():\n    return '1'\n", ["key1"]), (True, {"b1"}))
+
+
+class InitInterruptedTest(unittest.TestCase):
+    def test_an_interrupted_rewrite_is_written_again(self):
+        with tempfile.TemporaryDirectory() as t:
+            repo = Path(t).resolve() / "repo"
+            commit_files(repo, {"pkg/__init__.py": "", "pkg/a.py": "A = 1\n", "extra.py": "B = 1\n"})
+            ctx = commands.Context(Path(t).resolve() / "out", None)
+
+            def init(paths) -> dict:
+                return commands.cmd_init(ctx, str(repo), "HEAD", paths, sys.executable, None)
+
+            def files() -> list:
+                return sorted(p.relative_to(ctx.src).as_posix() for p in ctx.src.rglob("*") if p.is_file())
+
+            self.assertEqual(init(["pkg"])["snapshot"], "written")
+            # A near input: a second init with nothing new keeps the snapshot.
+            self.assertEqual(init(None)["snapshot"], "kept")
+            real = commands.write_commit
+
+            def interrupted(root, commit, paths, dest, index):
+                Path(dest, "extra.py").write_text("B = 1\n")
+                raise KeyboardInterrupt
+
+            commands.write_commit = interrupted
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    init(["extra.py"])
+            finally:
+                commands.write_commit = real
+            report = init(None)
+            self.assertEqual((report["snapshot"], report["audit"]["paths"], files()),
+                             ("written", ["pkg"], ["pkg/__init__.py", "pkg/a.py"]))
+            self.assertEqual(init(None)["snapshot"], "kept")
+
+
+class TargetsJoinedBodyTest(unittest.TestCase):
+    def targets(self, old: str, new: str) -> tuple:
+        with tempfile.TemporaryDirectory() as t:
+            repo, out = Path(t).resolve() / "repo", Path(t).resolve() / "out"
+            out.mkdir()
+            a = commit_files(repo, {"pkg/m.py": old})
+            b = commit_files(repo, {"pkg/m.py": new})
+            put(out, "audit.json", {"repo": str(repo), "commit": b, "paths": ["pkg"]})
+            r = commands.cmd_targets(commands.Context(out, None), f"{a}..{b}", None, None, 150, None)
+            return r["targets"], r["skipped"]
+
+    OLD = "def f(x):\n    x += 1\n\n\ndef g(x):\n    return x * 2\n"
+
+    def test_a_removed_def_line_makes_the_function_above_a_target(self):
+        self.assertEqual(self.targets(self.OLD, "def f(x):\n    x += 1\n\n\n    return x * 2\n"),
+                         (["pkg/m.py:f"], [{"file": "pkg/m.py", "function": "g", "reason": "removed"}]))
+
+    def test_a_removed_blank_line_between_functions_gives_no_target(self):
+        self.assertEqual(self.targets(self.OLD, "def f(x):\n    x += 1\n\ndef g(x):\n    return x * 2\n"), ([], []))
+
+    def test_an_added_function_below_gives_only_its_target(self):
+        self.assertEqual(self.targets(self.OLD, self.OLD + "\n\ndef h():\n    return 3\n"), (["pkg/m.py:h"], []))
+
+
+class TargetsRenamedToPythonTest(unittest.TestCase):
+    def renamed(self, old: str, new: str) -> tuple:
+        with tempfile.TemporaryDirectory() as t:
+            repo, out = Path(t).resolve() / "repo", Path(t).resolve() / "out"
+            out.mkdir()
+            a = commit_files(repo, {old: "def f(x):\n    return x + 1\n"})
+            gitc(repo, "mv", old, new)
+            gitc(repo, "commit", "-q", "-m", "r")
+            b = gitc(repo, "rev-parse", "HEAD")
+            put(out, "audit.json", {"repo": str(repo), "commit": b, "paths": ["pkg"]})
+            r = commands.cmd_targets(commands.Context(out, None), f"{a}..{b}", None, None, 150, None)
+            return r["targets"], r["skipped"]
+
+    def test_a_text_file_renamed_to_python_gives_its_functions(self):
+        self.assertEqual(self.renamed("pkg/m.txt", "pkg/m.py"), (["pkg/m.py:f"], []))
+
+    def test_a_python_file_renamed_with_the_same_content_gives_no_target(self):
+        self.assertEqual(self.renamed("pkg/m.py", "pkg/n.py"), ([], []))
+
+
+class OneFindingRunner:
+    """A change worker with one finding of the survey and no statements to try."""
+
+    def __init__(self, function: str, repro: str):
+        self.function, self.repro = function, repro
+
+    def run(self, graph, folder):
+        (folder / "promises.json").write_text("[]")
+        (folder / "findings.json").write_text(json.dumps([{"n": 1, "file": "pkg/m.py", "function": self.function,
+                                                           "claim": "c", "expected": "e"}]))
+        (folder / "finding_1.py").write_text(self.repro)
+        return {"status": "pass", "steps": [], "cost_usd": 0, "seconds": 0}
+
+
+def change_row(old: str, new: str, function: str, repro: str) -> dict:
+    with tempfile.TemporaryDirectory() as t:
+        repo = Path(t).resolve() / "repo"
+        commit_files(repo, {"pkg/__init__.py": "", "pkg/m.py": old})
+        commit_files(repo, {"pkg/m.py": new})
+        ctx = commands.Context(Path(t).resolve() / "out", OneFindingRunner(function, repro))
+        commands.cmd_init(ctx, str(repo), "HEAD", ["pkg"], sys.executable, None)
+        commands.cmd_change(ctx, "HEAD~1..HEAD", None, 30, max_promises=0)
+        return json.loads((ctx.out / "change.json").read_text())["findings"][0]
+
+
+class ChangeBasePathTest(unittest.TestCase):
+    SOURCE = "def where():\n    return __file__\n"
+    REPRO = "def run():\n    from pkg import m\n    return repr(m.where())\n"
+
+    def test_a_source_path_in_the_result_is_no_regression(self):
+        row = change_row(self.SOURCE, self.SOURCE + "# changed\n", "where", self.REPRO)
+        self.assertEqual(row["grade"], 0)
+        self.assertIn("same result on the source before the change", row["reason"])
+        self.assertEqual(row["result_base"], row["result"])
+
+    def test_a_new_result_is_still_a_regression(self):
+        row = change_row(self.SOURCE, "def where():\n    return __file__ + '!'\n", "where", self.REPRO)
+        self.assertEqual(row["grade"], 1)
+
+
+class ChangePropertyTest(unittest.TestCase):
+    GETTER = "class C:\n    @property\n    def x(self):\n        return %s\n\n"
+    SETTER = "    @x.setter\n    def x(self, v):\n        %s\n"
+    REPRO = "def run():\n    from pkg import m\n    c = m.C()\n    c.x = 2\n    return repr(c.__dict__.get('v'))\n"
+
+    def test_a_finding_in_the_changed_setter_is_placed_on_it(self):
+        row = change_row(self.GETTER % 1 + self.SETTER % "self.v = v", self.GETTER % 1 + self.SETTER % "pass",
+                         "C.x", self.REPRO)
+        self.assertEqual((row["function"], row["target"] is not None, row["grade"]), ("C.x", True, 1))
+        self.assertEqual((row["result_base"], row["result"]), ("2", "None"))
+
+    def test_a_repro_with_the_same_result_before_the_change_is_no_regression(self):
+        # The repro of the review: the getter gives 1 before and after the change.
+        repro = "def run():\n    from pkg import m\n    c = m.C()\n    c.x = 2\n    return repr(c.x)\n"
+        row = change_row(self.GETTER % 1 + self.SETTER % "self.v = v", self.GETTER % 1 + self.SETTER % "pass",
+                         "C.x", repro)
+        self.assertTrue(row["target"])
+        self.assertIn("same result on the source before the change", row["reason"])
+
+    def test_two_changed_definitions_with_the_name_stay_ambiguous(self):
+        row = change_row(self.GETTER % 1 + self.SETTER % "self.v = v", self.GETTER % 3 + self.SETTER % "pass",
+                         "C.x", self.REPRO)
+        self.assertEqual((row["target"], row["grade"]), (None, 0))
+        self.assertIn("2 functions have the name C.x", row["reason"])
+
+
+class GateUnsteadyReproTest(unittest.TestCase):
+    def gate(self, body: str, new_body: str = "") -> tuple:
+        from hpflow.common import run_snippet, write_json
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t).resolve()
+            repo, out = root / "repo", root / "out"
+            commit = commit_files(repo, {"pkg/__init__.py": body})
+            checked = commit_files(repo, {"pkg/__init__.py": new_body}) if new_body else commit
+            ctx = commands.Context(out, None)
+            write_json(out / "audit.json", dict(repo=str(repo), commit=commit, paths=["pkg"], python=sys.executable))
+            write_json(out / "imports.json", {})
+            ctx.src.mkdir(parents=True)
+            commands.write_commit(repo, commit, ["pkg"], ctx.src, out / "src.index")
+            snippet = out / "claim.py"
+            snippet.write_text("def run():\n    import pkg\n    return repr(pkg.tags())\n")
+            before = run_snippet(ctx.src, snippet, ctx.home, sys.executable)["result"]
+            repro = dict(k=1, path=str(snippet), result_now=before)
+            write_json(out / "confirmed.json", [dict(id="b1", file="pkg/__init__.py", function="tags", repros=[repro])])
+            r = commands.cmd_gate(ctx, checked, 60)
+            return r["verdict"], r["bugs"][0]["state"], r["bugs"][0]["reason"]
+
+    def test_a_repro_with_two_results_on_one_commit_does_not_close_the_bug(self):
+        verdict, state, reason = self.gate("import os\n\n\ndef tags():\n    return os.urandom(8).hex()\n")
+        self.assertEqual((verdict, state), ("fail", "open"))
+        self.assertIn("two results on one source", reason)
+
+    def test_a_steady_repro_still_closes_a_fixed_bug(self):
+        old = "def tags():\n    return tuple(sorted('tag%d' % i for i in range(3)))\n"
+        new = "def tags():\n    return sorted('tag%d' % i for i in range(3))\n"
+        self.assertEqual(self.gate(old, new)[:2], ("pass", "closed"))
+        self.assertEqual(self.gate(old)[:2], ("fail", "open"))
+
+
+class ReproGradeTwoRunsTest(unittest.TestCase):
+    def grade(self, body: str) -> dict:
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t).resolve()
+            ctx = commands.Context(out, None)
+            (ctx.src / "pkg").mkdir(parents=True)
+            (ctx.src / "pkg" / "__init__.py").write_text(body)
+            snippet = out / "r.py"
+            snippet.write_text("def run():\n    import pkg\n    return repr(pkg.tags())\n")
+            return commands.repro_grade(ctx, snippet, sys.executable, 60, "")
+
+    def test_a_repro_with_two_results_gets_grade_0(self):
+        g = self.grade("import os\n\n\ndef tags():\n    return os.urandom(8).hex()\n")
+        self.assertEqual(g["grade"], 0)
+        self.assertIn("two results on one source", g["reason"])
+
+    def test_a_set_of_strings_is_steady_with_the_fixed_hash_seed(self):
+        self.assertEqual(self.grade("def tags():\n    return set('tag%d' % i for i in range(40))\n")["grade"], 1)
+
+    def test_a_steady_repro_gets_grade_1(self):
+        self.assertEqual(self.grade("def tags():\n    return sorted('tag%d' % i for i in range(40))\n")["grade"], 1)
+
+
+class StatusRepeatedNTest(unittest.TestCase):
+    def status(self, ids: tuple) -> dict:
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t).resolve()
+            rows = [{"id": i, "run": "100", "n": 1, "target": "t", "file": "m.py", "function": "f", "claim": claim,
+                     "expected": "x", "grade": 1, "repro": str(out / "finding_1.py")}
+                    for i, claim in zip(ids, ("first claim", "second claim"))]
+            claims = [dict(rows[0], k=1, grade=2, verdicts={"a": "real", "b": "real"}),
+                      dict(rows[1], k=2, grade=1, verdicts={"a": "intended", "b": "intended"})]
+            for c in claims:
+                c["claim_key"] = commands.claim_key(rows[c["k"] - 1])
+            put(out, "audit.json", {"repo": "r", "commit": "c"})
+            put(out, "targets.json", {"targets": []})
+            put(out, "review.json", {"runs": [], "findings": rows})
+            put(out, "verify.json", {"runs": [], "models": ["a", "b"], "group": "function", "staged": True, "claims": claims})
+            put(out, "confirmed.json", [{"id": "bug", "repros": [{"finding": ids[0], "k": 1}]}])
+            s = commands.cmd_status(commands.Context(out, None))
+            return {"grades": s["grades"], "confirmed_bugs": s["confirmed_bugs"], "not_done": s["not_done"]}
+
+    def test_two_findings_with_one_id_are_two_findings(self):
+        s = self.status(("100-1", "100-1"))
+        self.assertEqual((s["grades"], s["confirmed_bugs"]), ({"0": 0, "1": 1, "2": 1, "3": 0}, 1))
+        self.assertFalse([x for x in s["not_done"] if x.startswith("verify")])
+
+    def test_two_findings_with_their_own_ids_keep_their_grades(self):
+        s = self.status(("100-1", "100-1-2"))
+        self.assertEqual((s["grades"], s["confirmed_bugs"]), ({"0": 0, "1": 1, "2": 1, "3": 0}, 1))
+
+
+class ReviewRepeatedNTest(unittest.TestCase):
+    def ids(self, ns: list) -> list:
+        class Runner:
+            def run(self, graph, folder):
+                (folder / "findings.json").write_text(json.dumps(
+                    [{"n": n, "claim": "c%d" % i, "expected": "e"} for i, n in enumerate(ns)]))
+                for n in set(ns):
+                    (folder / f"finding_{n}.py").write_text("def run():\n    return '1'\n")
+                return {"status": "pass", "steps": [], "cost_usd": 0, "seconds": 0}
+
+        with tempfile.TemporaryDirectory() as t:
+            repo = Path(t).resolve() / "repo"
+            commit_files(repo, {"pkg/__init__.py": "def f():\n    return 1\n"})
+            ctx = commands.Context(Path(t).resolve() / "out", Runner())
+            commands.cmd_init(ctx, str(repo), "HEAD", ["pkg"], sys.executable, None)
+            commands.cmd_targets(ctx, None, ["pkg/__init__.py:f"], None, 150, None)
+            commands.cmd_review(ctx, None, False, 1, 30)
+            rows = commands.read_json(ctx.out / "review.json")["findings"]
+            return [(r["id"].split("-", 1)[1], Path(r["repro"]).name) for r in rows]
+
+    def test_a_repeated_n_gives_a_new_id_and_keeps_its_repro(self):
+        self.assertEqual(self.ids([1, 1]), [("1", "finding_1.py"), ("1-2", "finding_1.py")])
+
+    def test_distinct_n_keep_their_ids(self):
+        self.assertEqual(self.ids([1, 2]), [("1", "finding_1.py"), ("2", "finding_2.py")])
+
+
 if __name__ == "__main__":
     unittest.main()

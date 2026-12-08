@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 DEFAULT_CONCURRENCY = 5
 COST_NOTE = ("Cost is API-equivalent, as the provider tool reports it. "
@@ -50,8 +50,9 @@ def shell_python(command: str) -> str:
 
 def snippet_env(home: Path) -> Dict[str, str]:
     """The small environment of a repro. A Python child on Windows needs SYSTEMROOT, and finds the home in
-    USERPROFILE."""
-    env = {"HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1"}
+    USERPROFILE. A fixed hash seed gives the repr of a set of strings one text on each run, so a result of
+    unchanged code compares equal."""
+    env = {"HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0"}
     if WINDOWS:
         root = os.environ.get("SYSTEMROOT", r"C:\Windows")
         env.update(SYSTEMROOT=root, PATH=os.pathsep.join([os.path.join(root, "System32"), root]),
@@ -359,7 +360,12 @@ def copy_tree(src: Path, dest: Path) -> None:
 
 
 RUNNER = r'''
-import dis, os, re, sys, json, traceback
+import sys
+# The child runs without -I, as -I ignores PYTHONHASHSEED. So the current folder (the tree) that -c puts first is
+# removed before any other import, as a module of the tree must not replace a module of the runner.
+if sys.path and sys.path[0] == "":
+    del sys.path[0]
+import dis, os, re, json, traceback
 root, path, result_file = sys.argv[1:4]
 sys.path.insert(0, root)
 sys.dont_write_bytecode = True
@@ -460,7 +466,8 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
     with tempfile.TemporaryDirectory(prefix="hpflow-repro-") as tmp:
         result_file = Path(tmp) / "result.json"
         # The child runs in `tree`, so each path that it gets is absolute.
-        code, _, err = run_group([python, "-I", "-c", RUNNER, str((tree / import_root).resolve()),
+        # -s instead of -I: the environment is the small one of snippet_env, and its hash seed must take effect.
+        code, _, err = run_group([python, "-s", "-c", RUNNER, str((tree / import_root).resolve()),
                                   str(snippet.resolve()), str(result_file)], tree, timeout, env=snippet_env(home))
         try:
             result = clean_text(json.loads(result_file.read_text(encoding="utf-8")))
@@ -479,26 +486,47 @@ def snapshot_result(result: str, tree: Path, src: Path) -> str:
     """`result` with each path of `tree` written as the same path of the audit snapshot `src`.
 
     `result_now` was recorded in the snapshot, so a path of another tree in a result is that path, not a new
-    result. The path is mapped as text, in repr form (doubled backslashes) and with slashes."""
-    here, there = tree.resolve(), src.resolve()
-    for x, y in ((str(here), str(there)), (str(here).replace("\\", "\\\\"), str(there).replace("\\", "\\\\")),
-                 (here.as_posix(), there.as_posix())):
+    result. The path is mapped in each form of `path_forms`."""
+    for x, y in zip(path_forms(tree), path_forms(src)):
         result = result.replace(x, y)
     return result
 
 
-def repro_state(got: Dict[str, Any], result_before: str) -> str:
+def path_forms(path: Path) -> List[str]:
+    """The forms in which a result can hold `path`: as text, in repr form and with slashes. repr() doubles a
+    backslash and escapes a character such as a no-break space, and the repr of a list or a tuple holds the repr of
+    each text in it."""
+    here = path.resolve()
+    return [str(here), str(here).replace("\\", "\\\\"), repr(str(here))[1:-1], here.as_posix()]
+
+
+# The flags of a run that did not reach the code (see RUNNER).
+RUN_FLAGS = ("not_bound", "not_imported")
+
+
+def run_flags(got: Dict[str, Any]) -> List[str]:
+    """The names of RUN_FLAGS that the run `got` has. They are kept with the result of the run, as `repro_state`
+    needs them."""
+    return [k for k in RUN_FLAGS if got.get(k)]
+
+
+def repro_state(got: Dict[str, Any], result_before: str, flags_before: Optional[Sequence[str]] = ()) -> str:
     """What a repro says about the code after a change. `got` is the result of `run_snippet` on the new code, and
     `result_before` is what `run()` gave on the code under audit.
 
     "same": the old result, so the bug is there. "new": another result, or an exception of the code under test.
     "unknown": the repro did not run to an answer (a timeout, a name that the new code does not have, or no
     result, a module of the code that does not import, or a call whose arguments do not fit the new code), so it does
-    not show that the bug is closed."""
+    not show that the bug is closed.
+
+    `flags_before`: the `run_flags` of the run on the code under audit. The old result can be a caught exception
+    class, so the same result after a call that no longer fits, or an import that now fails, did not reach the code.
+    A caller that leaves it out states that the audit run had no flags. A record of an older hpflow has no flags,
+    so its None keeps the older rule: the same result is "same"."""
     if got.get("ok"):
         result = got.get("result")
         if result == result_before:
-            return "same"
+            return "unknown" if flags_before is not None and set(run_flags(got)) - set(flags_before) else "same"
         # A repro that catches an exception and returns its class name can return the import error of a removed name.
         missing = result in [q + n + q for n in MISSING for q in ("", "'", '"')]
         return "unknown" if missing or got.get("not_bound") or got.get("not_imported") else "new"

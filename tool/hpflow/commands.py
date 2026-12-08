@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import adapters, briefs, outside
 from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree, digest,
                      find_python, git, git_status, is_test_file, lines_of, project_python, read_json, repro_state,
-                     run_snippet, shell_python, shell_quote, snapshot_result, write_json)
+                     run_flags, run_snippet, shell_python, shell_quote, snapshot_result, write_json)
 from .fixcheck import CACHE_PARTS, check as fix_check
 from .direct import check_template
 from .runner import Runner, agent_graph
@@ -253,7 +253,12 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
         if (old or {}).get(key):
             audit[key] = old[key]
     snapshot = "kept"
-    if ctx.redo or not old or old.get("paths") != paths or not ctx.src.is_dir():
+    # The marker stays until the new audit.json is written: a killed or interrupted rewrite leaves a partial snapshot
+    # beside the old audit.json, and the next `init` must not keep it.
+    incomplete = ctx.out / "src.incomplete"
+    if ctx.redo or not old or old.get("paths") != paths or not ctx.src.is_dir() or incomplete.exists():
+        ctx.out.mkdir(parents=True, exist_ok=True)
+        incomplete.write_text("", encoding="utf-8")
         if ctx.src.exists():
             shutil.rmtree(ctx.src)
         ctx.src.mkdir(parents=True)
@@ -281,6 +286,7 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
         if moved:
             report["set_aside"] = {"folder": str(aside), "files": moved}
     write_json(ctx.out / "audit.json", audit)
+    incomplete.unlink(missing_ok=True)
     return report
 
 
@@ -529,6 +535,9 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             if f["old"] and f["old"].endswith(".py") and f["new"] and not f["new"].endswith(".py"):
                 # The functions left the Python code, as when the file is deleted.
                 f = dict(f, new=None)
+            if f["new"] and f["new"].endswith(".py") and f["old"] and not f["old"].endswith(".py"):
+                # The functions are new to the Python code, as when the file is added.
+                f = dict(f, old=None)
             path = f["new"] or f["old"]
             if not path or not path.endswith(".py") or not in_paths(path, audit["paths"]):
                 continue
@@ -538,15 +547,27 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
                 skipped.append({"file": path, "function": None, "reason": "the file does not parse at the end of the range"})
                 continue
             new_fns = functions_of(new_text) if f["new"] else []
-            old_fns = functions_of(git_source(repo, a, f["old"])) if f["old"] else []
-            # The change touched a function of the new file when a hunk added a line to it, or when a hunk removed a
-            # line from the definition that it had before.
+            old_text = git_source(repo, a, f["old"]) if f["old"] else ""
+            old_fns = functions_of(old_text)
+            # The change touched a function of the new file when a hunk added a line to it, when a hunk removed a
+            # line from the definition that it had before, or when it now holds an old line from outside that
+            # definition (a removed `def` line joins the body of the next function to it).
             pairs = pair_definitions(old_fns, new_fns, f.get("hunks") or [])
             kept = {id(o) for o in pairs.values()}
+            moves: List[Tuple[int, Optional[int]]] = []
 
             def touched(j: int) -> bool:
-                was = pairs.get(j)
-                return overlaps(new_fns[j], f["new_ranges"]) or (was is not None and overlaps(was, f["old_ranges"]))
+                was, fn = pairs.get(j), new_fns[j]
+                if not f["old"]:
+                    return True
+                if overlaps(fn, f["new_ranges"]) or (was is not None and overlaps(was, f["old_ranges"])):
+                    return True
+                if was is None:
+                    return False
+                if not moves:
+                    moves.extend((k, new_line(k, f.get("hunks") or [])) for k in range(1, old_text.count("\n") + 2))
+                return any(x is not None and not was["start"] <= k <= was["end"] and fn["start"] <= x <= fn["end"]
+                           for k, x in moves)
 
             if is_test_file(path):
                 hit = [fn for j, fn in enumerate(new_fns) if touched(j)]
@@ -629,13 +650,42 @@ def review_groups(targets: List[Dict[str, Any]], group: str, group_size: int) ->
     return out
 
 
+def unsteady(ctx: Context, tree: Path, snippet: Path, python: str, repro_timeout: float, import_root: str,
+             first: Dict[str, Any]) -> Optional[str]:
+    """The reason when a second run of a repro that ran gives another result on the same tree, else None.
+
+    Each repro runs in a new process, so a result that holds a time, a random value or the address of an object can
+    change from run to run. Such a result cannot show later that the code changed. (The hash seed is fixed, see
+    `snippet_env`, so the repr of a set of strings is steady.)"""
+    again = run_snippet(tree, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
+    if again.get("ok") and again.get("result") == first["result"]:
+        return None
+    second = again.get("result") if again.get("ok") else again.get("error")
+    return f"the repro gives two results on one source: {first['result']!r:.150} and {second!r:.150}"
+
+
+def finding_id(used: set, run: str, n: Any) -> str:
+    """The id of a finding of one run. A reviewer can repeat `n`, and each later finding with it gets a number, so
+    no two claims share an id in `verify`, `status` and confirmed.json."""
+    fid, k = f"{run}-{n}", 1
+    while fid in used:
+        k += 1
+        fid = f"{run}-{n}-{k}"
+    used.add(fid)
+    return fid
+
+
 def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, import_root: str) -> Dict[str, Any]:
-    """The script gate of one finding: grade 1 and the result when the repro runs on the source under audit,
-    else grade 0 and the reason. No model call."""
+    """The script gate of one finding: grade 1 and the result when the repro runs on the source under audit and
+    gives the same result on a second run, else grade 0 and the reason. No model call."""
     if not snippet.exists():
         return {"grade": 0, "reason": "no repro file"}
     got = run_snippet(ctx.src, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
     if got.get("ok"):
+        # The later steps compare a new run with this result.
+        reason = unsteady(ctx, ctx.src, snippet, python, repro_timeout, import_root, got)
+        if reason:
+            return {"run_result": got, "grade": 0, "result": got["result"], "reason": reason}
         return {"run_result": got, "grade": 1, "result": got["result"]}
     if got.get("error") == "timeout":
         reason = f"the repro timed out ({repro_timeout} seconds)"
@@ -712,6 +762,7 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
         mine = [by_id[i] for i in (r.get("targets") or [r["target"]])]
         by_name = {target_label(t): t for t in mine}
         seen: Dict[str, int] = {}
+        used: set = set()
         # The group decides the brief, so it decides the rules: a file chunk can hold one function.
         single = group == "function"
         for i, f in enumerate(items[:5] if single else items):
@@ -725,7 +776,7 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
             seen[t["id"]] = seen.get(t["id"], 0) + 1
             if not single and seen[t["id"]] > briefs.PER_FUNCTION:
                 continue
-            row = {"id": f"{r['run']}-{n}", "run": r["run"], "n": n, "target": t["id"], "file": t["file"],
+            row = {"id": finding_id(used, r["run"], n), "run": r["run"], "n": n, "target": t["id"], "file": t["file"],
                    "function": t["function"], "model": r["model"], "claim": str(f.get("claim"))[:600],
                    "expected": str(f.get("expected"))[:300], "confidence": f.get("confidence"),
                    "repro": str(folder / f"finding_{n}.py")}
@@ -969,18 +1020,34 @@ def change_grade(ctx: Context, base: Path, snippet: Path, kind: Any, python: str
     row = repro_grade(ctx, snippet, python, repro_timeout, import_root)
     if row["grade"] == 0:
         return row
-    again = run_snippet(ctx.src, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
-    if not again.get("ok") or again.get("result") != row["result"]:
-        second = again.get("result") if again.get("ok") else again.get("error")
-        return dict(row, grade=0, reason=f"the repro gives two results on one source: {row['result']!r:.150} and {second!r:.150}")
     before = run_snippet(base, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
     if before.get("ok"):
-        row["result_base"] = before["result"]
-        if kind == "regression" and before["result"] == row["result"]:
+        # A path of the base tree in the result is the same path of the snapshot, not another behavior.
+        row["result_base"] = snapshot_result(before["result"], base, ctx.src)
+        if kind == "regression" and row["result_base"] == row["result"]:
             return dict(row, grade=0, reason="the finding says regression, and the repro gives the same result on the source before the change")
     else:
         row["base_error"] = f"{before.get('error')}: {before.get('message')}"
     return row
+
+
+def changed_definition(ctx: Context, base: Path, file: str, name: str) -> Optional[int]:
+    """The first line of the one definition with the name `name` in `file` that the change made or edited, else None.
+
+    A finding of the change review names a function and no line. A property getter and its setter share one name,
+    and the change review is about the definition that the change touched."""
+    texts = []
+    for root in (ctx.src, base):
+        try:
+            source = source_text(root / file)
+        except OSError:
+            source = ""
+        lines = source.split("\n")
+        texts.append([(fn, "\n".join(lines[fn["start"] - 1:fn["end"]])) for fn in functions_of(source)
+                      if fn["function"] == name or fn["function"].endswith("." + name)])
+    before = {text for _, text in texts[1]}
+    changed = [fn for fn, text in texts[0] if text not in before]
+    return changed[0]["start"] if len(changed) == 1 else None
 
 
 def survey_done(r: Dict[str, Any]) -> bool:
@@ -1096,6 +1163,7 @@ def cmd_change(ctx: Context, changed: str, model: Optional[str], repro_timeout: 
         kind = "regression" if r.get("part") == "survey" else "promise"
         promise = by_text.get(r.get("promise")) or {}
         out = []
+        used: set = set()
         for i, f in enumerate(items[:briefs.CHANGE_LIMIT if kind == "regression" else briefs.PROMISE_LIMIT]):
             if not isinstance(f, dict):
                 continue
@@ -1104,9 +1172,16 @@ def cmd_change(ctx: Context, changed: str, model: Optional[str], repro_timeout: 
             # A worker can give the path as it sees it. A repository can have a real top folder `project/`.
             if file.startswith("project/") and not (ctx.src / file).is_file():
                 file = file[len("project/"):]
-            claim, why = place_claim(ctx, audit, {"file": file, "function": str(f.get("function") or ""), "line": None,
-                                                  "claim": str(f.get("claim")), "source": CHANGE_SOURCE})
-            row = {"id": f"{r['run']}-{n}", "run": r["run"], "n": n, "model": r["model"], "source": CHANGE_SOURCE,
+            entry = {"file": file, "function": str(f.get("function") or ""), "line": None, "claim": str(f.get("claim")),
+                     "source": CHANGE_SOURCE}
+            claim, why = place_claim(ctx, audit, entry)
+            line = None
+            if claim is None and "functions have the name" in str(why) and not Path(file).is_absolute():
+                line = changed_definition(ctx, base, file.replace("\\", "/"), entry["function"])
+            if line is not None:
+                # Several definitions have the name, and the change touched one of them.
+                claim, why = place_claim(ctx, audit, dict(entry, line=line))
+            row = {"id": finding_id(used, r["run"], n), "run": r["run"], "n": n, "model": r["model"], "source": CHANGE_SOURCE,
                    "kind": kind, "promise": promise.get("promise"), "promise_from": promise.get("from"),
                    "claim": str(f.get("claim"))[:600], "reached": str(f.get("reached") or "")[:400] or None,
                    "expected": str(f.get("expected"))[:300],
@@ -1298,6 +1373,7 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
             cls = verdict_class(verdicts, len(mids), staged)
             row = {"id": c["id"], "k": c["k"], "target": c["target"], "file": c["file"], "function": c["function"],
                    "claim": c["claim"], "source": c.get("source") or REVIEW_SOURCE, "result_now": c["result"],
+                   "result_flags": run_flags(c.get("run_result") or {}),
                    "repro": c["repro"], "claim_key": claim_key(c), "verdicts": verdicts,
                    "class": cls, "grade": 2 if cls == "confirmed" else 1, "duplicate_of": root[c["k"]] if root[c["k"]] != c["k"] else None,
                    "details": details}
@@ -1317,8 +1393,8 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
                          "result_now": lead["result_now"],
                          "what_goes_wrong": info.get("what_goes_wrong"), "caller": info.get("caller"),
                          "severity": info.get("severity"), "fix_idea": info.get("fix_idea"),
-                         "repros": [{"finding": x["id"], "k": x["k"], "path": x["repro"], "result_now": x["result_now"]}
-                                    for x in members]})
+                         "repros": [{"finding": x["id"], "k": x["k"], "path": x["repro"], "result_now": x["result_now"],
+                                     "result_flags": x["result_flags"]} for x in members]})
     write_json(ctx.out / "verify.json", {"adapter": adapter, "models": mids, "group": group, "staged": staged,
                                          "runs": [r["run"] for r in records],
                                          "claims": claims_out})
@@ -1479,26 +1555,23 @@ def fix_owners(out: Path) -> Dict[str, Optional[str]]:
     no record owns the worktree, also an older record of the same run id. hpflow 0.7.0 wrote no such file."""
     owners = read_json(out / "fixtrees.json")
     owners = owners if isinstance(owners, dict) else {}
-    # A worktree with no entry (an audit folder of 0.7.0): the last run of fix.json with that worktree built it.
-    found: Dict[str, str] = {}
-    for i in (read_json(out / "fix.json") or {}).get("runs") or []:
-        r = read_json(out / "records" / f"{i}.json")
-        if isinstance(r, dict) and r.get("tree") and str(r["tree"]) not in owners:
-            found[str(r["tree"])] = i
-    # A worktree that no run of fix.json used: the fix record of it that finished last built it.
-    latest: Dict[str, Dict[str, Any]] = {}
+    # A worktree with no entry (an audit folder of 0.7.0): the fix record of it that finished last built it. fix.json
+    # can list a run that did not build the worktree (a reused record, or a run refused for the commits of its
+    # branch), so a listed run wins only a tie.
+    listed = set((read_json(out / "fix.json") or {}).get("runs") or [])
+    latest: Dict[str, Tuple[str, bool, Optional[str]]] = {}
     for path in sorted((out / "records").glob("*.json")):
         r = read_json(path)
         # Only a fix record has a list of bugs.
         if not isinstance(r, dict) or not isinstance(r.get("bugs"), list) or not r.get("tree"):
             continue
         tree = str(r["tree"])
-        if tree in owners or tree in found:
+        if tree in owners:
             continue
-        if tree not in latest or str(r.get("finished") or "") >= str(latest[tree].get("finished") or ""):
-            latest[tree] = r
-    found.update({tree: r.get("run") for tree, r in latest.items()})
-    return dict(found, **owners)
+        rank = (str(r.get("finished") or ""), r.get("run") in listed, r.get("run"))
+        if tree not in latest or rank[:2] >= latest[tree][:2]:
+            latest[tree] = rank
+    return dict({tree: rank[2] for tree, rank in latest.items()}, **owners)
 
 
 def set_owner(ctx: Context, tree: Path, rid: Optional[str]) -> None:
@@ -1583,7 +1656,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             # The user committed on the branch, as the report asks. Not saved: the stored record still tells
             # what the worktree holds.
             # The text is the error: the report of `fix` shows the error of each worktree.
-            result.update(status="error", error=f"the branch {branch} has commits that are not in "
+            result.update(status="error", refused=True, error=f"the branch {branch} has commits that are not in "
                           f"the base {base_commit[:12]}, and hpflow does not delete them: delete or rename the branch, "
                           "or give a --base that holds its commits, then run `fix` again")
             return result, True
@@ -1612,7 +1685,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             for rp in b["repros"]:
                 name = f"{b['id']}_claim_{rp['k']}.py"
                 shutil.copy(rp["path"], info / name)
-                repros.append({"k": rp["k"], "file": name, "result_now": rp["result_now"]})
+                repros.append({"k": rp["k"], "file": name, "result_now": rp["result_now"], "result_flags": rp.get("result_flags")})
             spec_bugs.append({"id": b["id"], "repros": repros})
         write_json(info / "spec.json", {"file": g["file"], "test_file": g["test_file"], "python": python,
                                         "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit),
@@ -1638,11 +1711,13 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
     results = pool_map(ctx, one, list(groups.values()))
     records = [r for r, _ in results]
     # A run of an earlier call stays when this call did not rebuild its worktree and the worktree is still there:
-    # `--only` fixes a part of the bugs, and a removed worktree holds no fix.
-    slugs = {r["slug"] for r in records}
+    # `--only` fixes a part of the bugs, and a removed worktree holds no fix. A run refused for the commits of its
+    # branch did not touch the worktree, so the runs listed for that worktree stay as they are.
+    built = [r for r in records if not r.get("refused")]
+    slugs = {r["slug"] for r in built}
     earlier = [i for i in (read_json(ctx.out / "fix.json") or {}).get("runs") or []
-               if i not in {r["run"] for r in records} and kept_fix(read_json(ctx.record_path(i)) or {}, slugs)]
-    write_json(ctx.out / "fix.json", {"adapter": adapter, "base": base_commit, "runs": earlier + [r["run"] for r in records]})
+               if i not in {r["run"] for r in built} and kept_fix(read_json(ctx.record_path(i)) or {}, slugs)]
+    write_json(ctx.out / "fix.json", {"adapter": adapter, "base": base_commit, "runs": earlier + [r["run"] for r in built]})
     rows = [{"slug": r["slug"], "worktree": r["tree"], "branch": r["branch"], "bugs": r["bugs"],
              "flow_status": r.get("status"), "diffstat": r.get("diffstat"), "new_files": r.get("new_files"),
              "check": (r.get("check") or {}).get("verdict"), "check_problems": (r.get("check") or {}).get("problems"),
@@ -1667,7 +1742,8 @@ def fix_matches(out: Path, r: Dict[str, Any], b: Dict[str, Any]) -> bool:
     of this hpflow stores the claim keys of its bugs. An older record has none: it counts when the info folder of its
     run still lists the bug with the repro files that the bug has now, byte for byte."""
     made = r.get("claim_keys")
-    if isinstance(made, dict):
+    # A `fix` on a confirmed.json of an older `verify` stored None for the bug: it counts as a record with no keys.
+    if isinstance(made, dict) and made.get(b["id"]) is not None:
         return made.get(b["id"]) == b.get("claim_keys")
     if b.get("claim_keys") is None:
         return True
@@ -1750,25 +1826,31 @@ def cmd_status(ctx: Context) -> Dict[str, Any]:
     for name, rs in named:
         # A record of hpflow 0.4 has no `adapter` key: those workers ran on Claude Code.
         steps[name] = dict(runs=len(rs), adapters=sorted({r.get("adapter") or adapters.DEFAULT_ADAPTER for r in rs}), **costs(rs))
-    grade: Dict[str, int] = {f["id"]: f["grade"] for f in findings}
-    by_id = {f["id"]: f for f in findings}
+    # A finding is its id and its claim: a review of an older hpflow gave two findings one id when a reviewer
+    # repeated `n`.
+    grade: Dict[Tuple[str, Any], int] = {(f["id"], f.get("claim")): f["grade"] for f in findings}
+    by_id: Dict[str, List[Dict[str, Any]]] = {}
+    for f in findings:
+        by_id.setdefault(f["id"], []).append(f)
 
     def read(c: Dict[str, Any]) -> bool:
         # `review --redo` can give a new claim under an old finding id, and no verifier read that claim.
-        f = by_id.get(c["id"])
-        return f is None or (f.get("claim") == c.get("claim") and (not c.get("claim_key") or claim_key(f) == c["claim_key"]))
+        fs = by_id.get(c["id"])
+        return not fs or any(f.get("claim") == c.get("claim") and (not c.get("claim_key") or claim_key(f) == c["claim_key"])
+                             for f in fs)
 
     judged_claims = [c for c in (verify or {}).get("claims") or [] if read(c)]
     for c in judged_claims:
-        grade[c["id"]] = max(grade.get(c["id"], 0), c["grade"])
+        key = (c["id"], c.get("claim"))
+        grade[key] = max(grade.get(key, 0), c["grade"])
     fixed = accepted_fixes(fix_records(ctx, fix), confirmed or [], ctx.out)
-    judged_ids = {c["id"] for c in judged_claims}
     for b in confirmed or []:
         if b["id"] in fixed:
             for rp in b["repros"]:
                 # A finding that now holds a claim that no verifier read is not the fixed one.
-                if rp["finding"] in judged_ids:
-                    grade[rp["finding"]] = 3
+                for c in judged_claims:
+                    if c["id"] == rp["finding"] and (None in (rp.get("k"), c.get("k")) or rp["k"] == c["k"]):
+                        grade[(c["id"], c.get("claim"))] = 3
     counts = {str(n): sum(1 for v in grade.values() if v == n) for n in range(4)}
     open_items: List[str] = []
     # An audit needs one source of findings: a review of targets, a change review, or an import. Only the
@@ -1798,7 +1880,7 @@ def cmd_status(ctx: Context) -> Dict[str, Any]:
         bad = [r["run"] for r in import_recs if r.get("error") or r.get("note")]
         if bad:
             open_items.append(f"import: {len(bad)} runs failed")
-    need = [f["id"] for f in findings if f["grade"] >= 1]
+    need = [(f["id"], f.get("claim")) for f in findings if f["grade"] >= 1]
     if need and verify is None:
         open_items.append("verify: not run")
     if verify is not None:
@@ -1806,7 +1888,7 @@ def cmd_status(ctx: Context) -> Dict[str, Any]:
         if bad:
             open_items.append(f"verify: {len(bad)} runs have no verdicts")
         # A review or an import after the last verify can add a finding that no verifier read.
-        judged = {c["id"] for c in judged_claims}
+        judged = {(c["id"], c.get("claim")) for c in judged_claims}
         late = [i for i in need if i not in judged]
         if late:
             open_items.append(f"verify: {len(late)} findings have no verdict (run `verify` again)")
@@ -1900,11 +1982,17 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
                     # No repro ran, so it does not show a new result.
                     unknown.append(f"claim {rp['k']}: no repro file {rp['path']}")
                     continue
-                got = run_snippet(tree, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
-                                  import_root=audit.get("import_root") or "")
+                first = got = run_snippet(tree, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
+                                          import_root=audit.get("import_root") or "")
                 if got.get("ok") and isinstance(got.get("result"), str):
                     got = dict(got, result=snapshot_result(got["result"], tree, ctx.src))
-                state = repro_state(got, rp["result_now"])
+                state = repro_state(got, rp["result_now"], rp.get("result_flags"))
+                if state == "new" and got.get("ok"):
+                    # A result that changes from run to run is new on each run, also on the audited commit.
+                    reason = unsteady(ctx, tree, Path(rp["path"]), python, repro_timeout, audit.get("import_root") or "", first)
+                    if reason:
+                        unknown.append(f"claim {rp['k']}: {reason}")
+                        continue
                 if state == "same":
                     same.append(rp["k"])
                 elif state == "unknown":
