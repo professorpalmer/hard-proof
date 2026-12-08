@@ -518,7 +518,11 @@ class LadderTest(FlowCase):
         self.assertEqual((code, r["verdict"], len(r["open"])), (1, "fail", 1))
         self.assertEqual(self.hpf("fix")[0], 0)
         calls = len(self.runner.calls)
+        # The fixture function long_one is over 150 lines, so no reviewer reads it: the plain gate fails.
         code, r = self.hpf("gate")
+        self.assertEqual((code, r["verdict"], r["open"]), (1, "fail", []), r)
+        self.assertEqual([x["function"] for x in r["not_reviewed"]], ["long_one"])
+        code, r = self.hpf("gate", "--allow-partial")
         self.assertEqual((code, r["verdict"], r["closed"], r["open"]), (0, "pass", 1, []))
         self.assertEqual(len(self.runner.calls), calls)
 
@@ -531,7 +535,7 @@ class LadderTest(FlowCase):
         mod = self.repo / "pkg" / "mod.py"
         mod.write_text(mod.read_text().replace("return a - b", "return a + b", 1))
         git(self.repo, "commit", "-q", "-am", "fix add")
-        code, r = self.hpf("gate", "--ref", "HEAD", "--repro-timeout", "5")
+        code, r = self.hpf("gate", "--ref", "HEAD", "--repro-timeout", "5", "--allow-partial")
         self.assertEqual((code, r["verdict"], r["closed"]), (0, "pass", 1), r)
         self.assertNotEqual(r["checked_commit"], r["audited_commit"])
 
@@ -613,7 +617,7 @@ class LadderTest(FlowCase):
         self.assertEqual({c["model"] for c in self.runner.calls if c["kind"] == "verify"}, {SONNET})
         self.assertEqual(r["classes"], {"by_design": 3})
         self.assertEqual(r["confirmed_bugs"], 0)
-        code, g = self.hpf("gate", "--ref", "HEAD")
+        code, g = self.hpf("gate", "--ref", "HEAD", "--allow-partial")
         self.assertEqual((code, g["verdict"]), (0, "pass"), g)
 
     def test_a_worker_gets_the_user_settings_only_on_request(self):
@@ -629,7 +633,7 @@ class LadderTest(FlowCase):
         self.assertEqual(self.hpf("waive", "--bug", bug, "--reason", "  ")[0], 2)
         code, r = self.hpf("waive", "--bug", bug, "--reason", "the owner accepts this behavior", "--by", "owner")
         self.assertEqual(code, 0, r)
-        code, r = self.hpf("gate", "--ref", "HEAD")
+        code, r = self.hpf("gate", "--ref", "HEAD", "--allow-partial")
         self.assertEqual((code, r["verdict"], r["waived"]), (0, "pass", 1), r)
         self.assertEqual(r["bugs"][0]["reason"], "the owner accepts this behavior")
 
