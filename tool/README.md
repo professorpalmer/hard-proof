@@ -638,7 +638,12 @@ runs again. A stored run with a launch error runs again.
   write `targets.json`. `--changed` takes the functions and methods (from the
   `B` side) of non-test Python files that overlap a hunk of `git diff A..B`.
   The report lists the skipped functions with the reason: too long, test
-  file, removed, or over `--max`.
+  file, removed, or over `--max`. The functions are taken in the order of
+  the file names, so `--max` keeps the first files. A function that is
+  skipped for a reason other than a test file or a removed function is not
+  reviewed, and `gate` fails until it is (see `gate`). An option that takes
+  a list (`--function`, `--file`, `--paths`, `--only`, `--models`,
+  `--findings`) keeps the values of each time that it is given.
 - `review [--adapter NAME] [--model sonnet] [--shell | --no-shell] [--passes 1] [--repro-timeout 60] [--group file|function] [--group-size 6]`:
   one reviewer run for the changed functions of each file (at most
   `--group-size` functions in one run), and for each pass. `--group function`
@@ -721,15 +726,20 @@ runs again. A stored run with a launch error runs again.
   grade, the adapters, cost and time of each step, and what is not done.
 - `waive --bug ID --reason TEXT [--by NAME]`: record in `waivers.json` that a
   confirmed bug stays as it is. A waiver needs a reason.
-- `gate [--ref REF] [--repro-timeout 60]`: pass only when the audit is
+- `gate [--ref REF] [--repro-timeout 60] [--allow-partial]`: pass only when the audit is
   complete and each confirmed bug is closed or waived. The report lists each
-  bug with its state and the reason. No model call. With `--ref`, each repro
-  runs on the tree of that commit in the slot `src/`. A repro that gives a new
-  result also runs on the snapshot of the audited commit. When it does not
-  give the stored result there, the result changes from run to run, and it
-  does not close the bug. A repro that raises an error on the checked commit
-  has the same check: an error of the environment also comes on the snapshot.
-  The fix check has the same rule. An audit folder with no snapshot gets a
+  bug with its state and the reason. The audit is not complete when
+  `targets` left code unreviewed: a function over `--max`, a function over
+  `--max-lines`, or a file that does not parse. The report gives the coverage
+  (`coverage`, `not_reviewed`), and `REPORT.md` has a section "Not reviewed".
+  With `--allow-partial`, the gate can pass with code unreviewed, and the
+  report still lists it. No model call. With `--ref`, each repro runs on the
+  tree of that commit in the slot `src/`. A repro that gives a new result also
+  runs on the snapshot of the audited commit. When it does not give the stored
+  result there, the result changes from run to run, and it does not close the
+  bug. A repro that raises an error on the checked commit has the same check:
+  an error of the environment also comes on the snapshot. The fix check has
+  the same rule. An audit folder with no snapshot gets a
   second run on the commit of `--ref`, and two results there do not close the bug.
 
 ### The fixed path of a repro run

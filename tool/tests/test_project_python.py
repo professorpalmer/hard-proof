@@ -98,7 +98,9 @@ class VenvLadderTest(FlowCase):
         code, r = self.hpf("fix")
         self.assertEqual(code, 0, r)
         self.assertEqual(r["worktrees"][0]["check"], "accept", r)
-        code, r = self.hpf("gate")
+        # The fixture holds a function over 150 lines, which no reviewer reads: only --allow-partial passes.
+        self.assertEqual(self.hpf("gate")[1]["not_reviewed"][0]["function"], "long_one")
+        code, r = self.hpf("gate", "--allow-partial")
         self.assertEqual((code, r["verdict"]), (0, "pass"), r)
         # Each worker graph names the Python of the project, and no allow list names it: the shell name stays python3.
         for call in self.runner.calls:

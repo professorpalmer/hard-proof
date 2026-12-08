@@ -588,7 +588,9 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             new_text = git_source(repo, b, f["new"]) if f["new"] else ""
             if f["new"] and parse_module(new_text) is None:
                 # Not "removed": the functions can still be there, and no function of the file can be a target.
-                skipped.append({"file": path, "function": None, "reason": "the file does not parse at the end of the range"})
+                # A test file is never a target, so its reason stays "test file" (it holds no code under audit).
+                reason = "test file" if is_test_file(path) else "the file does not parse at the end of the range"
+                skipped.append({"file": path, "function": None, "reason": reason})
                 continue
             new_fns = functions_of(new_text) if f["new"] else []
             old_text = git_source(repo, a, f["old"]) if f["old"] else ""
@@ -1514,7 +1516,7 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
                                          "claims": claims_out})
     write_json(ctx.out / "confirmed.json", bugs)
     # A file name from git can hold a surrogate escape of a byte that is not UTF-8.
-    (ctx.out / "REPORT.md").write_text(report_md(audit, mids, claims_out, bugs), encoding="utf-8",
+    (ctx.out / "REPORT.md").write_text(report_md(audit, mids, claims_out, bugs, not_reviewed(ctx)), encoding="utf-8",
                                        errors="surrogateescape")
     failed = [{"run": r["run"], "model": r["model"], "error": r.get("error") or ("no verdicts.json" if r.get("verdicts") is None
                                                                                 else "no valid verdict for each claim")}
@@ -1535,17 +1537,54 @@ def cell(x: Any) -> str:
     """The text of one cell of a Markdown table, on one line.
 
     Each run of space characters (a line feed, a carriage return, a tab and the others) becomes one space. The
-    cut to 300 characters comes before the escapes, so it cannot cut an escape in two. A backslash is doubled
-    before a bar gets its escape, so a backslash of the text cannot take the escape of the bar."""
+    cut to 300 characters comes before the escapes, so it cannot cut an escape in two. Outside a code span, a
+    backslash is doubled before a bar gets its escape, so a backslash of the text cannot take the escape of the
+    bar."""
     text = re.sub(r"\s+", " ", str("" if x is None else x))[:300]
-    return text.replace("\\", "\\\\").replace("|", "\\|")
+    out: List[str] = []
+    i = 0
+    while i < len(text):
+        # A code span of the text (a reviewer writes `'\n'`) keeps each backslash: Markdown does not process an
+        # escape there. Its bars get the escape of the table. A run of backticks with no closing run of the same
+        # length is plain text, as in Markdown.
+        m = re.compile(r"`+").search(text, i)
+        if m is None:
+            out.append(text[i:].replace("\\", "\\\\").replace("|", "\\|"))
+            break
+        out.append(text[i:m.start()].replace("\\", "\\\\").replace("|", "\\|"))
+        close = re.compile(f"(?<!`){m.group()}(?!`)").search(text, m.end())
+        if close is None:
+            out.append(m.group())
+            i = m.end()
+            continue
+        out.append(m.group() + text[m.end():close.start()].replace("|", "\\|") + close.group())
+        i = close.end()
+    return "".join(out)
 
 
-def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, Any]], bugs: List[Dict[str, Any]]) -> str:
+def code_cell(x: Any) -> str:
+    """A code span with the text of `x`, for one cell of a Markdown table.
+
+    Markdown does not process a backslash escape in a code span, so a backslash stays as it is. Only a bar gets
+    its escape: the table reads `\\|` as a bar of the cell, also in a code span. The fence is one backtick longer
+    than the longest run of backticks in the text. Markdown removes one space at each end of a code span when the
+    two ends have one, so a space goes at each end when the text has a backtick or a space at its two ends.
+    A table row is one line, so each other space character (a line feed, a tab) becomes one space. A run of
+    spaces stays as it is."""
+    text = re.sub(r"[^\S ]", " ", str("" if x is None else x))[:300]
+    if not text.strip():
+        return ""
+    fence = "`" * (max((len(r) for r in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if "`" in (text[0], text[-1]) or (text[0] == " " and text[-1] == " ") else ""
+    return f"{fence}{pad}{text.replace('|', chr(92) + '|')}{pad}{fence}"
+
+
+def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, Any]], bugs: List[Dict[str, Any]],
+              unreviewed: Optional[List[Dict[str, Any]]] = None) -> str:
     lines = [f"# hpflow audit of {Path(audit['repo']).name} at {audit['commit'][:12]}", "",
              f"Verifiers: {', '.join(models)}. A claim is confirmed (grade 2) when each verifier says `real`.",
              "When the first verifier does not say `real` for a claim of a group, the other verifiers can be absent for that group.",
-             "Grade 2 is the agreement of two agents, not a proof. The owner of the code decides what is a bug.", "",
+             "Grade 2 is the agreement of the verifier agents, not a proof. The owner of the code decides what is a bug.", "",
              f"Confirmed bugs after duplicates fold: {len(bugs)}.", ""]
     titles = [("confirmed", "Confirmed"), ("real_unreachable", "Real but not reachable"), ("by_design", "By design"),
               ("mixed", "Mixed")]
@@ -1560,10 +1599,22 @@ def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, A
         for c in rows:
             info = c["details"].get(models[0]) or {}
             verdicts = ", ".join(f"{m}: {v}" for m, v in c["verdicts"].items())
-            lines.append(f"| `{cell(c['file'])}:{cell(c['function'])}` k={c['k']} | {cell(c.get('source') or REVIEW_SOURCE)} | {cell(c['claim'])} | "
-                         f"{cell(c['duplicate_of'])} | {cell(verdicts)} | `{cell(c['result_now'])}` | "
+            where = code_cell(f"{c['file']}:{c['function']}")
+            lines.append(f"| {where} k={c['k']} | {cell(c.get('source') or REVIEW_SOURCE)} | {cell(c['claim'])} | "
+                         f"{cell(c['duplicate_of'])} | {cell(verdicts)} | {code_cell(c['result_now'])} | "
                          f"{cell(info.get('what_goes_wrong'))} | {cell(info.get('caller'))} |")
         lines.append("")
+    # The code that no reviewer read: a reader of "0 confirmed" must see it.
+    unreviewed = unreviewed or []
+    lines += [f"## Not reviewed ({len(unreviewed)})", ""]
+    if unreviewed:
+        lines += ["`hpf gate` fails while this list is not empty, unless `--allow-partial`.", "",
+                  "| File | Function | Reason |", "| --- | --- | --- |"]
+        lines += [f"| {code_cell(x.get('file'))} | {code_cell(x['function']) if x.get('function') else '(the file)'} | {cell(x.get('reason'))} |"
+                  for x in unreviewed]
+    else:
+        lines.append("None.")
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -2088,8 +2139,27 @@ def cmd_waive(ctx: Context, bug: str, reason: str, by: Optional[str]) -> Dict[st
     return {"command": "waive", "ok": True, "bug": bug, "waivers": len(waivers)}
 
 
-def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str, Any]:
+# A skipped function with one of these reasons has no code to review in the audit: a test file, or a function that
+# the range removed. Each other reason (over `--max`, too long, a file that does not parse) leaves code unreviewed.
+NOT_CODE_TO_REVIEW = ("test file", "removed")
+
+
+def not_reviewed(ctx: Context) -> List[Dict[str, Any]]:
+    """The functions and files that `targets` skipped although they hold code under audit."""
+    data = read_json(ctx.out / "targets.json")
+    if not isinstance(data, dict):
+        return []
+    # In `--changed` mode a test file is never a target. hpflow 0.7.0 wrote "does not parse" for a broken test file.
+    changed = data.get("mode") == "changed"
+    return [x for x in data.get("skipped") or [] if isinstance(x, dict) and x.get("reason") not in NOT_CODE_TO_REVIEW
+            and not (changed and is_test_file(str(x.get("file") or "")))]
+
+
+def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_partial: bool = False) -> Dict[str, Any]:
     """Pass only when the audit is complete and each confirmed bug is closed. No model call.
+
+    The audit is not complete when `targets` left code unreviewed (over `--max`, too long, a file that does not
+    parse). The gate then fails, unless `allow_partial`: a pass must not hide code that no reviewer read.
 
     With `--ref`, a bug is closed when each of its repros gives a new result on that commit.
     With no `--ref`, a bug is closed when it has a fix with an accepted check and a PASS judge.
@@ -2175,9 +2245,12 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
             row.update(state="open", reason="no accepted fix and no waiver")
         rows.append(row)
     open_rows = [r for r in rows if r["state"] == "open"]
-    ok = not incomplete and not open_rows
+    unreviewed = not_reviewed(ctx)
+    ok = not incomplete and not open_rows and (allow_partial or not unreviewed)
     report = {"command": "gate", "ok": ok, "verdict": "pass" if ok else "fail", "audited_commit": audit["commit"],
-              "checked_commit": commit, "targets": status["targets"], "confirmed_bugs": len(confirmed),
+              "checked_commit": commit, "targets": status["targets"],
+              "coverage": {"not_reviewed": len(unreviewed), "allow_partial": allow_partial},
+              "not_reviewed": unreviewed, "confirmed_bugs": len(confirmed),
               "closed": sum(1 for r in rows if r["state"] == "closed"), "waived": sum(1 for r in rows if r["state"] == "waived"),
               "open": open_rows, "incomplete": incomplete, "bugs": rows,
               "note": "A pass says that each bug that two verifier agents confirmed is closed or waived. It is not a proof that the code has no bug."}

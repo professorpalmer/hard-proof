@@ -50,7 +50,7 @@ def add_init(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ref", required=True)
     p.add_argument("--import-root", help="the folder that holds the top-level package when it is not the repository "
                                          "root, for example src")
-    p.add_argument("--paths", nargs="+")
+    p.add_argument("--paths", nargs="+", action="extend")
     p.add_argument("--python", help="the Python of the project: it runs each repro and the {python} of --test-cmd, and "
                                      "it is python3 in the shell of each worker, so it must import the dependencies "
                                      "of the project. Default: the stored Python of an earlier init of the same "
@@ -60,7 +60,7 @@ def add_init(p: argparse.ArgumentParser) -> None:
 
 
 def add_findings(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--findings", nargs="+", metavar="FILE",
+    p.add_argument("--findings", nargs="+", action="extend", metavar="FILE",
                    help="files with the findings of another reviewer: a JSON list of {file, function or line, claim}, "
                         "or SARIF 2.1.0. A worker must show each claim with a repro before a verifier reads it")
     p.add_argument("--source", help="the name of the tool for a finding that does not give one")
@@ -80,8 +80,8 @@ def add_audit_targets(p: argparse.ArgumentParser) -> None:
 def add_targets(p: argparse.ArgumentParser, required: bool = True) -> None:
     g = p.add_mutually_exclusive_group(required=required)
     g.add_argument("--changed", metavar="A..B")
-    g.add_argument("--function", nargs="+", metavar="FILE:NAME", dest="functions")
-    g.add_argument("--file", nargs="+", metavar="FILE", dest="files")
+    g.add_argument("--function", nargs="+", action="extend", metavar="FILE:NAME", dest="functions")
+    g.add_argument("--file", nargs="+", action="extend", metavar="FILE", dest="files")
     p.add_argument("--max-lines", type=positive_int, default=150)
     p.add_argument("--max", type=positive_int, dest="max_n")
 
@@ -165,7 +165,7 @@ def add_verify_group(p: argparse.ArgumentParser) -> None:
 
 
 def add_verify(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--models", nargs="+", help=f"two verifier models or more (default sonnet opus on claude-code), "
+    p.add_argument("--models", nargs="+", action="extend", help=f"two verifier models or more (default sonnet opus on claude-code), "
                                                 f"the first runs first: {MODEL_HELP}")
     p.add_argument("--all-verifiers", dest="staged", action="store_false", default=True,
                    help="run each verifier for each group; the default runs the later verifiers only where the first says real")
@@ -173,7 +173,7 @@ def add_verify(p: argparse.ArgumentParser) -> None:
 
 def add_fix(p: argparse.ArgumentParser) -> None:
     p.add_argument("--base")
-    p.add_argument("--only", nargs="+")
+    p.add_argument("--only", nargs="+", action="extend")
     p.add_argument("--model", dest="fix_model", help=f"the fix model (default opus on claude-code): {MODEL_HELP}")
     p.add_argument("--judge-model", help=f"the judge model (default sonnet on claude-code): {MODEL_HELP}")
     p.add_argument("--rules", help="the rules of the repository for the fix worker and the judge")
@@ -188,6 +188,8 @@ def add_waive(p: argparse.ArgumentParser) -> None:
 def add_gate(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ref", help="the commit to check, for example the release candidate")
     p.add_argument("--repro-timeout", type=positive_seconds, default=60)
+    p.add_argument("--allow-partial", action="store_true",
+                   help="pass also when `targets` left code unreviewed (over --max, too long, does not parse)")
 
 
 def build_parser() -> Parser:
@@ -242,7 +244,7 @@ def run_command(args: argparse.Namespace, ctx: c.Context) -> Dict[str, Any]:
     if cmd == "waive":
         return c.cmd_waive(ctx, args.bug, args.reason, args.by)
     if cmd == "gate":
-        return c.cmd_gate(ctx, args.ref, args.repro_timeout)
+        return c.cmd_gate(ctx, args.ref, args.repro_timeout, args.allow_partial)
     if cmd == "audit":
         if args.passes < 1:
             raise UsageError("--passes must be 1 or more")
