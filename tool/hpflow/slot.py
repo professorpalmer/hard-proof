@@ -50,6 +50,9 @@ INIT_MARK = SNAPSHOT + ".incomplete"
 STATE = "slot"
 MARK = STATE + "/holds.json"
 LOCK = STATE + "/lock"
+# The HOME of each repro run. A hold empties it, so a run cannot read what an earlier run wrote there (the runs on
+# the new source before the run on the base, in a change review).
+HOME = "home"
 # The value of the marker when the slot holds the snapshot.
 HOLDS_SNAPSHOT = "snapshot"
 # On Windows a process that just ended can hold a folder open for a short time.
@@ -348,7 +351,8 @@ def held(out: Path, tree: Optional[Path] = None, paths: Optional[List[str]] = No
     gives the path that each stored result has.
 
     `tree` None: the snapshot. Another tree: a copy of it (with `paths`, only those paths). After the block the slot
-    holds the snapshot again, also when the run wrote in it.
+    holds the snapshot again, also when the run wrote in it. The home of the runs, `<out>/home`, is empty at the
+    start of the block.
 
     A thread must not hold the slot twice at one time: the second hold waits for the first."""
     out = out.resolve()
@@ -362,6 +366,7 @@ def held(out: Path, tree: Optional[Path] = None, paths: Optional[List[str]] = No
                     raise UsageError(f"no snapshot in {out}: run `init` again")
             else:
                 _fill(out, tree, paths, str(tree))
+            _empty(out / HOME)
             yield out / SLOT
         finally:
             settle(out)

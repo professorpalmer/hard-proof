@@ -154,7 +154,7 @@ The bugs:
 For bug `<id>` and claim `<k>`, the file `{info}/<id>_claim_<k>.py` defines `run()`, which shows the wrong result on this source (the listed "result now"). Read these files with `cat`.
 
 Your work:
-1. Read the function, its callers and its tests. Make sure that you understand each bug. If you find that one is not a bug (the behavior is by design), do not change the code for it: say so in your report with the evidence, and end with `VERDICT: PARTIAL - <id> is by design`. The check below then fails for that bug, as its repro still gives the listed result, and the owner of the code decides with `hpf waive`.
+1. Read the function, its callers and its tests. Make sure that you understand each bug. If you find that one is not a bug (the behavior is by design), do not change the code for it: say so in your report with the evidence, and end with `VERDICT: PARTIAL - <id> is by design`. The check below fails for that bug while its repro gives the listed result, and the owner of the code decides with `hpf waive`.
 2. Fix each bug with the smallest change that corrects it. Do not change behavior that the bugs do not need. Do not refactor. Keep each existing test green: if an existing test asserts the wrong behavior, name it in your report and correct that one assertion.
 3. Write regression tests in the new file `{test_file}`: for each bug at least one test that fails on the old code and passes on the fixed code, and one test for a near input that must keep its old result.
 4. Run `{test_run}` and the existing test files that cover this module.

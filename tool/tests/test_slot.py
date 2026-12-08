@@ -953,7 +953,7 @@ class RoundSevenTest(Folder):
         dead.wait()
         live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         try:
-            name = f"{commit[:12]}-{common.digest('tree', 'pkg')[-8:]}"
+            name = f"{commit[:12]}-{common.digest('tree', json.dumps(['pkg']))[-8:]}"
             gone = self.out / "gate" / f"{name}.part-{dead.pid}-1"
             kept = self.out / "gate" / f"{name}.part-{live.pid}-1"
             for part in (gone, kept):
@@ -1174,6 +1174,83 @@ class RoundEightTest(Folder):
         slot.remove(self.out / "src")
         slot.mark(self.out, None)
         self.assertIs(json.loads((self.out / slot.MARK).read_text())["snapshot"], True)
+
+
+class RoundNineTest(Folder):
+    def test_each_hold_starts_with_an_empty_home(self):
+        home = self.out / slot.HOME
+        repro = self.base / "r.py"
+        repro.write_text(textwrap.dedent("""
+            import os
+
+
+            def run():
+                mark = os.path.join(os.environ["HOME"], "state")
+                seen = os.path.exists(mark)
+                open(mark, "w").close()
+                return seen
+        """), encoding="utf-8")
+        for tree in (None, self.other):
+            with slot.held(self.out, tree) as here:
+                got = run_snippet(here, repro, home, sys.executable)
+            self.assertEqual(got.get("result"), "False", got)
+
+    def test_a_top_level_error_of_the_repro_is_not_an_error_of_run(self):
+        repro = self.base / "r.py"
+        repro.write_text("raise ValueError('setup failed')\n\n\ndef run():\n    return 1\n", encoding="utf-8")
+        ctx = commands.Context(self.out, None)
+        row = commands.repro_grade(ctx, repro, sys.executable, 60, "")
+        self.assertEqual(row["reason"], "the repro failed before run() was called: ValueError: setup failed")
+
+    def test_two_path_lists_that_join_to_one_text_get_two_trees(self):
+        repo = self.base / "repo"
+        for name in ("a", "b", "a|b"):
+            if WINDOWS and "|" in name:
+                continue
+            (repo / name).mkdir(parents=True)
+            (repo / name / "x.py").write_text(f"N = {name!r}\n", encoding="utf-8")
+        if WINDOWS:
+            self.skipTest("a | is not a file name on Windows")
+        commit = git_repo(repo)
+        ctx = commands.Context(self.out, None)
+        one = commands.commit_tree(ctx, repo, commit, ["a", "b"], "gate")
+        two = commands.commit_tree(ctx, repo, commit, ["a|b"], "gate")
+        self.assertNotEqual(one, two)
+        self.assertEqual(sorted(p.name for p in two.iterdir()), ["a|b"])
+
+    def test_the_repro_has_its_own_file_name(self):
+        repro = self.base / "r.py"
+        repro.write_text("def run():\n    return __file__\n", encoding="utf-8")
+        got = run_snippet(self.other, repro, self.base / "home", sys.executable)
+        self.assertEqual(got.get("result"), str(repro.resolve()), got)
+
+    @unittest.skipIf(WINDOWS, "a link needs a privilege on Windows")
+    def test_the_fix_check_keeps_a_dangling_bytecode_link_of_the_snapshot(self):
+        here = tree_with(self.base / "slot", "")
+        snap = tree_with(self.base / "snap", "")
+        for tree in (here, snap):
+            (tree / "pkg" / "gone.pyc").symlink_to(tree / "missing")
+        fixcheck.drop_caches(here, snap)
+        self.assertTrue(os.path.lexists(here / "pkg" / "gone.pyc"))
+
+    @unittest.skipIf(sys.version_info < (3, 10), "Python 3.9 has no list of the standard library modules")
+    def test_an_import_of_the_standard_library_does_not_relate_a_module_of_the_same_name(self):
+        tree = tree_with(self.base / "wt", "")
+        (tree / "pkg" / "path.py").write_text("X = 1\n", encoding="utf-8")
+        (tree / "tests").mkdir()
+        (tree / "tests" / "test_other.py").write_text("import os.path\nfrom os import path\n", encoding="utf-8")
+        (tree / "tests" / "test_uses.py").write_text("from pkg import path\n", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "pkg/path.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_uses.py"])
+        # A module of the tree with the name of a standard library module still counts.
+        (tree / "json.py").write_text("X = 1\n", encoding="utf-8")
+        (tree / "tests" / "test_json_user.py").write_text("import json\n", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "json.py", tree / "tests" / "test_new.py")
+        self.assertIn("test_json_user.py", [t.name for t in got])
+
+    def test_the_build_brief_says_when_the_check_fails_for_a_bug_by_design(self):
+        from hpflow import briefs
+        self.assertIn("fails for that bug while its repro gives the listed result", briefs.BUILD)
 
 
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,

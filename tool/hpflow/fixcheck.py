@@ -15,7 +15,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Collection, Dict, List, Optional, Sequence
 
 from . import slot
 from .common import (UsageError, git_status, is_test_file, project_python, repro_state, run_group, run_snippet,
@@ -25,6 +25,8 @@ MAX_RELATED_BYTES = 400_000
 # The number of related test files in one test command.
 RELATED_PART = 12
 # Files that a test run leaves. They are not a change of the worker.
+# The top-level modules of the standard library. Python 3.9 has no list of them, so there each import counts.
+STDLIB = frozenset(getattr(sys, "stdlib_module_names", ()))
 CACHE_PARTS = ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
 
 
@@ -66,7 +68,8 @@ def module_name(file: str) -> str:
     return path.parent.name if path.stem == "__init__" else path.stem
 
 
-def imports_module(source: str, stem: str, package: Sequence[str] = (), module: Sequence[str] = ()) -> bool:
+def imports_module(source: str, stem: str, package: Sequence[str] = (), module: Sequence[str] = (),
+                   stdlib: Collection[str] = ()) -> bool:
     """True when a test file imports the module `stem` in any form: `import mod`, `import pkg.mod`,
     `from pkg.mod import f`, `from mod import f`, `from pkg import a, mod`, with or without `as`, and a relative
     import (`from .. import f` in `pkg/tests`) that names it. `package`: the folders of the test file, from the root
@@ -75,6 +78,9 @@ def imports_module(source: str, stem: str, package: Sequence[str] = (), module: 
     `module`: the path of the module from the root of the tree (`("pkg", "mod")` for `pkg/mod.py`). With it, a
     relative import counts only when it names that module or a name in it. A folder of the test tree that only
     has the name of the stem (`from .helpers import x` in `tests/core`) is not the module `app/core.py`.
+
+    `stdlib`: top-level names of the standard library that the tree does not have. An absolute import below one of
+    them (`import os.path`) is not the module `pkg/path.py`.
 
     The Python parser reads the imports, so the form of the line does not matter. A file that does not parse
     has no import that Python can run, so it is not related. A file too deep for the parser is not related either."""
@@ -85,13 +91,15 @@ def imports_module(source: str, stem: str, package: Sequence[str] = (), module: 
     module = list(module)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            if any(stem in alias.name.split(".") for alias in node.names):
+            if any(stem in alias.name.split(".") and alias.name.split(".")[0] not in stdlib for alias in node.names):
                 return True
         elif isinstance(node, ast.ImportFrom):
             if node.level == 0 and node.module == "__future__":
                 # A feature of the compiler, not a module.
                 continue
             name = (node.module or "").split(".")
+            if not node.level and name[0] in stdlib:
+                continue
             if node.level and node.level - 1 <= len(package):
                 name = [p for p in (*package[:len(package) - node.level + 1], *name) if p]
                 if module:
@@ -138,6 +146,9 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     dirs += [(root_tests, True)] if root_tests != dirs[0][0] else []
     parts = Path(file).with_suffix("").parts
     module = parts[:-1] if parts[-1:] == ("__init__",) else parts
+    # A name of the standard library that the tree also has at its import root can be the module of the tree.
+    base = tree / (spec.get("import_root") or "")
+    stdlib = {n for n in STDLIB if not (base / n).exists() and not (base / f"{n}.py").exists()}
     seen = set()
     found: List[Path] = []
     for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):
@@ -150,7 +161,7 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
             seen.add(t)
             text = t.read_text(encoding="utf-8-sig", errors="replace")
             if stem and ((by_name and part in f"_{test_name(t.stem)}_")
-                         or imports_module(text, stem, t.relative_to(tree).parent.parts, module)):
+                         or imports_module(text, stem, t.relative_to(tree).parent.parts, module, stdlib)):
                 found.append(t)
     return found
 
@@ -173,11 +184,12 @@ def drop_caches(here: Path, snap: Optional[Path]) -> None:
     for root, dirs, files in os.walk(here):
         rel = Path(root).relative_to(here)
         for name in [d for d in dirs if d in CACHE_PARTS]:
-            if snap is None or not (snap / rel / name).is_dir():
+            if snap is None or not os.path.lexists(snap / rel / name):
                 dirs.remove(name)
                 slot.remove(Path(root) / name)
         for name in files:
-            if name.endswith(".pyc") and (snap is None or not (snap / rel / name).exists()):
+            # lexists: a link of the snapshot is its entry also when its target is missing.
+            if name.endswith(".pyc") and (snap is None or not os.path.lexists(snap / rel / name)):
                 (Path(root) / name).unlink()
 
 
@@ -201,7 +213,7 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
     # audit (`<audit>/home`). `src` of spec.json is the snapshot of the audit folder (`<audit>/snapshot`, or
     # `<audit>/src` from hpflow 0.7 or older), so the audit folder is its parent.
     out = Path(spec["src"]).resolve().parent if spec.get("src") else None
-    home = out / "home" if out else info / "home"
+    home = out / slot.HOME if out else info / "home"
     # The check writes the slot. A process that cannot (no write access to the audit folder) cannot run a repro at
     # the path where its result was recorded, so no repro shows the fix.
     no_slot = None

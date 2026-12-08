@@ -483,7 +483,9 @@ if hasattr(sys, "orig_argv"):
     sys.orig_argv = [sys.orig_argv[0], path]
 sys.path.insert(0, root)
 sys.dont_write_bytecode = True
-ns = {}
+# `python <snippet>` gives the file its path in `__file__`. `__name__` stays the one of exec: a `__main__` guard of
+# the repro does not run, as before.
+ns = {"__file__": path}
 # A call whose arguments do not fit the function, for example a keyword that the code renamed, fails before the
 # function runs, so the repro did not reach the code. The repro can catch that TypeError, so each one that reaches a
 # frame of the snippet is kept, also through a decorator of the tree. Only the frames of the snippet are traced.

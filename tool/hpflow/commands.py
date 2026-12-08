@@ -6,6 +6,7 @@ import difflib
 import glob
 import hashlib
 import io
+import json
 import os
 import posixpath
 import re
@@ -60,7 +61,7 @@ class Context:
 
     @property
     def home(self) -> Path:
-        return self.out / "home"
+        return self.out / slot.HOME
 
     def audit(self) -> Dict[str, Any]:
         a = read_json(self.out / "audit.json")
@@ -771,6 +772,9 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
         # A module of the tree can raise another error at its top level. When that stops the import of the repro,
         # run() is never called, so "run() raised" would be false.
         reason = f"the repro cannot import the function: {got.get('error')}: {got.get('message')}"
+    elif got.get("before_run"):
+        # The top level of the repro file raised (or did not compile), so run() was never called.
+        reason = f"the repro failed before run() was called: {got.get('error')}: {got.get('message')}"
     elif got.get("error") in MISSING:
         # The function can raise such an error itself, so the class name does not show a failed import.
         reason = f"run() raised {got.get('error')} (a name may be missing): {got.get('message')}"
@@ -1092,7 +1096,8 @@ def commit_tree(ctx: Context, repo: Path, commit: str, paths: List[str], kind: s
 
     hpflow 0.7 ran its repros in such a folder, so a folder of 0.7 can hold what they wrote. The name of 0.8 is
     another one, and a tree of 0.7 is never used."""
-    tree = ctx.out / kind / f"{commit[:12]}-{digest('tree', *paths)[-8:]}"
+    # JSON of the list: `digest` joins its parts with "|", so ["a", "b"] and ["a|b"] would get one name.
+    tree = ctx.out / kind / f"{commit[:12]}-{digest('tree', json.dumps(paths))[-8:]}"
     if tree.is_dir():
         return tree
     # A folder of another name until it is complete: an interrupted or killed run must not leave a partial tree.
