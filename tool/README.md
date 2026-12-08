@@ -697,7 +697,9 @@ runs again. A stored run with a launch error runs again.
   tests come from the tests folder of the audit (else `tests`), from a
   `tests`, `test` or `testing` folder in each package folder above the changed file, and from the
   test files that are directly in the folders above the changed file (such as
-  `pkg/test_mod.py`) when they name or import the changed module. Each folder
+  `pkg/test_mod.py`) when they name or import the changed module. The search
+  runs for the file of the bug and for each other source file that the worker
+  changed. Each folder
   that holds related test files, a subfolder also, runs in its own commands. Exit code 5 (no test ran) from a related
   test command is not a failure. A related test file of more than 400 KB is not run, and the
   report names it: such a file can run for a long time, and the CI of the
@@ -752,7 +754,8 @@ The audit folder holds these entries:
   its entries, and the folder itself stays.
 - `slot/holds.json`: what the slot holds (`"snapshot"`, the path of another
   tree, or null while it changes), and a stamp of the entries of the slot when
-  it got the snapshot.
+  it got the snapshot. The stamp holds the name, kind, size and modification
+  time of each entry, and on POSIX the inode change time too.
 - `slot/lock`: the lock of the slot. Each run holds it alone, so the fix
   checks of parallel worktrees, the runs of `change` and the repro runs of a
   review wait in turn.
@@ -765,7 +768,10 @@ has a hold of its own for the same reason.
 
 On POSIX a repro process ends when the hpflow process that started it stops,
 for example at the time limit of a fix check: nothing runs in the slot after
-its lock is free. Windows does not have this watch.
+its lock is free. A small watcher process leads the process group of the repro
+and starts the repro as its child. It reads a pipe whose other end only hpflow
+holds, and when the pipe ends it ends the group. The repro does not get the
+pipe, so it cannot close it. Windows does not have this watch.
 
 A fix worker can run the script check itself, and the check writes `src/`,
 `slot/` and the home folder `home/` of the repros. `fix` makes the three
@@ -779,7 +785,8 @@ A symbolic link is copied as a link, as a git checkout writes it, also when
 its target is missing.
 
 `init --redo` writes the new snapshot to `snapshot.new/`, and it takes the
-place of `snapshot/` only when it is complete.
+place of `snapshot/` only when it is complete. Before the swap, the marker says
+that the slot holds no snapshot, so the next hold fills the slot again.
 
 After a run on another tree, the slot gets a copy of the snapshot again. If
 a process stops in the middle, the system releases its lock. The next hold
@@ -790,6 +797,8 @@ the snapshot, else written again from the audited commit.
 An audit folder of hpflow 0.7 or older has the snapshot only in `src/`, and
 its stored results have that path. The first command copies `src/` to
 `snapshot/`. The stored results stay valid, as each run is still at `src/`.
+A 0.7 folder with `src.incomplete` (an `init` that stopped) has a partial
+`src/`, so its snapshot is written from the commit of `audit.json` instead.
 
 Model names: on the `claude-code` adapter, `haiku`, `sonnet` and `opus` map to
 `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`. A full model id
