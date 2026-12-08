@@ -681,7 +681,9 @@ runs again. A stored run with a launch error runs again.
   for each source file with confirmed bugs, a git worktree `fix/<slug>` on a
   new branch `hpfix/<slug>` from `--base` (default: the audited commit), in
   the audited repository. A build worker writes the fix and the test file
-  `tests/test_hpfix_<slug>.py`. A script check (`python3 -m hpflow.fixcheck`)
+  `tests/test_hpfix_<slug>.py`. When the base commit already holds that file
+  (an earlier fix that was committed), the test file gets the first free name
+  `test_hpfix_<slug>_2.py`, `_3` and so on. A script check (`python3 -m hpflow.fixcheck`)
   runs each repro (it must give a new result), the new test file and the
   related tests. The repros run with the home folder of the audit, on a copy
   that holds only the audit paths of the worktree, as the snapshot holds them.

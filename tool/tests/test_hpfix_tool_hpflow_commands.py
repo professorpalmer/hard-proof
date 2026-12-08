@@ -3081,5 +3081,39 @@ class LongElifChainTest(unittest.TestCase):
         self.assertEqual(got, [("h", 1, 1, 1), ("h", 1, 2, 2)])
 
 
+class NoTestRunner:
+    """A fix worker that fixes the repro and writes no test file."""
+
+    def run(self, graph, folder):
+        (folder / "pkg" / "FIXED.txt").write_text("A")
+        return {"status": "pass", "cost_usd": 0, "seconds": 0, "steps": [{"node": "review", "verdict": "PASS"}]}
+
+
+class TestFileInBaseTest(unittest.TestCase):
+    """Bug 04691152573846801109: cmd_fix named the new test file after the slug even when the base held it."""
+
+    def names(self, files: list, runner) -> tuple:
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), files)
+            r = run_fix(out, runner)
+            spec = json.loads((out / "fixinfo" / "pkg-mod" / "spec.json").read_text())
+            run = json.loads((out / "fix.json").read_text())["runs"][0]
+            record = json.loads(commands.Context(out, runner).record_path(run).read_text())
+            return spec["test_file"], record["test_file"], r["worktrees"][0]["check"]
+
+    def test_a_test_file_in_the_base_gives_the_next_free_name(self):
+        spec, record, _ = self.names(["pkg/mod.py", "tests/test_hpfix_pkg_mod.py", "tests/test_hpfix_pkg_mod_2.py"],
+                                     MarkRunner())
+        self.assertEqual((spec, record), ("tests/test_hpfix_pkg_mod_3.py", "tests/test_hpfix_pkg_mod_3.py"))
+
+    def test_a_fix_with_no_new_test_is_rejected_when_the_base_holds_the_plain_name(self):
+        spec, _, check = self.names(["pkg/mod.py", "tests/test_hpfix_pkg_mod.py"], NoTestRunner())
+        self.assertEqual((spec, check), ("tests/test_hpfix_pkg_mod_2.py", "reject"))
+
+    def test_no_test_file_in_the_base_keeps_the_plain_name(self):
+        spec, record, _ = self.names(["pkg/mod.py"], MarkRunner())
+        self.assertEqual((spec, record), ("tests/test_hpfix_pkg_mod.py", "tests/test_hpfix_pkg_mod.py"))
+
+
 if __name__ == "__main__":
     unittest.main()

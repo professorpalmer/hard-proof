@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
+import math
 import os
 import re
 import shlex
@@ -13,7 +15,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 DEFAULT_CONCURRENCY = 5
 COST_NOTE = ("Cost is API-equivalent, as the provider tool reports it. "
@@ -509,39 +511,73 @@ def snapshot_result(result: str, tree: Path, src: Path, expected: Optional[str] 
 
     When `tree` has no character that repr() escapes and `src` has one, several forms of `tree` are one text, and
     the text does not tell a path that a repr() quoted from one that a message quoted by hand. So the quotes around
-    each place of the path also give a mapping, and it is taken only when it gives `expected`, the stored result."""
+    each place of the path also give a mapping, and it is taken only when it gives `expected`, the stored result.
+
+    The limit: a text can have quotes that no rule reads (two stray apostrophes around a path). When no reading
+    gives `expected`, the result is the plain mapping. The gate and the fix check then read a new result, find that
+    the snapshot does not give the stored result, and do not close the bug. A text that is not read never closes one."""
     forms, targets = path_forms(tree), path_forms(src)
     plain = result
     for x, y in zip(forms, targets):
         plain = plain.replace(x, y)
     if expected is None or plain == expected:
         return plain
-    for i, x in enumerate(forms):
-        same = [j for j, f in enumerate(forms) if f == x]
-        if len({targets[j] for j in same}) == 1 or not x:
-            result = result.replace(x, targets[i])
-            continue
-        spans = [m.span() for m in re.finditer(re.escape(x), result)]
+
+    def mapped(text: str, pick: Iterator[str], options: List[List[str]]) -> str:
+        for i, x in enumerate(forms):
+            same = [j for j, f in enumerate(forms) if f == x]
+            if len({targets[j] for j in same}) == 1 or not x:
+                text = text.replace(x, targets[i])
+                continue
+            spans = [m.span() for m in re.finditer(re.escape(x), text)]
+            parts, last = [], 0
+            for (start, end), kind in zip(spans, quoted_kinds(text, spans)):
+                # Each text of `path_forms` gives 5 forms: as text, in repr with `"`, with `'`, in bytes with `"`, `'`.
+                guess = next((targets[j] for j in same if j >= 2 and (j - 2) % 5 == kind), targets[i])
+                parts += [text[last:start], next(pick, guess)]
+                options.append(sorted({targets[j] for j in same}))
+                last = end
+            text = "".join(parts) + text[last:]
+        return text
+
+    def requoted(text: str, pick: Iterator[str], options: List[List[str]]) -> str:
+        # Each literal is mapped alone, as the path of `src` can hold its quote, and then gets the quote that repr()
+        # gives its text. The literals are found by the rule of `quoted_kinds`.
         parts, last = [], 0
-        for (start, end), kind in zip(spans, quoted_kinds(result, spans)):
-            # Each text of `path_forms` gives 5 forms: as text, in repr with `"`, with `'`, in bytes with `"`, with `'`.
-            parts += [result[last:start], next((targets[j] for j in same if j >= 2 and (j - 2) % 5 == kind), targets[i])]
-            last = end
-        result = "".join(parts) + result[last:]
-    if result != expected:
-        # repr() puts a text with an apostrophe and no `"` in `"`, so a literal in `'` that now holds the escaped
-        # apostrophe of `src` is written as repr() writes it. The literals are found by the rule of `quoted_kinds`.
-        result = re.sub(r"(?<![^\W_])[bB]?" + LITERAL.pattern, lambda m: m.group()[:m.start("q") - m.start()] + '"%s"'
-                        % m.group("body").replace("\\'", "'") if m.group("q") == "'" and "\\'" in m.group("body")
-                        and '"' not in m.group("body") else m.group(), result, flags=re.S)
-    return result if result == expected else plain
+        for m in re.finditer(r"(?<![^\W_])[bB]?" + LITERAL.pattern, text, flags=re.S):
+            parts.append(mapped(text[last:m.start()], pick, options))
+            head = m.group()[:m.start("q") - m.start() + 1]
+            body = mapped(m.group(), pick, options)[len(head):-1]
+            if body != m.group("body"):
+                body = re.sub(r"\\(.)", lambda e: e.group(1) if e.group(1) in "'\"" else e.group(), body, flags=re.S)
+                q = '"' if "'" in body and '"' not in body else "'"
+                head, body = head[:-1] + q, body.replace("'", "\\'") if q == "'" else body
+            parts.append(head + body + head[-1])
+            last = m.end()
+        return "".join(parts) + mapped(text[last:], pick, options)
+
+    # A text with a stray apostrophe is ambiguous, so when the reading of `quoted_kinds` does not give `expected`,
+    # each combination of the targets of the places is tried, if there are at most 4096.
+    ways = []
+    for way in (mapped, requoted):
+        options: List[List[str]] = []
+        if way(result, iter(()), options) == expected:
+            return expected
+        ways.append((way, options))
+    for way, options in ways:
+        if math.prod(len(o) for o in options) <= 4096:
+            for pick in itertools.product(*options):
+                if way(result, iter(pick), []) == expected:
+                    return expected
+    return plain
 
 
 # A literal from its opening quote to its closing quote. As a quote after a letter or a digit opens no literal, a
 # quote before one closes none ("isn't"). A quote after a space, an opening bracket or one of `=:,` could open a
-# literal too (`path='...'`), so it closes one only before a delimiter. So a stray apostrophe ("the '90s") opens no literal.
-LITERAL = re.compile(r"""(?P<q>['"])(?P<body>(?:(?!(?P=q))[^\\]|\\.)*)"""
-                     r"""(?:(?<![\s(\[{=:,])(?P=q)(?![^\W_])|(?P=q)(?![^\s,.;:!?)\]}>'"]))""", re.S)
+# literal too (`path='...'`), so it closes one only before a delimiter, and not when it opens a literal of one
+# character (' ' or '.'). So a stray apostrophe ("the '90s") opens no literal.
+LITERAL = re.compile(r"""(?P<q>['"])(?P<body>(?:(?!(?P=q))[^\\]|\\.)*)(?:(?<![\s(\[{=:,])(?P=q)(?![^\W_])"""
+                     r"""|(?P=q)(?![^\s,.;:!?)\]}>'"])(?![^\\,](?P=q)(?![^\W_])))""", re.S)
 
 
 def quoted_kinds(text: str, spans: List[Tuple[int, int]]) -> List[int]:

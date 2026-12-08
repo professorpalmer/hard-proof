@@ -1735,6 +1735,11 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         g = groups.setdefault(b["file"], {"slug": s, "file": b["file"],
                                           "test_file": f"{tests_dir}/test_hpfix_{s.replace('-', '_')}.py", "bugs": []})
         g["bugs"].append(b)
+    for g in groups.values():
+        # A committed earlier fix of the file holds the plain name: the new tests must go into a new file.
+        stem, n = g["test_file"][:-3], 2
+        while git(repo, "cat-file", "-e", f"{base_commit}:{g['test_file']}")[0] == 0:
+            g["test_file"], n = f"{stem}_{n}.py", n + 1
     findings = all_findings(ctx)
 
     def one(g: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[bool]]:
