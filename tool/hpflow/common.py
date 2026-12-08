@@ -397,6 +397,30 @@ def copy_tree(src: Path, dest: Path) -> None:
     shutil.copytree(src, dest, symlinks=True, dirs_exist_ok=True)
 
 
+# The watch of a repro (POSIX). This process leads the process group of the repro and runs the repro as its child.
+# A thread reads a pipe whose other end only the runner of hpflow holds. The read ends when that runner stopped, and
+# then the thread ends the whole group. The watch runs no code of the repro, so the repro cannot block it (the lock of
+# the interpreter) or close its pipe. argv: the pipe, then the command of the repro.
+WATCHER = r'''
+import os, signal, subprocess, sys, threading
+def watch(fd):
+    try:
+        while os.read(fd, 1):
+            pass
+    except OSError:
+        pass
+    os.killpg(os.getpgrp(), signal.SIGKILL)
+fd = int(sys.argv[1])
+threading.Thread(target=watch, args=(fd,), daemon=True).start()
+try:
+    code = subprocess.call(sys.argv[2:])
+except OSError as e:
+    sys.stderr.write(str(e))
+    code = 127
+os._exit(code if code >= 0 else 128 - code)
+'''
+
+
 RUNNER = r'''
 import sys
 # The child runs without -I, as -I ignores PYTHONHASHSEED. So the current folder (the tree) that -c puts first is
@@ -405,17 +429,6 @@ if sys.path and sys.path[0] == "":
     del sys.path[0]
 import dis, os, re, json, traceback
 root, path, result_file = sys.argv[1:4]
-if len(sys.argv) > 4 and sys.argv[4]:
-    import signal, threading
-    def watch(fd):
-        # The read returns only when the runner of hpflow stopped (see run_snippet).
-        try:
-            while os.read(fd, 1):
-                pass
-        except OSError:
-            pass
-        os.killpg(os.getpgrp(), signal.SIGKILL)
-    threading.Thread(target=watch, args=(int(sys.argv[4]),), daemon=True).start()
 sys.path.insert(0, root)
 sys.dont_write_bytecode = True
 ns = {}
@@ -545,18 +558,20 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
     The child writes its result to a file of its own. So text that the snippet or the code under test prints
     is not read as the result."""
     home.mkdir(parents=True, exist_ok=True)
-    # The watch of the child (POSIX): the child reads a pipe whose other end only this process holds. When this
-    # process stops (a kill at the time limit of a fix check), the pipe ends and the child ends its process group:
-    # nothing then runs in the slot after its lock is free. Windows has no `pass_fds`.
+    # The watch of the child (POSIX, see WATCHER): when this process stops (a kill at the time limit of a fix check),
+    # the pipe ends and the watch ends the process group of the repro: nothing then runs in the slot after its lock is
+    # free. Windows has no `pass_fds`.
     watch = None if WINDOWS else os.pipe()
     try:
         with tempfile.TemporaryDirectory(prefix="hpflow-repro-") as tmp:
             result_file = Path(tmp) / "result.json"
             # The child runs in `tree`, so each path that it gets is absolute.
             # -s instead of -I: the environment is the small one of snippet_env, and its hash seed must take effect.
-            code, _, err = run_group([python, "-s", "-c", RUNNER, str((tree / import_root).resolve()),
-                                      str(snippet.resolve()), str(result_file), str(watch[0]) if watch else ""],
-                                     tree, timeout, env=snippet_env(home), pass_fds=watch[:1] if watch else ())
+            cmd = [python, "-s", "-c", RUNNER, str((tree / import_root).resolve()), str(snippet.resolve()),
+                   str(result_file)]
+            if watch:
+                cmd = [python, "-I", "-c", WATCHER, str(watch[0]), *cmd]
+            code, _, err = run_group(cmd, tree, timeout, env=snippet_env(home), pass_fds=watch[:1] if watch else ())
             try:
                 result = clean_text(json.loads(result_file.read_text(encoding="utf-8")))
             except (OSError, ValueError):

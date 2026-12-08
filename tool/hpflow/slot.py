@@ -115,19 +115,25 @@ def mark(out: Path, value: Optional[str], stamp: Optional[str] = None) -> None:
     write_json(out / MARK, {"holds": value, "snapshot": had, "stamp": stamp})
 
 
+def _ctime(st: os.stat_result) -> int:
+    """The inode change time on POSIX. A write that puts the modification time back still changes it. On Windows
+    st_ctime is the creation time, so it adds nothing there."""
+    return 0 if WINDOWS else st.st_ctime_ns
+
+
 def stamp(path: Path) -> str:
-    """A digest of the names, kinds, sizes and change times of the entries below the folder `path`. A write in the
-    folder changes it. A link is not followed."""
+    """A digest of the names, kinds, sizes and change times of the entries below the folder `path`. On POSIX the
+    inode change time is in it too. A write in the folder changes it. A link is not followed."""
     h = hashlib.sha256()
     for top, dirs, files in os.walk(path):
         dirs.sort()
         for name in sorted(dirs + files):
             full = os.path.join(top, name)
             st = os.lstat(full)
-            h.update(f"{os.path.relpath(full, path)}\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\n"
+            h.update(f"{os.path.relpath(full, path)}\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{_ctime(st)}\n"
                      .encode("utf-8", "surrogateescape"))
     st = os.stat(path)
-    h.update(f".\0{st.st_mode}\0{st.st_mtime_ns}\n".encode("utf-8"))
+    h.update(f".\0{st.st_mode}\0{st.st_mtime_ns}\0{_ctime(st)}\n".encode("utf-8"))
     return h.hexdigest()
 
 
@@ -241,18 +247,21 @@ def _write_snapshot(out: Path) -> None:
 
     With no marker, the slot is the snapshot of an audit folder of hpflow 0.7 or older, so it is copied. A marker
     that says that the slot holds the snapshot as it got it gives the same copy. Else a marker that records a
-    snapshot shows that it is lost, and it is written again from the commit of audit.json. Else the folder never had
-    one."""
+    snapshot shows that it is lost, and it is written again from the commit of audit.json. A 0.7 folder with
+    `src.incomplete` gets the same rebuild. Else the folder never had one."""
     snap = out / SNAPSHOT
     if snap.is_dir():
         return
     part = out / (SNAPSHOT + ".part")
     remove(part)
-    if (out / SLOT).is_dir() and (not (out / MARK).exists() or clean(out)):
+    legacy = not (out / MARK).exists()
+    # A killed `init` of hpflow 0.7 leaves `src.incomplete` beside a partial slot: that slot is no snapshot.
+    torn = legacy and (out / "src.incomplete").exists()
+    if (out / SLOT).is_dir() and not torn and (legacy or clean(out)):
         _copy(out / SLOT, part, None)
     else:
         audit = read_json(out / "audit.json")
-        if not (_record(out).get("snapshot") is True and isinstance(audit, dict) and audit.get("repo")
+        if not ((torn or _record(out).get("snapshot") is True) and isinstance(audit, dict) and audit.get("repo")
                 and audit.get("commit") and isinstance(audit.get("paths"), list)):
             return
         part.mkdir(parents=True)

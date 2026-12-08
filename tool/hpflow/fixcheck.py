@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from . import slot
-from .common import UsageError, git_status, project_python, repro_state, run_group, run_snippet, shell_quote
+from .common import (UsageError, git_status, is_test_file, project_python, repro_state, run_group, run_snippet,
+                     shell_quote)
 
 MAX_RELATED_BYTES = 400_000
 # The number of related test files in one test command.
@@ -91,6 +92,36 @@ def imports_module(source: str, stem: str, package: Sequence[str] = ()) -> bool:
             if stem in name or any(alias.name == stem for alias in node.names):
                 return True
     return False
+
+
+def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) -> List[Path]:
+    """The test files of the worktree `tree` that test the module `file`: by name, or because they import it."""
+    stem = module_name(file)
+    # The stem must be a whole `_`-delimited part of the test name. An underscore at an end of the stem is
+    # already a delimiter, so `_utils` still matches `test_utils`.
+    part = ("" if stem.startswith("_") else "_") + stem + ("" if stem.endswith("_") else "_")
+    # A package can hold its own tests folder (`pkg/tests`), so the test folders (`tests`, `test`, `testing`, as
+    # in common.is_test_file) in each folder above the changed file are searched too. The root has no `tests`
+    # folder of its own: its tests folder is `tests_dir`.
+    dirs = [(tree / (spec.get("tests_dir") or "tests"), True)]
+    dirs += [(tree / d / name, True) for d in Path(file).parents for name in ("tests", "test", "testing")
+             if d != Path(".") or name != "tests"]
+    # A test can sit beside its module (`pkg/test_mod.py`), so each folder above the changed file is searched
+    # too. Not its subfolders: they are searched as tests folders, or they hold other modules.
+    dirs += [(tree / d, False) for d in Path(file).parents]
+    seen = set()
+    found: List[Path] = []
+    for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):
+        find = tests_dir.rglob if deep else tests_dir.glob
+        # A file named *_test.py is a test file too (see common.is_test_file).
+        for t in sorted(set(find("test_*.py")) | set(find("*_test.py"))):
+            if t == test_file or t in seen:
+                continue
+            seen.add(t)
+            text = t.read_text(encoding="utf-8-sig", errors="replace")
+            if stem and (part in f"_{t.stem}_" or imports_module(text, stem, t.relative_to(tree).parent.parts)):
+                found.append(t)
+    return found
 
 
 def test_command(spec: Dict[str, Any], tests: List[str]) -> str:
@@ -202,35 +233,20 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
         p = run_tests(spec, tree, [spec["test_file"]], 900)
         if p.returncode != 0:
             problems.append("the new test file fails:\n" + (p.stdout + p.stderr)[-1500:])
-        stem = module_name(spec["file"])
-        # The stem must be a whole `_`-delimited part of the test name. An underscore at an end of the stem is
-        # already a delimiter, so `_utils` still matches `test_utils`.
-        part = ("" if stem.startswith("_") else "_") + stem + ("" if stem.endswith("_") else "_")
-        # A package can hold its own tests folder (`pkg/tests`), so the test folders (`tests`, `test`, `testing`, as
-        # in common.is_test_file) in each folder above the changed file are searched too. The root has no `tests`
-        # folder of its own: its tests folder is `tests_dir`.
-        dirs = [(tree / (spec.get("tests_dir") or "tests"), True)]
-        dirs += [(tree / d / name, True) for d in Path(spec["file"]).parents for name in ("tests", "test", "testing")
-                 if d != Path(".") or name != "tests"]
-        # A test can sit beside its module (`pkg/test_mod.py`), so each folder above the changed file is searched
-        # too. Not its subfolders: they are searched as tests folders, or they hold other modules.
-        dirs += [(tree / d, False) for d in Path(spec["file"]).parents]
-        seen = set()
         related: Dict[Path, List[str]] = {}
-        for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):
-            find = tests_dir.rglob if deep else tests_dir.glob
-            # A file named *_test.py is a test file too (see common.is_test_file).
-            for t in sorted(set(find("test_*.py")) | set(find("*_test.py"))):
-                if t == test_file or t in seen:
+        # The worker can change more source files than the one of the bug, so the tests of each changed module run.
+        changed = [f for f in changed_files(tree) or [] if f.endswith(".py") and not is_test_file(f)
+                   and (tree / f).is_file()]
+        for file in dict.fromkeys([spec["file"], *changed]):
+            for t in related_tests(spec, tree, file, test_file):
+                if t.stat().st_size > MAX_RELATED_BYTES:
+                    # A very large test file can run for a long time. The CI of the repository runs it.
+                    skipped.append(t.relative_to(tree).as_posix())
                     continue
-                seen.add(t)
-                text = t.read_text(encoding="utf-8-sig", errors="replace")
-                if stem and (part in f"_{t.stem}_" or imports_module(text, stem, t.relative_to(tree).parent.parts)):
-                    if t.stat().st_size > MAX_RELATED_BYTES:
-                        # A very large test file can run for a long time. The CI of the repository runs it.
-                        skipped.append(t.relative_to(tree).as_posix())
-                        continue
-                    related.setdefault(t.parent, []).append(t.relative_to(tree).as_posix())
+                files = related.setdefault(t.parent, [])
+                if t.relative_to(tree).as_posix() not in files:
+                    files.append(t.relative_to(tree).as_posix())
+        skipped = list(dict.fromkeys(skipped))
         # Each related test file runs. The parts keep a command line below the limit of the Windows shell.
         # Each folder has commands of its own: pytest stops when two folders hold test files of one name.
         batches = [files[i:i + RELATED_PART] for files in related.values() for i in range(0, len(files), RELATED_PART)]

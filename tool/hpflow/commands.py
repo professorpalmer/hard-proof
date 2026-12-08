@@ -278,13 +278,15 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
             if code != 0:
                 slot.remove(new)
                 raise StepError(f"git checkout-index failed: {detail[-300:]}")
+            # The slot can hold the old snapshot: a marker that says that it holds none makes `settle` fill it again.
+            # It is written before the renames, so a stop between them cannot leave a marker that calls the slot
+            # the new snapshot.
+            slot.mark(ctx.out, None)
             slot.remove(gone)
             if snap.is_dir():
                 snap.rename(gone)
             new.rename(snap)
             slot.remove(gone)
-            # The slot can hold the old snapshot: a marker that says that it holds none makes `settle` fill it again.
-            slot.mark(ctx.out, None)
             slot.settle(ctx.out)
         snapshot = "written"
     report = {"command": "init", "ok": True, "audit": audit, "snapshot": snapshot, "src": str(ctx.src)}

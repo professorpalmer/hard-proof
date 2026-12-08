@@ -651,6 +651,104 @@ class RoundThreeTest(Folder):
             time.sleep(0.05)
 
 
+class RoundFourTest(Folder):
+    def test_the_tests_of_a_second_changed_module_run(self):
+        repo = tree_with(self.base / "wt", "def f():\n    return 1\n")
+        (repo / "pkg" / "other.py").write_text("def g():\n    return 1\n", encoding="utf-8")
+        (repo / "tests").mkdir()
+        # The relation is by name only: the test does not import pkg in a form that the check reads.
+        (repo / "tests" / "test_other.py").write_text(
+            "import importlib\nimport unittest\n\n\nclass T(unittest.TestCase):\n    def test_g(self):\n"
+            "        self.assertEqual(importlib.import_module('pkg.other').g(), 1)\n", encoding="utf-8")
+        (repo / "tests" / "test_new.py").write_text("", encoding="utf-8")
+        git_repo(repo)
+        (repo / "pkg" / "other.py").write_text("def g():\n    return 2\n", encoding="utf-8")
+        info = self.base / "info"
+        info.mkdir()
+        (info / "spec.json").write_text(json.dumps({
+            "file": "pkg/__init__.py", "test_file": "tests/test_new.py", "python": sys.executable,
+            "test_cmd": "{python} -m unittest {tests}", "bugs": []}))
+        got = fixcheck.check(info, repo)
+        self.assertEqual(got["verdict"], "reject", got)
+        self.assertTrue(any("tests of the repository fail" in p for p in got["problems"]), got)
+
+    def test_a_write_that_puts_the_size_and_time_back_is_undone(self):
+        if WINDOWS:
+            self.skipTest("the inode change time is POSIX only")
+        f = self.out / "src" / "pkg" / "__init__.py"
+        with slot.held(self.out) as here:
+            st = (here / "pkg" / "__init__.py").stat()
+            (here / "pkg" / "__init__.py").write_text("X = 'snapshoX'\n", encoding="utf-8")
+            os.utime(here / "pkg" / "__init__.py", ns=(st.st_atime_ns, st.st_mtime_ns))
+        with slot.held(self.out) as here:
+            self.assertEqual(self.text(here), "X = 'snapshot'\n")
+        self.assertEqual(f.read_text(encoding="utf-8"), "X = 'snapshot'\n")
+
+    def test_a_stop_of_init_after_the_renames_leaves_no_clean_marker(self):
+        repo = tree_with(self.base / "repo", "X = 1\n")
+        git_repo(repo)
+        ctx = commands.Context(self.base / "out2", None)
+        commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
+        (repo / "pkg" / "__init__.py").write_text("X = 2\n", encoding="utf-8")
+        git_repo(repo)
+        ctx.redo = True
+        # The stop comes at the third remove of init: the one after the two renames.
+        calls = []
+        real = slot.remove
+
+        def remove(path):
+            calls.append(path)
+            if len(calls) == 3:
+                raise RuntimeError("stopped")
+            real(path)
+        with mock.patch.object(slot, "remove", side_effect=remove):
+            with self.assertRaises(RuntimeError):
+                commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
+        with slot.held(ctx.out) as here:
+            self.assertEqual(self.text(here), "X = 2\n")
+
+    def test_a_killed_init_of_hpflow_0_7_is_written_again_from_the_commit(self):
+        repo = tree_with(self.base / "repo", "X = 'commit'\n")
+        commit = git_repo(repo)
+        (self.out / "audit.json").write_text(json.dumps({"repo": str(repo), "commit": commit, "paths": ["pkg"]}))
+        (self.out / "src.incomplete").write_text("")
+        (self.out / "src" / "pkg" / "__init__.py").write_text("X = 'part", encoding="utf-8")
+        snap = slot.snapshot(self.out)
+        self.assertEqual(self.text(snap), "X = 'commit'\n")
+        with slot.held(self.out) as here:
+            self.assertEqual(self.text(here), "X = 'commit'\n")
+
+    def test_a_repro_that_closes_its_files_still_ends_with_its_runner(self):
+        if WINDOWS:
+            self.skipTest("the watch of the child is POSIX only")
+        pid_file = self.base / "pid"
+        repro = self.base / "r.py"
+        repro.write_text("import os, time\n\n\ndef run():\n    os.closerange(3, 4096)\n"
+                         "    open(%r, 'w').write(str(os.getpid()))\n    time.sleep(60)\n" % str(pid_file),
+                         encoding="utf-8")
+        p = child("""
+            import sys
+            from pathlib import Path
+            from hpflow.common import run_snippet
+            run_snippet(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.executable, timeout=120)
+        """, str(self.other), str(repro), str(self.base / "home"))
+        deadline = time.time() + 30
+        while not pid_file.exists() or not pid_file.read_text():
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.05)
+        pid = int(pid_file.read_text())
+        p.kill()
+        p.communicate(timeout=30)
+        deadline = time.time() + 10
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            self.assertLess(time.time(), deadline, "the repro still runs after its runner was killed")
+            time.sleep(0.05)
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''
