@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Optional
 
 TOOL = Path(__file__).resolve().parent.parent
 if str(TOOL) not in sys.path:
@@ -416,6 +417,130 @@ class TestsBesideTheModule(unittest.TestCase):
 
     def test_a_failing_test_of_another_module_beside_it_is_not_run(self):
         result = self.check_beside("test_other.py", self.failing("other"))
+        self.assertEqual(result["verdict"], "accept", result)
+
+
+# As pytest without __init__.py: two test files of one name in one command stop the run.
+ONE_NAME_RUNNER = ("import sys, unittest\nfrom pathlib import Path\n"
+                   "names = [Path(a).name for a in sys.argv[1:]]\n"
+                   "if len(names) != len(set(names)):\n    print('import file mismatch')\n    sys.exit(2)\n"
+                   "sys.path.insert(0, '.')\n"
+                   "prog = unittest.main(module=None, argv=['run'] + sys.argv[1:], exit=False)\n"
+                   "sys.exit(0 if prog.result.wasSuccessful() else 1)\n")
+GOOD_MOD_TEST = ("import unittest\nimport mod\n\n\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n        self.assertEqual(mod.X, 1)\n")
+BAD_MOD_TEST = ("import unittest\nimport mod\n\n\nclass T(unittest.TestCase):\n"
+                "    def test_x(self):\n        self.assertEqual(mod.X, 2)\n")
+
+
+def flat_check(files: dict) -> dict:
+    """The check of a fix of the root module mod.py, with the related tests in `files`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tree, info = Path(tmp) / "tree", Path(tmp) / "info"
+        info.mkdir()
+        files = dict(files, **{"mod.py": "X = 1\n", "tests/test_new.py": PASSING, "run_tests.py": ONE_NAME_RUNNER})
+        for name, text in files.items():
+            (tree / name).parent.mkdir(parents=True, exist_ok=True)
+            (tree / name).write_text(text)
+        (info / "spec.json").write_text(json.dumps({"file": "mod.py", "test_file": "tests/test_new.py",
+                                                    "python": sys.executable, "bugs": [],
+                                                    "test_cmd": "{python} run_tests.py {tests}"}))
+        return fixcheck.check(info, tree)
+
+
+class SubfoldersOfOneTestsFolder(unittest.TestCase):
+    """Test files of one name in two subfolders of one tests folder run in separate commands."""
+
+    def test_two_test_files_of_one_name_in_two_subfolders_accept_a_good_fix(self):
+        result = flat_check({"tests/unit/test_mod.py": GOOD_MOD_TEST, "tests/integration/test_mod.py": GOOD_MOD_TEST})
+        self.assertEqual(result["verdict"], "accept", result)
+
+    def test_a_failing_test_in_one_subfolder_still_rejects_the_fix(self):
+        result = flat_check({"tests/unit/test_mod.py": GOOD_MOD_TEST, "tests/integration/test_mod.py": BAD_MOD_TEST})
+        self.assertEqual(result["verdict"], "reject", result)
+        self.assertIn("tests of the repository fail", "\n".join(result["problems"]))
+        self.assertNotIn("import file mismatch", "\n".join(result["problems"]))
+
+
+class ARootTestFolder(unittest.TestCase):
+    """A repository can keep its tests in a root `test` folder."""
+
+    def test_a_failing_test_in_a_root_test_folder_rejects_the_fix(self):
+        result = flat_check({"test/test_mod.py": BAD_MOD_TEST})
+        self.assertEqual(result["verdict"], "reject", result)
+        self.assertIn("tests of the repository fail", "\n".join(result["problems"]))
+
+    def test_a_failing_test_in_a_root_testing_folder_rejects_the_fix(self):
+        result = flat_check({"testing/test_api.py": BAD_MOD_TEST})
+        self.assertEqual(result["verdict"], "reject", result)
+
+    def test_a_failing_test_of_another_module_in_a_root_test_folder_is_not_run(self):
+        bad = BAD_MOD_TEST.replace("import mod", "import other as mod")
+        result = flat_check({"test/test_other.py": bad, "other.py": "X = 1\n"})
+        self.assertEqual(result["verdict"], "accept", result)
+
+
+class AnAuditPathBelowTests(unittest.TestCase):
+    """With an audit path below tests (tests/data), the repros see only that part of tests."""
+
+    SCOPE = ["mod.py", "tests/data/**", "tests/**"]
+
+    def check_data(self, extra: dict, paths: Optional[list] = None, tests_audited: bool = False) -> dict:
+        """The check of unchanged code plus the files `extra`. A spec.json of an older hpflow has no `paths`."""
+        tests_audited = tests_audited or "tests" in (paths or [])
+        from hpflow.common import run_snippet
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src, tree, info = root / "audit" / "src", root / "tree", root / "info"
+            info.mkdir()
+            files = {"mod.py": "X = 1\n", "tests/data/a.txt": "a\n", "tests/other.txt": "other\n"}
+            for name, text in files.items():
+                for base in (src, tree):
+                    # tests/other.txt is in the snapshot only when the whole tests folder is an audit path.
+                    if base == tree or name != "tests/other.txt" or tests_audited:
+                        (base / name).parent.mkdir(parents=True, exist_ok=True)
+                        (base / name).write_text(text)
+            (tree / "tests" / "test_new.py").write_text(PASSING)
+            for args in (["init", "-q"], ["add", "-A"],
+                         ["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "c"]):
+                subprocess.run(["git", *args], cwd=tree, check=True, capture_output=True)
+            for name, text in extra.items():
+                (tree / name).write_text(text)
+            (info / "r.py").write_text("import os\n\n\ndef run():\n    return repr((sorted(os.listdir('tests/data')), "
+                                       "os.path.exists('tests/other.txt')))\n")
+            before = run_snippet(src, info / "r.py", root / "audit" / "home", sys.executable)["result"]
+            spec = {"file": "mod.py", "test_file": "tests/test_new.py", "python": sys.executable,
+                    "bugs": [{"id": "b1", "repros": [{"file": "r.py", "result_now": before}]}],
+                    "test_cmd": "{python} -m unittest {tests}", "src": str(src), "scope": self.SCOPE}
+            if paths is not None:
+                spec["paths"] = paths
+            (info / "spec.json").write_text(json.dumps(spec))
+            return fixcheck.check(info, tree)
+
+    def test_a_file_of_the_commit_in_tests_outside_the_audit_path_is_not_seen(self):
+        result = self.check_data({})
+        self.assertEqual(result["verdict"], "reject", result)
+        self.assertIn("still gives the old result", "\n".join(result["problems"]))
+
+    def test_with_the_audit_paths_in_the_spec_a_file_outside_them_is_not_seen(self):
+        result = self.check_data({}, ["mod.py", "tests/data"])
+        self.assertEqual(result["verdict"], "reject", result)
+        self.assertIn("still gives the old result", "\n".join(result["problems"]))
+
+    def test_an_audited_tests_folder_with_an_audit_path_below_it_is_seen_whole(self):
+        result = self.check_data({}, ["mod.py", "tests", "tests/data"])
+        self.assertEqual(result["verdict"], "reject", result)
+        self.assertIn("still gives the old result", "\n".join(result["problems"]))
+
+    def test_an_older_spec_with_an_audited_tests_folder_sees_it_whole(self):
+        # `--paths mod.py tests tests/data` gives the same scope as `--paths mod.py tests/data`, but its snapshot
+        # holds all of tests.
+        result = self.check_data({}, None, tests_audited=True)
+        self.assertEqual(result["verdict"], "reject", result)
+        self.assertIn("still gives the old result", "\n".join(result["problems"]))
+
+    def test_a_new_file_in_the_audit_path_below_tests_is_seen(self):
+        result = self.check_data({"tests/data/b.txt": "b\n"}, ["mod.py", "tests/data"])
         self.assertEqual(result["verdict"], "accept", result)
 
 

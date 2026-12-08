@@ -2584,7 +2584,11 @@ class GateRewrittenReproTest(unittest.TestCase):
         self.assertEqual(self.gate(rewrite=False)[:2], ("fail", "open"))
 
     def test_a_bug_of_an_older_verify_keeps_the_older_rule(self):
-        self.assertEqual(self.gate(rewrite=True, keys=False)[:2], ("pass", "closed"))
+        # The older rule takes the repro, but it raises on the unchanged snapshot too, so it shows no fix
+        # (bug 03045931414997163965).
+        verdict, state, reason = self.gate(rewrite=True, keys=False)
+        self.assertEqual((verdict, state), ("fail", "open"))
+        self.assertNotIn("not the one that the verifiers read", reason)
 
     def digest_gate(self, rewrite: bool, fixed: bool) -> tuple:
         """A repro entry with the digest that `verify` stores, and a review that lists no finding for the file."""
@@ -2990,6 +2994,87 @@ class ReproRunnerMarkerTest(unittest.TestCase):
         grade, reason, got = self.grade("def run():\n    while True:\n        pass\n", repro_timeout=2)
         self.assertEqual((grade, reason), (0, "the repro timed out (2 seconds)"))
         self.assertEqual(commands.repro_state(got, "1"), "unknown")
+
+
+class GateRaisedOnSnapshotTest(GateCase):
+    """Bug 03045931414997163965: a repro that raises on the ref and also on the unchanged snapshot closed the bug."""
+
+    def test_an_error_that_the_snapshot_also_raises_leaves_the_bug_open(self):
+        # The stored result was 1, but now the same code raises (as when a file that it read is gone).
+        code = "def f():\n    raise ValueError('gone')\n"
+        (self.out / "src" / "m.py").write_text(code)
+        self.put("confirmed.json", [self.bug("b1", self.snippet)])
+        self.commit({"m.py": code})
+        self.assertEqual(self.gate("HEAD"), ["fail", ["open"]])
+
+    def test_an_error_on_the_ref_only_still_closes_the_bug(self):
+        self.put("confirmed.json", [self.bug("b1", self.snippet)])
+        self.commit({"m.py": "def f():\n    raise ValueError('bad input')\n"})
+        self.assertEqual(self.gate("HEAD"), ["pass", ["closed"]])
+
+    def test_with_no_snapshot_an_error_on_the_ref_still_closes_the_bug(self):
+        shutil.rmtree(self.out / "src")
+        self.put("confirmed.json", [self.bug("b1", self.snippet)])
+        self.commit({"m.py": "def f():\n    raise ValueError('bad input')\n"})
+        self.assertEqual(self.gate("HEAD"), ["pass", ["closed"]])
+
+
+class FixcheckRaisedOnSnapshotTest(unittest.TestCase):
+    """Bug 03045931414997163965 in the sibling path of fixcheck.py: the snapshot check ran only for a returned value."""
+
+    def check(self, code: str, fixed: str) -> list:
+        from hpflow import fixcheck
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src, tree, info = root / "src", root / "worktree", root / "info"
+            for folder, text in ((src, code), (tree, fixed)):
+                (folder / "pkg").mkdir(parents=True)
+                (folder / "pkg" / "__init__.py").write_text(text)
+            (tree / "tests").mkdir()
+            (tree / "tests" / "test_new.py").write_text("import unittest\n\n\nclass T(unittest.TestCase):\n"
+                                                        "    def test_x(self):\n        pass\n")
+            info.mkdir()
+            (info / "r.py").write_text("def run():\n    import pkg\n    return repr(pkg.label())\n")
+            (info / "spec.json").write_text(json.dumps({
+                "file": "pkg/__init__.py", "test_file": "tests/test_new.py", "python": sys.executable,
+                "test_cmd": "{python} -m unittest {tests}", "src": str(src),
+                "bugs": [{"id": "b1", "repros": [{"file": "r.py", "result_now": "1", "result_flags": []}]}]}))
+            return [p for p in fixcheck.check(info, tree)["problems"] if p.startswith("bug b1")]
+
+    def test_an_error_that_the_snapshot_also_raises_is_no_fix(self):
+        code = "def label():\n    raise ValueError('gone')\n"
+        problems = self.check(code, code)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("on a copy of the code under audit", problems[0])
+
+    def test_an_error_on_the_fixed_code_only_is_accepted(self):
+        self.assertEqual(self.check("def label():\n    return 1\n", "def label():\n    raise ValueError('bad')\n"), [])
+
+
+class LongElifChainTest(unittest.TestCase):
+    """Bug 17139985657390672070: functions_of recursed once for each elif of a chain outside a function."""
+
+    def spans(self, source: str) -> list:
+        return [(f["function"], f["start"], f["end"]) for f in commands.functions_of(source)]
+
+    def test_a_long_elif_chain_gives_the_functions(self):
+        chain = "if x == 0:\n    pass\n" + "".join(f"elif x == {i}:\n    pass\n" for i in range(1, 1200))
+        source = "def f():\n    pass\n\n" + chain + "else:\n    def g():\n        pass\n"
+        self.assertEqual(self.spans(source), [("f", 1, 2), ("g", 2405, 2406)])
+
+    def test_nested_blocks_keep_source_order_and_class_names(self):
+        source = ("class C:\n    if a:\n        def m(self):\n            pass\n    else:\n        def m(self):\n"
+                  "            pass\n\n\ntry:\n    def h():\n        pass\nexcept E:\n    def h():\n        pass\n")
+        got = [(f["function"], f["start"], f["nth"], f["of"]) for f in commands.functions_of(source)]
+        self.assertEqual(got, [("C.m", 3, 1, 2), ("C.m", 6, 2, 2), ("h", 11, 1, 2), ("h", 14, 2, 2)])
+
+    def test_definitions_on_one_git_line_keep_source_order(self):
+        # A lone "\r" ends a line for the parse but not for git, so these definitions share one git line.
+        got = [f["function"] for f in commands.functions_of("class C:\r    def m(self): pass\rdef f(): pass\n")]
+        self.assertEqual(got, ["C.m", "f"])
+        source = "if a:\r    def h(): return 1\relse:\r    def h():\n        return 2\n"
+        got = [(f["function"], f["start"], f["end"], f["nth"]) for f in commands.functions_of(source)]
+        self.assertEqual(got, [("h", 1, 1, 1), ("h", 1, 2, 2)])
 
 
 if __name__ == "__main__":

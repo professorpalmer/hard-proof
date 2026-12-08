@@ -380,6 +380,12 @@ BINDING = re.compile(r"got an unexpected keyword argument|got multiple values fo
                      r"|positional-only arguments passed as keyword|is an invalid keyword argument for")
 not_bound = []
 not_imported = []
+# The __str__ of an exception of the code under test can fail, and the exception must still be the result.
+def text_of(e):
+    try:
+        return str(e)
+    except BaseException:
+        return "<str() of the exception failed>"
 # A module of the tree that does not compile, or that fails while its top level runs, stopped the import, so the
 # repro did not reach the code. A syntax error of a text that the code parses has a name such as "<unknown>",
 # not the absolute path of a module, and an error of a call of a function has no `<module>` frame of the tree.
@@ -411,9 +417,9 @@ def call_does_not_fit(tb):
                 and not name.startswith("CALL_INTRINSIC"))
 def in_snippet(frame, event, arg):
     if event == "exception":
-        if (not not_bound and isinstance(arg[1], TypeError) and BINDING.search(str(arg[1]))
+        if (not not_bound and isinstance(arg[1], TypeError) and BINDING.search(text_of(arg[1]))
                 and call_does_not_fit(arg[2])):
-            not_bound.append(str(arg[1])[:300])
+            not_bound.append(text_of(arg[1])[:300])
         # The snippet can catch the error of an import, so it is kept when it reaches a frame of the snippet.
         # The frame of the snippet itself is not a module of the tree.
         if not not_imported:
@@ -438,7 +444,7 @@ try:
     result = ({"ok": True, "result": out if isinstance(out, str) else repr(out)} if has_run
               else {"ok": False, "error": "no run", "message": "the repro file defines no run() function"})
 except BaseException as e:
-    result = {"ok": False, "error": type(e).__name__, "message": str(e)[:300],
+    result = {"ok": False, "error": type(e).__name__, "message": text_of(e)[:300],
               "where": traceback.format_exc().split("\n")[-4:-1]}
     name = failed_import(e, e.__traceback__)
     if name:
@@ -522,7 +528,20 @@ def snapshot_result(result: str, tree: Path, src: Path, expected: Optional[str] 
             parts += [result[last:start], next((targets[j] for j in same if j >= 2 and (j - 2) % 5 == kind), targets[i])]
             last = end
         result = "".join(parts) + result[last:]
+    if result != expected:
+        # repr() puts a text with an apostrophe and no `"` in `"`, so a literal in `'` that now holds the escaped
+        # apostrophe of `src` is written as repr() writes it. The literals are found by the rule of `quoted_kinds`.
+        result = re.sub(r"(?<![^\W_])[bB]?" + LITERAL.pattern, lambda m: m.group()[:m.start("q") - m.start()] + '"%s"'
+                        % m.group("body").replace("\\'", "'") if m.group("q") == "'" and "\\'" in m.group("body")
+                        and '"' not in m.group("body") else m.group(), result, flags=re.S)
     return result if result == expected else plain
+
+
+# A literal from its opening quote to its closing quote. As a quote after a letter or a digit opens no literal, a
+# quote before one closes none ("isn't"). A quote after a space, an opening bracket or one of `=:,` could open a
+# literal too (`path='...'`), so it closes one only before a delimiter. So a stray apostrophe ("the '90s") opens no literal.
+LITERAL = re.compile(r"""(?P<q>['"])(?P<body>(?:(?!(?P=q))[^\\]|\\.)*)"""
+                     r"""(?:(?<![\s(\[{=:,])(?P=q)(?![^\W_])|(?P=q)(?![^\s,.;:!?)\]}>'"]))""", re.S)
 
 
 def quoted_kinds(text: str, spans: List[Tuple[int, int]]) -> List[int]:
@@ -541,7 +560,7 @@ def quoted_kinds(text: str, spans: List[Tuple[int, int]]) -> List[int]:
             elif quote and c == quote:
                 quote = ""
             elif not quote and c in "'\"" and (i == 0 or not text[i - 1].isalnum() or (
-                    text[i - 1] in "bB" and (i == 1 or not text[i - 2].isalnum()))):
+                    text[i - 1] in "bB" and (i == 1 or not text[i - 2].isalnum()))) and LITERAL.match(text, i):
                 quote, opened = c, i
             i += 1
         data = opened > 0 and text[opened - 1] in "bB"

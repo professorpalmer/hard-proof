@@ -684,12 +684,13 @@ runs again. A stored run with a launch error runs again.
   `tests/test_hpfix_<slug>.py`. A script check (`python3 -m hpflow.fixcheck`)
   runs each repro (it must give a new result), the new test file and the
   related tests. The repros run with the home folder of the audit, on a copy
-  that holds only the audit paths of the worktree, as the snapshot holds them. Related
+  that holds only the audit paths of the worktree, as the snapshot holds them.
+  `spec.json` stores the audit paths (`paths`). Related
   tests come from the tests folder of the audit (else `tests`), from a
-  `tests` folder in each package folder above the changed file, and from the
+  `tests`, `test` or `testing` folder in each package folder above the changed file, and from the
   test files that are directly in the folders above the changed file (such as
-  `pkg/test_mod.py`) when they name or import the changed module. Each of these
-  folders runs in its own commands. Exit code 5 (no test ran) from a related
+  `pkg/test_mod.py`) when they name or import the changed module. Each folder
+  that holds related test files, a subfolder also, runs in its own commands. Exit code 5 (no test ran) from a related
   test command is not a failure. A related test file of more than 400 KB is not run, and the
   report names it: such a file can run for a long time, and the CI of the
   repository runs it. A judge reviews the diff with a rubric. A failed check or a
@@ -715,7 +716,9 @@ runs again. A stored run with a launch error runs again.
   that gives a new result also runs on a copy of the snapshot of the audited
   commit, in a folder with the name of the checked tree.
   When it does not give the stored result there, the result changes from run
-  to run, or with the name of the folder, and does not close the bug. The
+  to run, or with the name of the folder, and does not close the bug. A repro
+  that raises an error on the checked commit has the same check: an error of
+  the environment also comes on the snapshot. The
   fix check has the same rule. An audit folder with no snapshot gets a
   second run on the commit of `--ref`, and two results there do not close the bug.
 

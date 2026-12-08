@@ -17,7 +17,7 @@ import tokenize
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import adapters, briefs, outside
 from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree, digest,
@@ -368,25 +368,33 @@ def functions_of(source: str) -> List[Dict[str, Any]]:
                 ats = []
         return max([p[0] for p in ats if p < (d.lineno, d.col_offset)], default=d.lineno)
 
-    def walk(body: List[Any], prefix: str) -> None:
-        for node in body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                start = min([node.lineno] + [at_line(d) for d in node.decorator_list])
-                out.append({"function": prefix + node.name, "start": line(start), "end": line(node.end_lineno or node.lineno)})
-            elif isinstance(node, ast.ClassDef):
-                walk(node.body, prefix + node.name + ".")
-            else:
-                # A block statement (if, try, with, for, while, match) can hold a definition. Its name has no
-                # part from the block: Python binds it in the module or the class, as a definition outside one.
-                for _, value in ast.iter_fields(node):
-                    if isinstance(value, list):
-                        walk([x for x in value if isinstance(x, ast.stmt)], prefix)
-                        for part in value:
-                            # The handlers of a try statement and the cases of a match statement.
-                            if not isinstance(part, ast.stmt) and isinstance(getattr(part, "body", None), list):
-                                walk(part.body, prefix)
+    # A stack, not recursion: each elif is an `if` in the `orelse` of the one before it, so a long chain is deep.
+    # The stack holds iterators, so the visit order stays the source order: the sort below keeps that order for two
+    # definitions on one git line (a lone "\r" ends a line only for the parse), and `nth` depends on it.
+    stack: List[Tuple[Iterator[Any], str]] = [(iter(tree.body), "")]
+    while stack:
+        node = next(stack[-1][0], None)
+        prefix = stack[-1][1]
+        if node is None:
+            stack.pop()
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start = min([node.lineno] + [at_line(d) for d in node.decorator_list])
+            out.append({"function": prefix + node.name, "start": line(start), "end": line(node.end_lineno or node.lineno)})
+        elif isinstance(node, ast.ClassDef):
+            stack.append((iter(node.body), prefix + node.name + "."))
+        else:
+            # A block statement (if, try, with, for, while, match) can hold a definition. Its name has no
+            # part from the block: Python binds it in the module or the class, as a definition outside one.
+            inner: List[Any] = []
+            for _, value in ast.iter_fields(node):
+                if isinstance(value, list):
+                    inner += [x for x in value if isinstance(x, ast.stmt)]
+                    for part in value:
+                        # The handlers of a try statement and the cases of a match statement.
+                        if not isinstance(part, ast.stmt) and isinstance(getattr(part, "body", None), list):
+                            inner += part.body
+            stack.append((iter(inner), prefix))
 
-    walk(tree.body, "")
     out.sort(key=lambda fn: fn["start"])
     count: Dict[str, int] = {}
     for fn in out:
@@ -1798,7 +1806,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         write_json(info / "spec.json", {"file": g["file"], "test_file": g["test_file"], "python": python,
                                         "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit),
                                         "import_root": audit.get("import_root") or "", "tests_dir": tests_dir,
-                                        "src": str(ctx.src)})
+                                        "src": str(ctx.src), "paths": audit["paths"]})
         (info / "check.py").write_text(check_script(info), encoding="utf-8")
         graph = fix_graph(ctx, audit, g, base_commit, info, adapter, template, model, judge_model, rules_text)
         r = ctx.runner.run(graph, tree)
@@ -2100,7 +2108,9 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
                 if got.get("ok") and isinstance(got.get("result"), str):
                     got = dict(got, result=snapshot_result(got["result"], tree, ctx.src, rp["result_now"]))
                 state = repro_state(got, rp["result_now"], rp.get("result_flags"))
-                if state == "new" and got.get("ok"):
+                # A raised error is checked too: an error of the environment also comes on the unchanged snapshot.
+                # With no snapshot, a failed run has no result to compare a second run with.
+                if state == "new" and (got.get("ok") or ctx.src.is_dir()):
                     # A result that changes from run to run is new on each run, also on the audited commit. So the
                     # repro must still give the stored result on the snapshot of the audited commit. A second run on
                     # the new commit does not tell: a fix can put a value of the run, such as a commit id, in the result.

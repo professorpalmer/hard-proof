@@ -564,5 +564,99 @@ class QuotedAndBytesPathTest(unittest.TestCase):
                 self.assertEqual(got, repr(b'File "' + os.fsencode(src_path) + b'", line 1'))
 
 
+class FailedStrOfAnExceptionTest(unittest.TestCase):
+    """Bug 15465643763695692738: an exception whose __str__ fails was reported as "no output"."""
+    MOD = "class Bad(%s):\n    def __str__(self):\n        return self.missing\n\ndef f():\n    raise Bad()\n"
+    SNIPPET = "import mod\n\ndef run():\n    return mod.f()\n"
+
+    def test_the_exception_class_is_the_result(self):
+        # A TypeError passes the tracer of binding errors first, which calls str() too.
+        for base in ("Exception", "TypeError"):
+            got = run_repro(self.MOD % base, self.SNIPPET)
+            self.assertEqual((got.get("ok"), got.get("error")), (False, "Bad"), got)
+            self.assertNotIn("not_bound", got)
+            self.assertEqual(repro_state(got, "'value'"), "new")
+
+    def test_an_exception_with_a_working_str_keeps_its_message(self):
+        got = run_repro("def f():\n    raise ValueError('bad value')\n", self.SNIPPET)
+        self.assertEqual((got.get("error"), got.get("message")), ("ValueError", "bad value"), got)
+
+
+class QuotesOfTheSnapshotPathTest(unittest.TestCase):
+    """Bug 13058284598635763116: a repr that holds a path in `'` keeps its quotes when the snapshot path has an
+    apostrophe, although repr() puts that path in `"`."""
+
+    def test_a_list_repr_gets_the_quotes_of_the_snapshot_path(self):
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            root = Path(tmp).resolve()
+            tree, src = root / "tree", root / "O'Brien" / "src"
+            # An earlier apostrophe, in a word or in a literal in `"`, does not pair with the quote of the path.
+            for make in (lambda p: repr([str(p / "m.py")]), lambda p: repr((str(p / "m.py"), 1)),
+                         lambda p: repr([os.fsencode(str(p / "m.py"))]), lambda p: repr(["it's", str(p / "m.py")]),
+                         lambda p: "can't load " + repr([str(p / "m.py")])):
+                self.assertEqual(common.snapshot_result(make(tree), tree, src, make(src)), make(src), make(tree))
+
+    def test_near_inputs_keep_their_old_result(self):
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            root = Path(tmp).resolve()
+            tree, src = root / "tree", root / "O'Brien" / "src"
+            old = repr([str(tree / "m.py")])
+            # Another stored result, or none, gives the plain mapping.
+            self.assertEqual(common.snapshot_result(old, tree, src, repr([str(src / "n.py")])),
+                             old.replace(str(tree), str(src)))
+            self.assertEqual(common.snapshot_result(old, tree, src), old.replace(str(tree), str(src)))
+            # A path that holds a double quote too stays in `'`.
+            line = repr(['say "hi" %s' % (tree / "m.py")])
+            self.assertEqual(common.snapshot_result(line, tree, src, repr(['say "hi" %s' % (src / "m.py")])),
+                             repr(['say "hi" %s' % (src / "m.py")]))
+
+
+class StrayApostropheTest(unittest.TestCase):
+    """Bug 16887156953548197633: an apostrophe that opens no literal ("the '90s") was read as an opening quote."""
+
+    def spans(self, text: str) -> list:
+        return common.quoted_kinds(text, [(m, m + 4) for m in (text.index("/t/a"), text.rindex("/t/a"))])
+
+    def test_a_stray_apostrophe_opens_no_literal(self):
+        self.assertEqual(self.spans("the '90s log /t/a and ['/t/a']"), [0, 2])
+        self.assertEqual(self.spans("the '90s log /t/a and /t/a"), [0, 0])
+        self.assertEqual(self.spans("rock 'n roll: /t/a and /t/a"), [0, 0])
+        # An apostrophe in a word closes no literal.
+        self.assertEqual(self.spans("the '90s log /t/a isn't /t/a"), [0, 0])
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            root = Path(tmp).resolve()
+            tree, src = root / "tree", root / "my\xa0audit" / "src"
+            for line in ("the '90s log %s and %r", "the '90s log %s isn't %r", "the '90s log %s of Bob's %r",
+                         "the '90s log %s path=%r", "the '90s log %s Cfg(path=%r)", "the '90s log %s file:%r"):
+                old, new = line % (tree / "m.py", [str(tree / "m.py")]), line % (src / "m.py", [str(src / "m.py")])
+                self.assertEqual(common.snapshot_result(old, tree, src, new), new, line)
+                # The repr of the text itself, as in the repr of a dataclass.
+                old, new = line % (tree / "m.py", str(tree / "m.py")), line % (src / "m.py", str(src / "m.py"))
+                self.assertEqual(common.snapshot_result(old, tree, src, new), new, line)
+
+    def test_real_literals_keep_their_kind(self):
+        self.assertEqual(self.spans("cannot open '/t/a' or '/t/a'."), [2, 2])
+        self.assertEqual(self.spans("['x', '/t/a', b'/t/a']"), [2, 4])
+        self.assertEqual(self.spans("{'k': \"it's /t/a\", 'v': \"/t/a\"}"), [1, 0])
+        # A literal that ends in a letter or a slash closes before any text that is not a word.
+        for after in ("=1", "->x", "/x", "(1)", "|x"):
+            self.assertEqual(self.spans("'/t/a'%s '/t/a/'%s" % (after, after)), [2, 2], after)
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            root = Path(tmp).resolve()
+            tree, src = root / "tree", root / "my\xa0audit" / "src"
+            for after in ("=1", "->x", "/x", "(1)", "|x"):
+                for name in ("m.py", ""):
+                    old = repr(str(tree / name) + ("/" if not name else "")) + after
+                    new = repr(str(src / name) + ("/" if not name else "")) + after
+                    self.assertEqual(common.snapshot_result(old, tree, src, new), new, old)
+        # The mapping of a message with a stray apostrophe stays the raw path, as before.
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            root = Path(tmp).resolve()
+            tree, src = root / "tree", root / "my\xa0audit" / "src"
+            line = "rock 'n roll: %s"
+            self.assertEqual(common.snapshot_result(line % (tree / "m.py"), tree, src, line % (src / "m.py")),
+                             line % (src / "m.py"))
+
+
 if __name__ == "__main__":
     unittest.main()

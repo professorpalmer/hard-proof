@@ -118,12 +118,18 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
     home = Path(spec["src"]).parent / "home" if spec.get("src") else info / "home"
     # The snapshot holds only the audit paths, as the gate tree does. So the repros run on those paths of the
     # worktree, with its changed and new files: a file of the commit outside them must not give a new result on
-    # unchanged code. The audit paths are the scope less the paths that the snapshot does not hold (`tests/**`).
-    # A spec.json with no scope has the top folders of the snapshot. The copy has the name of the worktree.
+    # unchanged code. A spec.json of an older hpflow has no `paths`: there the audit paths are the scope less the
+    # paths that the snapshot does not hold (`tests/**`), and less a folder whose snapshot holds only the entries
+    # below it (`tests` for `tests/data`), as the scope adds `tests/**` to each audit. A spec.json with no scope has
+    # the top folders of the snapshot. The copy has the name of the worktree.
     where = tree
     if spec.get("src") and Path(spec["src"]).is_dir():
         src = Path(spec["src"])
-        paths = [e[:-3] if e.endswith("/**") else e for e in spec.get("scope") or []] or [p.name for p in src.iterdir()]
+        paths = [e[:-3] if e.endswith("/**") else e for e in spec.get("scope") or []]
+        paths = [p for p in paths if not any(q.startswith(p + "/") for q in paths) or any(
+            not any(f"{f.relative_to(src).as_posix()}/".startswith(q + "/") for q in paths if q.startswith(p + "/"))
+            for f in (src / p).rglob("*") if f.is_file())]
+        paths = spec.get("paths") or paths or [p.name for p in src.iterdir()]
         holder = tempfile.TemporaryDirectory(prefix="hpflow-fixcheck-")
         where = Path(holder.name) / tree.name
         where.mkdir()
@@ -147,7 +153,8 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                                     "spec.json has no snapshot path (src) to compare it with")
                     continue
             state = repro_state(got, r["result_now"], r.get("result_flags"))
-            if state == "new" and got.get("ok") and spec.get("src") and Path(spec["src"]).is_dir():
+            # A raised error is checked too: an error of the environment also comes on the unchanged snapshot.
+            if state == "new" and spec.get("src") and Path(spec["src"]).is_dir():
                 # As in the release gate: the snapshot must still give the stored result from a copy named as this
                 # worktree, as a result can hold a part of the path (the name of the root folder) that is not mapped.
                 with tempfile.TemporaryDirectory(prefix="hpflow-fixcheck-") as tmp:
@@ -186,17 +193,18 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
         # The stem must be a whole `_`-delimited part of the test name. An underscore at an end of the stem is
         # already a delimiter, so `_utils` still matches `test_utils`.
         part = ("" if stem.startswith("_") else "_") + stem + ("" if stem.endswith("_") else "_")
-        # A package can hold its own tests folder (`pkg/tests`), so the `tests` folder in each folder above the
-        # changed file is searched too. The root has no such folder of its own: its tests folder is `tests_dir`.
+        # A package can hold its own tests folder (`pkg/tests`), so the test folders (`tests`, `test`, `testing`, as
+        # in common.is_test_file) in each folder above the changed file are searched too. The root has no `tests`
+        # folder of its own: its tests folder is `tests_dir`.
         dirs = [(tree / (spec.get("tests_dir") or "tests"), True)]
-        dirs += [(tree / d / "tests", True) for d in Path(spec["file"]).parents if d != Path(".")]
+        dirs += [(tree / d / name, True) for d in Path(spec["file"]).parents for name in ("tests", "test", "testing")
+                 if d != Path(".") or name != "tests"]
         # A test can sit beside its module (`pkg/test_mod.py`), so each folder above the changed file is searched
         # too. Not its subfolders: they are searched as tests folders, or they hold other modules.
         dirs += [(tree / d, False) for d in Path(spec["file"]).parents]
         seen = set()
-        batches = []
+        related: Dict[Path, List[str]] = {}
         for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):
-            related = []
             find = tests_dir.rglob if deep else tests_dir.glob
             # A file named *_test.py is a test file too (see common.is_test_file).
             for t in sorted(set(find("test_*.py")) | set(find("*_test.py"))):
@@ -208,10 +216,10 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                         # A very large test file can run for a long time. The CI of the repository runs it.
                         skipped.append(t.relative_to(tree).as_posix())
                         continue
-                    related.append(t.relative_to(tree).as_posix())
-            # Each related test file runs. The parts keep a command line below the limit of the Windows shell.
-            # Each folder has commands of its own: pytest stops when two folders hold test files of one name.
-            batches += [related[i:i + RELATED_PART] for i in range(0, len(related), RELATED_PART)]
+                    related.setdefault(t.parent, []).append(t.relative_to(tree).as_posix())
+        # Each related test file runs. The parts keep a command line below the limit of the Windows shell.
+        # Each folder has commands of its own: pytest stops when two folders hold test files of one name.
+        batches = [files[i:i + RELATED_PART] for files in related.values() for i in range(0, len(files), RELATED_PART)]
         for batch in batches:
             p = run_tests(spec, tree, batch, 1500)
             # Exit code 5: no test ran, as for a helper file with a test name. That is no failure.
