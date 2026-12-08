@@ -3114,6 +3114,26 @@ class TestFileInBaseTest(unittest.TestCase):
         spec, record, _ = self.names(["pkg/mod.py"], MarkRunner())
         self.assertEqual((spec, record), ("tests/test_hpfix_pkg_mod.py", "tests/test_hpfix_pkg_mod.py"))
 
+    def names_of(self, files: list, only=None) -> dict:
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), files)
+            run_fix(out, MarkRunner(), only)
+            specs = [json.loads(p.read_text()) for p in sorted((out / "fixinfo").glob("*/spec.json"))]
+            return {spec["file"]: spec["test_file"] for spec in specs}
+
+    def test_a_name_with_a_number_is_not_the_plain_name_of_another_file(self):
+        # Bug 15763901203608148399: pkg/mod.py with the number 2 and pkg/mod_2.py got one test file name.
+        files = ["pkg/mod.py", "pkg/mod_2.py", "tests/test_hpfix_pkg_mod.py"]
+        self.assertEqual(self.names_of(files), {"pkg/mod.py": "tests/test_hpfix_pkg_mod_3.py",
+                                                  "pkg/mod_2.py": "tests/test_hpfix_pkg_mod_2.py"})
+        # A file that `--only` leaves out keeps its plain name free for a later call.
+        self.assertEqual(self.names_of(files, ["A"]), {"pkg/mod.py": "tests/test_hpfix_pkg_mod_3.py"})
+
+    def test_two_files_whose_plain_names_the_base_holds_get_two_names(self):
+        files = ["pkg/mod.py", "pkg/mod_2.py", "tests/test_hpfix_pkg_mod.py", "tests/test_hpfix_pkg_mod_2.py"]
+        self.assertEqual(self.names_of(files), {"pkg/mod.py": "tests/test_hpfix_pkg_mod_3.py",
+                                                  "pkg/mod_2.py": "tests/test_hpfix_pkg_mod_2_2.py"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1730,16 +1730,25 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
     groups: Dict[str, Dict[str, Any]] = {}
     # The new test file goes into the tests folder of the audit paths (for example `tool/tests`), else `tests`.
     tests_dir = next((p for p in audit["paths"] if Path(p).name == "tests"), "tests")
+
+    def test_file_of(file: str) -> str:
+        s = slug_of(file, unique=len(plain[slug_of(file)]) > 1)
+        return f"{tests_dir}/test_hpfix_{s.replace('-', '_')}.py"
+
     for b in bugs:
-        s = slug_of(b["file"], unique=len(plain[slug_of(b["file"])]) > 1)
-        g = groups.setdefault(b["file"], {"slug": s, "file": b["file"],
-                                          "test_file": f"{tests_dir}/test_hpfix_{s.replace('-', '_')}.py", "bugs": []})
+        g = groups.setdefault(b["file"], {"slug": slug_of(b["file"], unique=len(plain[slug_of(b["file"])]) > 1),
+                                          "file": b["file"], "test_file": test_file_of(b["file"]), "bugs": []})
         g["bugs"].append(b)
+    # The plain name of each file with a confirmed bug, also of one that `--only` leaves out: a name with a number
+    # can be the plain name of another file (pkg/mod.py with the number 2, and pkg/mod_2.py).
+    taken = {test_file_of(f) for files in plain.values() for f in files}
     for g in groups.values():
         # A committed earlier fix of the file holds the plain name: the new tests must go into a new file.
-        stem, n = g["test_file"][:-3], 2
-        while git(repo, "cat-file", "-e", f"{base_commit}:{g['test_file']}")[0] == 0:
-            g["test_file"], n = f"{stem}_{n}.py", n + 1
+        name, n = g["test_file"], 2
+        while git(repo, "cat-file", "-e", f"{base_commit}:{name}")[0] == 0 or (name != g["test_file"] and name in taken):
+            name, n = f"{g['test_file'][:-3]}_{n}.py", n + 1
+        taken.add(name)
+        g["test_file"] = name
     findings = all_findings(ctx)
 
     def one(g: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[bool]]:
