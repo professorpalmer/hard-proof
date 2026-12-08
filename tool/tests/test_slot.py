@@ -11,11 +11,13 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 TOOL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOL))
 
-from hpflow import commands, fixcheck, slot  # noqa: E402
+from hpflow import adapters, commands, common, fixcheck, slot  # noqa: E402
 from hpflow.common import UsageError, WINDOWS, run_snippet  # noqa: E402
 
 
@@ -153,7 +155,7 @@ class RecoveryTest(Folder):
         slot.remove(self.out / "src")
         with slot.held(self.out, self.other) as here:
             self.assertEqual(self.text(here), "X = 'other'\n")
-        self.assertFalse((self.out / "src").exists())
+        self.assertEqual(list((self.out / "src").iterdir()), [])
         self.assertFalse((self.out / "snapshot").exists())
         with self.assertRaises(UsageError):
             with slot.held(self.out):
@@ -238,6 +240,186 @@ class LockTest(Folder):
             self.assertEqual(start[3:], ["X", "=", start[1]])
         self.assertEqual(len(lines), 6)
         self.assertEqual(self.text(self.out / "src"), "X = 'snapshot'\n")
+
+
+def git_repo(folder: Path) -> str:
+    """Commit the folder `folder` as a new repository. The commit id."""
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "c"]):
+        subprocess.run(["git", *cmd], cwd=folder, env=env, check=True)
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, capture_output=True, text=True).stdout.strip()
+
+
+ROOT = not WINDOWS and os.geteuid() == 0
+
+
+class LinkTest(Folder):
+    """A symbolic link is copied as a link, as a git checkout writes it, also when its target is missing."""
+
+    def setUp(self):
+        super().setUp()
+        if WINDOWS:
+            self.skipTest("symbolic links need a privilege on Windows")
+        for tree in (self.out / "src", self.other):
+            (tree / "pkg" / "sub").mkdir()
+            os.symlink("../../outside", tree / "pkg" / "sub" / "dangling")
+            os.symlink("__init__.py", tree / "pkg" / "alias.py")
+
+    def links(self, folder: Path) -> list:
+        return [os.readlink(folder / "pkg" / "sub" / "dangling"), os.readlink(folder / "pkg" / "alias.py")]
+
+    def test_an_old_slot_with_a_dangling_link_gets_its_snapshot(self):
+        for platform in ("linux", sys.platform):
+            with self.subTest(platform=platform), mock.patch.object(common.sys, "platform", platform):
+                slot.remove(self.out / "snapshot")
+                slot.remove(self.out / slot.STATE)
+                snap = slot.snapshot(self.out)
+                self.assertEqual(self.links(snap), ["../../outside", "__init__.py"])
+
+    def test_nested_and_linked_paths_keep_their_links(self):
+        for platform in ("linux", sys.platform):
+            with self.subTest(platform=platform), mock.patch.object(common.sys, "platform", platform):
+                with slot.held(self.out, self.other, ["pkg/sub", "pkg/alias.py", "pkg", "pkg/sub"]) as here:
+                    self.assertEqual(self.links(here), ["../../outside", "__init__.py"])
+                    self.assertEqual(self.text(here), "X = 'other'\n")
+                self.assertEqual(self.links(self.out / "src"), ["../../outside", "__init__.py"])
+
+    def test_the_path_dot_is_the_whole_tree(self):
+        with slot.held(self.out, self.other, ["."]) as here:
+            self.assertEqual(self.links(here), ["../../outside", "__init__.py"])
+
+
+class InPlaceTest(Folder):
+    """The slot folder itself stays: a sandbox can let a worker write in a folder but not remove it."""
+
+    def test_a_run_on_another_tree_keeps_the_slot_folder(self):
+        slot.prepare(self.out)
+        before = os.stat(self.out / "src").st_ino
+        with slot.held(self.out, self.other) as here:
+            self.assertEqual(os.stat(here).st_ino, before)
+        self.assertEqual(os.stat(self.out / "src").st_ino, before)
+        self.assertEqual(self.text(self.out / "src"), "X = 'snapshot'\n")
+
+    def test_prepare_makes_the_folders_that_a_worker_writes(self):
+        slot.remove(self.out / "src")
+        slot.prepare(self.out)
+        self.assertTrue((self.out / "src").is_dir())
+        self.assertTrue((self.out / slot.STATE).is_dir())
+
+    def test_a_folder_with_no_permissions_in_the_slot_is_removed(self):
+        if WINDOWS or ROOT:
+            self.skipTest("POSIX permissions of a user that is not root")
+        with slot.held(self.out, self.other) as here:
+            for mode in (0o000, 0o300, 0o100):
+                locked = here / f"locked{mode:o}"
+                (locked / "deep").mkdir(parents=True)
+                (locked / "deep" / "f").write_text("", encoding="utf-8")
+                os.chmod(locked / "deep", mode)
+                os.chmod(locked, mode)
+        self.assertEqual(sorted(p.name for p in (self.out / "src").iterdir()), ["pkg"])
+
+    def test_a_slot_with_no_permissions_is_filled_again(self):
+        if WINDOWS or ROOT:
+            self.skipTest("POSIX permissions of a user that is not root")
+        with slot.held(self.out, self.other) as here:
+            os.chmod(here, 0o000)
+        self.assertEqual(self.text(self.out / "src"), "X = 'snapshot'\n")
+
+
+class LostSnapshotTest(Folder):
+    def test_the_first_read_writes_a_lost_snapshot_again(self):
+        # `gate` reads `ctx.src` before a hold of the slot, to know if the audit folder has a snapshot.
+        repo = tree_with(self.base / "repo", "X = 'commit'\n")
+        commit = git_repo(repo)
+        (self.out / "audit.json").write_text(json.dumps({"repo": str(repo), "commit": commit, "paths": ["pkg"]}))
+        slot.prepare(self.out)
+        slot.remove(self.out / "snapshot")
+        slot.remove(self.out / "src")
+        self.assertTrue(slot.snapshot(self.out).is_dir())
+        self.assertEqual(self.text(self.out / "snapshot"), "X = 'commit'\n")
+
+    def test_a_lock_of_an_interrupted_git_does_not_stop_the_next_write(self):
+        repo = tree_with(self.base / "repo", "X = 'commit'\n")
+        commit = git_repo(repo)
+        index = self.base / "x.index"
+        Path(f"{index}.lock").write_text("", encoding="utf-8")
+        dest = self.base / "dest"
+        dest.mkdir()
+        code, detail = common.write_commit(repo, commit, ["pkg"], dest, index)
+        self.assertEqual(code, 0, detail)
+        self.assertEqual(self.text(dest), "X = 'commit'\n")
+
+
+class SandboxTest(unittest.TestCase):
+    def test_a_codex_fix_worker_can_write_the_slot(self):
+        roots = [Path("/a/out/src"), Path("/a/out/slot")]
+        worker = adapters.payload("codex", writable=roots)["extra_args"]
+        self.assertIn("sandbox_workspace_write.writable_roots=" + json.dumps([str(r) for r in roots]), worker)
+        judge = adapters.payload("codex", judge=True, writable=roots)["extra_args"]
+        self.assertFalse(any("writable_roots" in a for a in judge))
+
+    def test_the_fix_graph_gives_the_slot_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            ctx = SimpleNamespace(lean=True, effort=adapters.DEFAULT_EFFORT, src=out / "snapshot", out=out)
+            audit = {"python": "python", "test_cmd": "{python} -m pytest {tests}", "repo": str(out), "paths": ["src"]}
+            g = {"bugs": [], "slug": "s", "file": "src/a.py", "test_file": "tests/test_a.py"}
+            graph = commands.fix_graph(ctx, audit, g, "base", out / "info", "codex", None, "m", "j", "r")
+            build = graph["nodes"][0]["payload"]["extra_args"]
+            self.assertIn("sandbox_workspace_write.writable_roots="
+                          + json.dumps([str(out / "src"), str(out / "slot")]), build)
+
+    def test_a_check_that_cannot_write_the_audit_folder_gives_a_verdict(self):
+        if WINDOWS or ROOT:
+            self.skipTest("POSIX permissions of a user that is not root")
+        with tempfile.TemporaryDirectory(prefix="hpflow-slot-") as tmp:
+            base = Path(tmp).resolve()
+            out = base / "audit"
+            tree_with(out / "src", "def f():\n    return 1\n")
+            tree = tree_with(base / "wt", "def f():\n    return 2\n")
+            (tree / "tests").mkdir()
+            (tree / "tests" / "test_new.py").write_text("")
+            info = base / "info"
+            info.mkdir()
+            (info / "r.py").write_text("def run():\n    import pkg\n    return repr(pkg.f())\n")
+            (info / "spec.json").write_text(json.dumps({
+                "file": "pkg/__init__.py", "test_file": "tests/test_new.py", "python": sys.executable,
+                "test_cmd": "{python} -m unittest {tests}", "src": str(out / "src"),
+                "bugs": [{"id": "b1", "repros": [{"file": "r.py", "result_now": "1", "result_flags": []}]}]}))
+            os.chmod(out, 0o500)
+            try:
+                got = fixcheck.check(info, tree)
+            finally:
+                os.chmod(out, 0o700)
+            self.assertEqual(got["verdict"], "reject")
+            self.assertTrue(any(p.startswith("bug b1") and "cannot run in the slot" in p for p in got["problems"]),
+                            got["problems"])
+
+
+class RelativeImportTest(unittest.TestCase):
+    def test_a_relative_import_of_the_package_is_related(self):
+        self.assertTrue(fixcheck.imports_module("from .. import add\n", "pkg", ("pkg", "tests")))
+        self.assertTrue(fixcheck.imports_module("from ..pkg import add\n", "pkg", ("tests",)))
+        self.assertTrue(fixcheck.imports_module("from . import mod\n", "mod", ("pkg",)))
+        self.assertFalse(fixcheck.imports_module("from .. import add\n", "other", ("pkg", "tests")))
+        # More dots than folders: Python cannot run it, so it is not related.
+        self.assertFalse(fixcheck.imports_module("from ... import add\n", "pkg", ("pkg",)))
+
+
+class BaseRunTest(Folder):
+    def test_a_base_run_that_did_not_reach_the_code_is_no_proof(self):
+        slot.prepare(self.out)
+        ctx = SimpleNamespace(out=self.out, home=self.base / "home")
+        row = {"grade": 2, "result": "'TypeError'"}
+        base_run = {"ok": True, "result": "'TypeError'", "not_bound": ["f() got an unexpected keyword argument 'x'"]}
+        with mock.patch.object(commands, "repro_grade", return_value=dict(row)), \
+                mock.patch.object(commands, "run_snippet", return_value=base_run):
+            got = commands.change_grade(ctx, self.other, self.base / "r.py", "regression", sys.executable, 10, "")
+        self.assertEqual(got["grade"], 2)
+        with mock.patch.object(commands, "repro_grade", return_value=dict(row)), \
+                mock.patch.object(commands, "run_snippet", return_value=dict(base_run, not_bound=[])):
+            got = commands.change_grade(ctx, self.other, self.base / "r.py", "regression", sys.executable, 10, "")
+        self.assertEqual(got["grade"], 0)
 
 
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,

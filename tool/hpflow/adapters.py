@@ -140,9 +140,15 @@ def check(adapter: str, agent_cmd: Optional[str]) -> None:
 
 def payload(adapter: str, judge: bool = False, shell: bool = True, lean: bool = True,
             commands: Sequence[str] = SHELL_COMMANDS, effort: str = DEFAULT_EFFORT,
-            agent_cmd: Optional[str] = None, reviewer: bool = False) -> Dict[str, Any]:
-    """The payload of one worker or judge node. `reviewer`: the worker of the review step."""
+            agent_cmd: Optional[str] = None, reviewer: bool = False, writable: Sequence[Path] = ()) -> Dict[str, Any]:
+    """The payload of one worker or judge node. `reviewer`: the worker of the review step.
+
+    `writable`: folders outside its worktree that a worker must write, for the sandbox of Codex. A judge stays
+    read-only."""
     out = PAYLOADS[adapter](judge, shell, lean, commands, reviewer)
+    if adapter == "codex" and writable and not judge:
+        # A TOML array: a JSON string is a TOML string.
+        out["extra_args"] += ["-c", "sandbox_workspace_write.writable_roots=" + json.dumps([str(w) for w in writable])]
     if adapter == COMMAND:
         out["command"] = agent_cmd
     else:

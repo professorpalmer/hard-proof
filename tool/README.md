@@ -748,12 +748,23 @@ The audit folder holds these entries:
 
 - `snapshot/`: the snapshot of the audited commit. Nothing moves it after
   `init`. A reviewer copy and each other read come from it.
-- `src/`: the slot. At rest it holds a copy of the snapshot.
-- `src.json`: what the slot holds (`"snapshot"`, the path of another tree, or
-  null while it changes).
-- `src.lock`: the lock of the slot. Runs on the snapshot share it. A run on
+- `src/`: the slot. At rest it holds a copy of the snapshot. A run replaces
+  its entries, and the folder itself stays.
+- `slot/holds.json`: what the slot holds (`"snapshot"`, the path of another
+  tree, or null while it changes).
+- `slot/lock`: the lock of the slot. Runs on the snapshot share it. A run on
   another tree holds it alone, so the fix checks of parallel worktrees and the
   runs of `change` wait in turn. On Windows each hold is alone.
+
+A fix worker can run the script check itself, and the check writes `src/` and
+`slot/`. `fix` makes the two folders before the first worker starts. A Codex
+fix worker gets them as writable roots of its sandbox
+(`sandbox_workspace_write.writable_roots`). The sandbox lets a worker write in
+a folder but not remove the folder, so the slot is filled in place. A check
+that cannot write the slot rejects the fix and names the error.
+
+A symbolic link is copied as a link, as a git checkout writes it, also when
+its target is missing.
 
 After a run on another tree, the slot gets a copy of the snapshot again. If
 a process stops in the middle, the system releases its lock. The next hold

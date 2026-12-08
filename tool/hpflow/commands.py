@@ -1064,7 +1064,10 @@ def change_grade(ctx: Context, base: Path, snippet: Path, kind: Any, python: str
         before = run_snippet(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
     if before.get("ok"):
         row["result_base"] = before["result"]
-        if kind == "regression" and row["result_base"] == row["result"]:
+        # A base run that did not reach the code (a call that did not fit, a failed import) shows nothing about
+        # the old behavior, also when its result is the same text.
+        reached = not before.get("not_bound") and not before.get("not_imported")
+        if kind == "regression" and reached and row["result_base"] == row["result"]:
             return dict(row, grade=0, reason="the finding says regression, and the repro gives the same result on the source before the change")
     else:
         row["base_error"] = f"{before.get('error')}: {before.get('message')}"
@@ -1387,6 +1390,9 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
     payload = adapters.payload(adapter, shell=True, lean=ctx.lean, effort=ctx.effort, agent_cmd=template)
     key = adapter_key(adapter, template, ctx.effort)
     ctx.keep_adapter()
+    # The slot and the folder of its lock must be there before a worker runs the check: a sandbox can let a worker
+    # write in a folder but not make it.
+    slot.prepare(ctx.out)
     groups: Dict[str, Dict[str, Any]] = {}
     def order(f: Dict[str, Any]) -> Tuple[Any, ...]:
         # A reviewer can write `n` as a number in one finding and as a text in another, and Python does not
@@ -1616,7 +1622,10 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
                info=info, test_file=g["test_file"], test_run=test_run, rules=rules, check=check)
     # The check command is in the list, so the worker and the judge can run it as the brief says.
     commands = (*adapters.FIX_COMMANDS, py, check)
-    payload = adapters.payload(adapter, shell=True, lean=ctx.lean, commands=commands, effort=ctx.effort, agent_cmd=template)
+    # The check runs the repros in the slot of the audit folder (see `slot.held`), so a worker in a sandbox that runs
+    # it must write there. `cmd_fix` made the folders, and a sandbox lets a worker write in them.
+    payload = adapters.payload(adapter, shell=True, lean=ctx.lean, commands=commands, effort=ctx.effort, agent_cmd=template,
+                               writable=(ctx.out / slot.SLOT, ctx.out / slot.STATE))
     judge_payload = adapters.payload(adapter, judge=True, shell=True, lean=ctx.lean, commands=commands, effort=ctx.effort,
                                      agent_cmd=template)
     files = fix_scope(ctx, audit)
@@ -1714,6 +1723,9 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
     if base_commit is None:
         raise UsageError(f"the base {base_ref} is not a commit of {repo}")
     ctx.keep_adapter()
+    # The slot and the folder of its lock must be there before a worker runs the check: a sandbox can let a worker
+    # write in a folder but not make it.
+    slot.prepare(ctx.out)
     groups: Dict[str, Dict[str, Any]] = {}
     # The new test file goes into the tests folder of the audit paths (for example `tool/tests`), else `tests`.
     tests_dir = next((p for p in audit["paths"] if Path(p).name == "tests"), "tests")
@@ -2085,7 +2097,8 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
         if commit is None:
             raise UsageError(f"the ref {ref} is not a commit of {repo}")
         tree = commit_tree(ctx, repo, commit, audit["paths"], "gate")
-    # Read before a hold of the slot: the first read of `ctx.src` in an older audit folder takes the lock of the slot.
+    # Read before a hold of the slot: the first read of `ctx.src` in an older audit folder, or in one that lost its
+    # snapshot, takes the lock of the slot and writes the snapshot.
     has_snapshot = ctx.src.is_dir()
     rows: List[Dict[str, Any]] = []
     for b in confirmed:

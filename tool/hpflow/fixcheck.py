@@ -14,7 +14,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from . import slot
 from .common import UsageError, git_status, project_python, repro_state, run_group, run_snippet, shell_quote
@@ -64,9 +64,11 @@ def module_name(file: str) -> str:
     return path.parent.name if path.stem == "__init__" else path.stem
 
 
-def imports_module(source: str, stem: str) -> bool:
+def imports_module(source: str, stem: str, package: Sequence[str] = ()) -> bool:
     """True when a test file imports the module `stem` in any form: `import mod`, `import pkg.mod`,
-    `from pkg.mod import f`, `from mod import f`, `from pkg import a, mod`, with or without `as`.
+    `from pkg.mod import f`, `from mod import f`, `from pkg import a, mod`, with or without `as`, and a relative
+    import (`from .. import f` in `pkg/tests`) that names it. `package`: the folders of the test file, from the root
+    of the tree, which a relative import starts from.
 
     The Python parser reads the imports, so the form of the line does not matter. A file that does not parse
     has no import that Python can run, so it is not related."""
@@ -79,7 +81,10 @@ def imports_module(source: str, stem: str) -> bool:
             if any(stem in alias.name.split(".") for alias in node.names):
                 return True
         elif isinstance(node, ast.ImportFrom):
-            if stem in (node.module or "").split(".") or any(alias.name == stem for alias in node.names):
+            name = (node.module or "").split(".")
+            if node.level and node.level - 1 <= len(package):
+                name = [*package[:len(package) - node.level + 1], *name]
+            if stem in name or any(alias.name == stem for alias in node.names):
                 return True
     return False
 
@@ -116,7 +121,13 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
     # `<audit>/src` from hpflow 0.7 or older), so the audit folder is its parent.
     out = Path(spec["src"]).resolve().parent if spec.get("src") else None
     home = out / "home" if out else info / "home"
-    snap = slot.snapshot(out) if out else None
+    # The check writes the slot. A process that cannot (no write access to the audit folder) cannot run a repro at
+    # the path where its result was recorded, so no repro shows the fix.
+    no_slot = None
+    try:
+        snap = slot.snapshot(out) if out else None
+    except (OSError, UsageError) as e:
+        snap, no_slot = None, f"{type(e).__name__}: {e}"
     # The snapshot holds only the audit paths, as the gate tree does. So the repros run on those paths of the
     # worktree, with its changed and new files: a file of the commit outside them must not give a new result on
     # unchanged code. A spec.json of an older hpflow has no `paths`: there the audit paths are the scope less the
@@ -140,16 +151,27 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                 problems.append(f"bug {b['id']}: spec.json has no snapshot path (src), so the repro {r['file']} "
                                 "cannot run at the path of the audit")
                 continue
-            # The worktree runs in the slot. Other fix checks wait for the lock of the slot in turn.
-            with slot.held(out, tree, paths) as here:
-                got = run_snippet(here, info / r["file"], home, python, import_root=import_root)
-            state = repro_state(got, r["result_now"], r.get("result_flags"))
-            # A raised error is checked too: an error of the environment also comes on the unchanged snapshot.
-            if state == "new" and snap is not None and snap.is_dir():
-                # As in the release gate: a result that changes from run to run is new on each run, so the snapshot
-                # must still give the stored result.
-                with slot.held(out) as here:
-                    again = run_snippet(here, info / r["file"], home, python, import_root=import_root)
+            if no_slot:
+                problems.append(f"bug {b['id']}: the repro {r['file']} cannot run in the slot {out / slot.SLOT} "
+                                f"({no_slot[:200]})")
+                continue
+            try:
+                # The worktree runs in the slot. Other fix checks wait for the lock of the slot in turn.
+                with slot.held(out, tree, paths) as here:
+                    got = run_snippet(here, info / r["file"], home, python, import_root=import_root)
+                state = repro_state(got, r["result_now"], r.get("result_flags"))
+                again = None
+                # A raised error is checked too: an error of the environment also comes on the unchanged snapshot.
+                if state == "new" and snap is not None and snap.is_dir():
+                    # As in the release gate: a result that changes from run to run is new on each run, so the
+                    # snapshot must still give the stored result.
+                    with slot.held(out) as here:
+                        again = run_snippet(here, info / r["file"], home, python, import_root=import_root)
+            except (OSError, UsageError) as e:
+                problems.append(f"bug {b['id']}: the repro {r['file']} cannot run in the slot {out / slot.SLOT} "
+                                f"({type(e).__name__}: {str(e)[:200]})")
+                continue
+            if again is not None:
                 before = again.get("result") if again.get("ok") and isinstance(again.get("result"), str) else None
                 if before != r["result_now"]:
                     if before is None:
@@ -197,7 +219,8 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                 if t == test_file or t in seen:
                     continue
                 seen.add(t)
-                if stem and (part in f"_{t.stem}_" or imports_module(t.read_text(encoding="utf-8-sig", errors="replace"), stem)):
+                text = t.read_text(encoding="utf-8-sig", errors="replace")
+                if stem and (part in f"_{t.stem}_" or imports_module(text, stem, t.relative_to(tree).parent.parts)):
                     if t.stat().st_size > MAX_RELATED_BYTES:
                         # A very large test file can run for a long time. The CI of the repository runs it.
                         skipped.append(t.relative_to(tree).as_posix())

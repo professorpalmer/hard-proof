@@ -356,6 +356,9 @@ def write_commit(repo: Path, commit: str, paths: List[str], dest: Path, index: P
     Not `git archive`: it leaves out each file that `.gitattributes` marks `export-ignore`, and it changes a file
     with `export-subst`. A temporary index `index` holds the commit, and `git checkout-index` writes the files."""
     env = {"GIT_INDEX_FILE": str(index.resolve())}
+    # A git that was stopped while it wrote the index leaves `<index>.lock`, and git then refuses the index. The
+    # index belongs to this call, so a lock of an earlier call is stale.
+    Path(f"{index}.lock").unlink(missing_ok=True)
     try:
         code, out = git(repo, "read-tree", commit, env=env)
         if code != 0:
@@ -373,13 +376,24 @@ def write_commit(repo: Path, commit: str, paths: List[str], dest: Path, index: P
 
 
 def copy_tree(src: Path, dest: Path) -> None:
-    """Copy a folder. On macOS `cp -Rc` makes a clone, which is fast and uses no space."""
-    if sys.platform == "darwin" and not dest.exists():
-        code, _ = sh(["cp", "-Rc", str(src), str(dest)])
+    """Copy a folder. On macOS `cp -Rc` makes a clone, which is fast and uses no space.
+
+    A symbolic link is copied as a link, as `cp -R` and a git checkout write it, also when its target is missing.
+    `dest` can be an empty folder: then the entries of `src` go into it."""
+    empty = dest.is_dir() and not dest.is_symlink() and not any(dest.iterdir())
+    if sys.platform == "darwin" and (empty or not os.path.lexists(dest)):
+        code, _ = sh(["cp", "-Rc", f"{src}/." if empty else str(src), str(dest)])
         if code == 0:
             return
-        shutil.rmtree(dest, ignore_errors=True)
-    shutil.copytree(src, dest, dirs_exist_ok=True)
+        if empty:
+            for child in list(dest.iterdir()):
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+        else:
+            shutil.rmtree(dest, ignore_errors=True)
+    shutil.copytree(src, dest, symlinks=True, dirs_exist_ok=True)
 
 
 RUNNER = r'''
