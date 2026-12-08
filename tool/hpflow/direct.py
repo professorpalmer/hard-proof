@@ -199,7 +199,9 @@ def codex_command(exe: str, model: Optional[str], payload: Dict[str, Any], judge
     cmd += [str(a) for a in payload.get("extra_args") or []]
     if payload.get("effort"):
         cmd += ["-c", f"model_reasoning_effort={payload['effort']}"]
-    return cmd + (CODEX_LEAN if lean_home and not session else []) + STDIN_PROMPT
+    # A resumed session in the lean home gets the same flags: `exec resume` takes `--disable` (codex-cli 0.160.0),
+    # and the lean config.toml does not turn the features off.
+    return cmd + (CODEX_LEAN if lean_home else []) + STDIN_PROMPT
 
 
 def template_command(template: str, model: Optional[str], folder: Path, prompt_file: Path) -> List[str]:

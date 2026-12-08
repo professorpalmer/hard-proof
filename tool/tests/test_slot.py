@@ -749,6 +749,90 @@ class RoundFourTest(Folder):
             time.sleep(0.05)
 
 
+class RoundFiveTest(Folder):
+    def run_repro(self, body: str, timeout: float = 60):
+        repro = self.base / "r.py"
+        repro.write_text(body, encoding="utf-8")
+        return run_snippet(self.other, repro, self.base / "home", sys.executable, timeout=timeout)
+
+    def test_the_repro_does_not_see_the_arguments_of_the_runner(self):
+        got = self.run_repro("import sys\n\n\ndef run():\n    return repr(sys.argv[1:])\n")
+        self.assertEqual(got.get("result"), "[]", got)
+
+    def test_a_signal_to_the_group_of_the_repro_does_not_end_the_run(self):
+        if WINDOWS:
+            self.skipTest("process groups are POSIX only")
+        # The sleep gives a watch that the signal ended time to end the group before the result is written.
+        got = self.run_repro("import os, signal, time\n\n\ndef run():\n"
+                             "    signal.signal(signal.SIGUSR1, lambda *a: None)\n"
+                             "    os.killpg(0, signal.SIGUSR1)\n    time.sleep(1)\n    return 'ok'\n")
+        self.assertEqual(got.get("result"), "ok", got)
+
+    def test_a_repro_that_calls_setsid_ends_at_the_time_limit(self):
+        if WINDOWS:
+            self.skipTest("process groups are POSIX only")
+        pid_file = self.base / "pid"
+        got = self.run_repro("import os, time\n\n\ndef run():\n    try:\n        os.setsid()\n"
+                             "    except OSError:\n        pass\n"
+                             "    open(%r, 'w').write(str(os.getpid()))\n    time.sleep(60)\n" % str(pid_file),
+                             timeout=3)
+        self.assertEqual(got.get("error"), "time limit", got)
+        pid = int(pid_file.read_text())
+        deadline = time.time() + 10
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            self.assertLess(time.time(), deadline, "the repro still runs after the time limit")
+            time.sleep(0.05)
+
+
+    def test_a_time_limit_does_not_wait_for_the_output_pipes(self):
+        start = time.time()
+        got = self.run_repro("import time\n\n\ndef run():\n    time.sleep(60)\n", timeout=1)
+        self.assertEqual(got.get("error"), "time limit", got)
+        # The drain of run_group waits 5 seconds for a pipe that a live process holds open.
+        self.assertLess(time.time() - start, 4.5)
+
+    def test_a_module_named_test_relates_only_its_own_tests(self):
+        tree = tree_with(self.base / "wt", "")
+        (tree / "pkg" / "test.py").write_text("", encoding="utf-8")
+        (tree / "tests").mkdir()
+        for name in ("test_test.py", "test_other.py", "other_test.py"):
+            (tree / "tests" / name).write_text("", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "pkg/test.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_test.py"])
+
+    def test_the_tests_of_a_deleted_module_run(self):
+        repo = tree_with(self.base / "wt", "")
+        (repo / "pkg" / "other.py").write_text("def g():\n    return 1\n", encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_other.py").write_text(
+            "import importlib\nimport unittest\n\n\nclass T(unittest.TestCase):\n    def test_g(self):\n"
+            "        self.assertEqual(importlib.import_module('pkg.other').g(), 1)\n", encoding="utf-8")
+        (repo / "tests" / "test_new.py").write_text("", encoding="utf-8")
+        git_repo(repo)
+        (repo / "pkg" / "other.py").unlink()
+        info = self.base / "info"
+        info.mkdir()
+        (info / "spec.json").write_text(json.dumps({
+            "file": "pkg/__init__.py", "test_file": "tests/test_new.py", "python": sys.executable,
+            "test_cmd": "{python} -m unittest {tests}", "bugs": []}))
+        got = fixcheck.check(info, repo)
+        self.assertTrue(any("tests of the repository fail" in p for p in got["problems"]), got)
+
+    def test_a_stop_of_init_on_a_folder_of_hpflow_0_7_writes_the_old_snapshot_again(self):
+        repo = tree_with(self.base / "repo", "X = 'old'\n")
+        old = git_repo(repo)
+        (self.out / "audit.json").write_text(json.dumps({"repo": str(repo), "commit": old, "paths": ["pkg"]}))
+        (repo / "pkg" / "__init__.py").write_text("X = 'new'\n", encoding="utf-8")
+        git_repo(repo)
+        # A stop of init after its marker and before the new snapshot takes its place leaves only the marker.
+        slot.mark(self.out, None)
+        with slot.held(self.out) as here:
+            self.assertEqual(self.text(here), "X = 'old'\n")
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

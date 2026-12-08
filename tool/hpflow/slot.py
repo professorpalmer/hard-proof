@@ -110,8 +110,10 @@ def holds(out: Path) -> Optional[str]:
 
 
 def mark(out: Path, value: Optional[str], stamp: Optional[str] = None) -> None:
-    """Write the marker. It keeps the record that the audit folder had a snapshot."""
-    had = (out / SNAPSHOT).is_dir() or _record(out).get("snapshot") is True
+    """Write the marker. It keeps the record that the audit folder had a snapshot. A folder of hpflow 0.7 or older
+    (no marker yet) has its snapshot in the slot."""
+    had = ((out / SNAPSHOT).is_dir() or _record(out).get("snapshot") is True
+           or (not (out / MARK).exists() and (out / SLOT).is_dir()))
     write_json(out / MARK, {"holds": value, "snapshot": had, "stamp": stamp})
 
 

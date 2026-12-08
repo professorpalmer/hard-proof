@@ -397,26 +397,49 @@ def copy_tree(src: Path, dest: Path) -> None:
     shutil.copytree(src, dest, symlinks=True, dirs_exist_ok=True)
 
 
-# The watch of a repro (POSIX). This process leads the process group of the repro and runs the repro as its child.
-# A thread reads a pipe whose other end only the runner of hpflow holds. The read ends when that runner stopped, and
-# then the thread ends the whole group. The watch runs no code of the repro, so the repro cannot block it (the lock of
-# the interpreter) or close its pipe. argv: the pipe, then the command of the repro.
+# The watch of a repro (POSIX). This process starts the repro as its child, in a process group that the repro leads
+# (as before the watch: a group signal of the repro reaches only its own group, and os.setsid() in the repro fails).
+# It writes the id of that group to a file, so the runner of hpflow can end the group after a time limit that ended
+# this process. A thread reads a pipe whose other end only the runner of hpflow holds. The read ends when that runner
+# stopped, and then the thread ends the group of the repro. The watch runs no code of the repro, so the repro cannot
+# block it (the lock of the interpreter) or close its pipe. The watch ends the group at the time limit and writes
+# `<group file>.limit`. argv: the pipe, the group file, the time limit, the command of the repro.
 WATCHER = r'''
 import os, signal, subprocess, sys, threading
-def watch(fd):
+fd, group_file, limit = int(sys.argv[1]), sys.argv[2], float(sys.argv[3])
+try:
+    child = subprocess.Popen(sys.argv[4:], preexec_fn=os.setpgrp)
+except OSError as e:
+    sys.stderr.write(str(e))
+    os._exit(127)
+with open(group_file + ".part", "w") as f:
+    f.write(str(child.pid))
+os.replace(group_file + ".part", group_file)
+def end():
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        pass
+def watch():
     try:
         while os.read(fd, 1):
             pass
     except OSError:
         pass
-    os.killpg(os.getpgrp(), signal.SIGKILL)
-fd = int(sys.argv[1])
-threading.Thread(target=watch, args=(fd,), daemon=True).start()
+    end()
+    os._exit(137)
+threading.Thread(target=watch, daemon=True).start()
 try:
-    code = subprocess.call(sys.argv[2:])
-except OSError as e:
-    sys.stderr.write(str(e))
-    code = 127
+    code = child.wait(timeout=limit)
+except subprocess.TimeoutExpired:
+    # The group ends here, so no process of the repro holds the output pipes open after the time limit.
+    end()
+    child.wait()
+    open(group_file + ".limit", "w").close()
+    code = 0
+# A child of the repro can still run in its group: it ends too, as run_group ends a group after its leader.
+end()
+os.unlink(group_file)
 os._exit(code if code >= 0 else 128 - code)
 '''
 
@@ -429,6 +452,9 @@ if sys.path and sys.path[0] == "":
     del sys.path[0]
 import dis, os, re, json, traceback
 root, path, result_file = sys.argv[1:4]
+# The snippet and the code under test see the command line of `python <snippet>`, not the arguments of the runner:
+# code that reads its command line (argparse) must not get them.
+sys.argv = [path]
 sys.path.insert(0, root)
 sys.dont_write_bytecode = True
 ns = {}
@@ -547,6 +573,18 @@ MISSING = ("ImportError", "AttributeError", "ModuleNotFoundError", "NameError")
 NO_ANSWER = ("time limit", "no output", "no run") + MISSING
 
 
+# Seconds that run_group waits after the time limit of a repro for its watch to end.
+WATCH_MARGIN = 30
+
+
+def end_group(group_file: Path) -> None:
+    """End the process group that the file `group_file` of WATCHER names, if the file is there."""
+    try:
+        os.killpg(int(group_file.read_text(encoding="utf-8")), signal.SIGKILL)
+    except (OSError, ValueError):
+        pass
+
+
 def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: float = 60,
                 import_root: str = "") -> Dict[str, Any]:
     """Run `run()` of a snippet file with `tree` first on the import path. A separate process, no bytecode.
@@ -569,9 +607,19 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
             # -s instead of -I: the environment is the small one of snippet_env, and its hash seed must take effect.
             cmd = [python, "-s", "-c", RUNNER, str((tree / import_root).resolve()), str(snippet.resolve()),
                    str(result_file)]
+            group_file = Path(tmp) / "group"
             if watch:
-                cmd = [python, "-I", "-c", WATCHER, str(watch[0]), *cmd]
-            code, _, err = run_group(cmd, tree, timeout, env=snippet_env(home), pass_fds=watch[:1] if watch else ())
+                cmd = [python, "-I", "-c", WATCHER, str(watch[0]), str(group_file), str(timeout), *cmd]
+            try:
+                # The watch keeps the time limit. The limit of run_group is a second one, for a watch that hangs.
+                code, _, err = run_group(cmd, tree, timeout + WATCH_MARGIN if watch else timeout,
+                                         env=snippet_env(home), pass_fds=watch[:1] if watch else ())
+            finally:
+                # The file stays only when the watch did not end the group itself: the second limit ended the watch.
+                if watch:
+                    end_group(group_file)
+            if watch and Path(str(group_file) + ".limit").exists():
+                code = None
             try:
                 result = clean_text(json.loads(result_file.read_text(encoding="utf-8")))
             except (OSError, ValueError):

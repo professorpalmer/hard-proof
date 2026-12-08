@@ -94,6 +94,16 @@ def imports_module(source: str, stem: str, package: Sequence[str] = ()) -> bool:
     return False
 
 
+def test_name(stem: str) -> str:
+    """The name of a test file without the `test_` prefix or the `_test` suffix that each test file has. So a
+    module named `test` does not match each test file."""
+    if stem.startswith("test_"):
+        return stem[len("test_"):]
+    if stem.endswith("_test"):
+        return stem[:-len("_test")]
+    return stem
+
+
 def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) -> List[Path]:
     """The test files of the worktree `tree` that test the module `file`: by name, or because they import it."""
     stem = module_name(file)
@@ -119,7 +129,8 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
                 continue
             seen.add(t)
             text = t.read_text(encoding="utf-8-sig", errors="replace")
-            if stem and (part in f"_{t.stem}_" or imports_module(text, stem, t.relative_to(tree).parent.parts)):
+            if stem and (part in f"_{test_name(t.stem)}_"
+                         or imports_module(text, stem, t.relative_to(tree).parent.parts)):
                 found.append(t)
     return found
 
@@ -235,8 +246,9 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
             problems.append("the new test file fails:\n" + (p.stdout + p.stderr)[-1500:])
         related: Dict[Path, List[str]] = {}
         # The worker can change more source files than the one of the bug, so the tests of each changed module run.
-        changed = [f for f in changed_files(tree) or [] if f.endswith(".py") and not is_test_file(f)
-                   and (tree / f).is_file()]
+        # A deleted or renamed module is in the list too (git status gives the old path): a test that still imports
+        # it must run.
+        changed = [f for f in changed_files(tree) or [] if f.endswith(".py") and not is_test_file(f)]
         for file in dict.fromkeys([spec["file"], *changed]):
             for t in related_tests(spec, tree, file, test_file):
                 if t.stat().st_size > MAX_RELATED_BYTES:

@@ -358,7 +358,7 @@ compares the command line of a reviewer with such a receipt.
 | Claude Code: `--effort medium` | kept, as the option `--effort` (default `medium`) |
 | Claude Code: `--settings ~/.claude/settings.json` (lean profile of 1.52.0, only when the file is a JSON object) | kept |
 | Claude Code: a repair with `--resume <id> --fork-session --session-id <new id>` | kept |
-| Codex: `codex exec --json -c approval_policy="never" --sandbox workspace-write --skip-git-repo-check -C <folder> -m <model>`, the no-network arguments, `-c model_reasoning_effort=medium`, and on a fresh start `--disable memories --disable multi_agent` | kept |
+| Codex: `codex exec --json -c approval_policy="never" --sandbox workspace-write --skip-git-repo-check -C <folder> -m <model>`, the no-network arguments, `-c model_reasoning_effort=medium`, and `--disable memories --disable multi_agent` (also on a resumed session) | kept |
 | Codex: a repair with `codex exec resume <thread>` and `-c sandbox_mode=...` | kept |
 | Codex: a lean `CODEX_HOME` (the config of the user without MCP servers, plugins, hooks and memories; the global `AGENTS.md`; a copy of `auth.json` that goes back after a refresh; the builtin skills) | kept: `~/.hpflow/codex-worker-home` (`HPFLOW_CODEX_HOME` moves it). With the home of the user, the first request was 21,974 input tokens; with the lean home, 14,490 (codex-cli 0.160.0, one start each). `--user-settings` gives the home of the user |
 | The prompt: the orientation line, the build contract with the `finish: criteria` text, the write scope, the task, the gate preview (the check command), the verdict line | kept, word for word, except one word: "Puppetmaster persists that report as a durable artifact" is now "hpflow stores that report with the run" |
@@ -699,7 +699,8 @@ runs again. A stored run with a launch error runs again.
   test files that are directly in the folders above the changed file (such as
   `pkg/test_mod.py`) when they name or import the changed module. The search
   runs for the file of the bug and for each other source file that the worker
-  changed. Each folder
+  changed, deleted or renamed. A name match does not count the `test_` prefix
+  or the `_test` suffix of the test file. Each folder
   that holds related test files, a subfolder also, runs in its own commands. Exit code 5 (no test ran) from a related
   test command is not a failure. A related test file of more than 400 KB is not run, and the
   report names it: such a file can run for a long time, and the CI of the
@@ -768,10 +769,17 @@ has a hold of its own for the same reason.
 
 On POSIX a repro process ends when the hpflow process that started it stops,
 for example at the time limit of a fix check: nothing runs in the slot after
-its lock is free. A small watcher process leads the process group of the repro
-and starts the repro as its child. It reads a pipe whose other end only hpflow
-holds, and when the pipe ends it ends the group. The repro does not get the
-pipe, so it cannot close it. Windows does not have this watch.
+its lock is free. A small watcher process starts the repro as its child, in a
+process group that the repro leads. It reads a pipe whose other end only
+hpflow holds, and when the pipe ends it ends the group of the repro. The repro
+does not get the pipe, so it cannot close it. A signal of the repro to its own
+group does not reach the watcher. The watcher keeps the time limit of the
+repro and ends its group there. It also writes the id of the group to a file,
+so hpflow can end the group when the watcher itself is stopped. Windows does
+not have this watch.
+
+A repro sees the command line `python <repro file>`: `sys.argv` holds only the
+path of the repro file.
 
 A fix worker can run the script check itself, and the check writes `src/`,
 `slot/` and the home folder `home/` of the repros. `fix` makes the three
