@@ -5,15 +5,24 @@ The CI audit of hpflow 0.7.0 ran with `--max 12`: each run reviewed the same 12 
 """
 from __future__ import annotations
 
+import io
 import json
+import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stdout
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hpflow import cli, commands  # noqa: E402
+from hpflow.cli import main  # noqa: E402
+
+
+def git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@localhost", *args],
+                   check=True, capture_output=True, text=True)
 
 
 class GateCoverageTest(unittest.TestCase):
@@ -43,7 +52,7 @@ class GateCoverageTest(unittest.TestCase):
     def test_a_function_over_max_fails_the_gate(self):
         self.targets([{"file": "pkg/b.py", "function": "g", "reason": "over --max 12"}])
         r = self.gate()
-        self.assertEqual((r["verdict"], r["coverage"]["reviewed"], r["coverage"]["not_reviewed"]), ("fail", 0, 1))
+        self.assertEqual((r["verdict"], r["coverage"]["not_reviewed"]), ("fail", 1))
         self.assertEqual([x["function"] for x in r["not_reviewed"]], ["g"])
 
     def test_each_reason_that_leaves_code_unreviewed_fails_the_gate(self):
@@ -77,6 +86,58 @@ class GateCoverageTest(unittest.TestCase):
             self.assertEqual(cli.run_command(args, commands.Context(self.out, None))["verdict"], verdict, argv)
 
 
+class BrokenTestFileTest(unittest.TestCase):
+    """A changed test file that does not parse holds no code under audit: `targets` names it a test file, and the
+    gate does not count it as unreviewed code."""
+
+    def test_a_test_file_that_does_not_parse_is_a_test_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, out = Path(tmp).resolve() / "repo", Path(tmp).resolve() / "out"
+            (repo / "pkg").mkdir(parents=True)
+            (repo / "tests").mkdir()
+            (repo / "pkg" / "__init__.py").write_text("")
+            (repo / "pkg" / "a.py").write_text("def f():\n    return 1\n")
+            (repo / "tests" / "test_a.py").write_text("def test_f():\n    assert True\n")
+            git(repo, "init", "-q")
+            git(repo, "add", ".")
+            git(repo, "commit", "-q", "-m", "a")
+            (repo / "tests" / "test_a.py").write_text("def test_f(:\n")
+            git(repo, "commit", "-q", "-am", "b")
+
+            def hpf(*args: str) -> tuple:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    code = main([*args, "--out", str(out)])
+                return code, json.loads(buf.getvalue())
+
+            code, r = hpf("init", "--repo", str(repo), "--ref", "HEAD", "--python", sys.executable)
+            self.assertEqual(code, 0, r)
+            code, r = hpf("targets", "--changed", "HEAD~1..HEAD")
+            self.assertEqual(code, 0, r)
+            self.assertEqual(r["skipped"], [{"file": "tests/test_a.py", "function": None, "reason": "test file"}])
+            self.assertEqual(commands.not_reviewed(commands.Context(out, None)), [])
+
+
+class CodeCellTest(unittest.TestCase):
+    """The text in a code span of REPORT.md is the value itself: Markdown does not process escapes there."""
+
+    def test_a_backslash_stays_single(self):
+        self.assertEqual(commands.code_cell("'a\\nb'"), "`'a\\nb'`")
+
+    def test_a_bar_gets_the_escape_of_the_table(self):
+        self.assertEqual(commands.code_cell("a|b"), "`a\\|b`")
+
+    def test_a_backtick_gets_a_longer_fence(self):
+        self.assertEqual(commands.code_cell("a`b"), "``a`b``")
+        self.assertEqual(commands.code_cell("`x``"), "``` `x`` ```")
+
+    def test_spaces_at_the_two_ends_are_kept(self):
+        self.assertEqual(commands.code_cell(" x "), "`  x  `")
+
+    def test_no_text_gives_no_span(self):
+        self.assertEqual((commands.code_cell(None), commands.code_cell("  ")), ("", ""))
+
+
 class ReportNotReviewedTest(unittest.TestCase):
     AUDIT = {"repo": "/r", "commit": "0" * 40}
 
@@ -87,6 +148,11 @@ class ReportNotReviewedTest(unittest.TestCase):
         self.assertIn("## Not reviewed (2)", text)
         self.assertIn("| `pkg/b.py` | g | over --max 12 |", text)
         self.assertIn("| `pkg/c.py` | (the file) | the file does not parse |", text)
+
+    def test_the_header_does_not_count_the_verifiers(self):
+        text = commands.report_md(self.AUDIT, ["m1", "m2", "m3"], [], [], [])
+        self.assertIn("Grade 2 is the agreement of the verifier agents", text)
+        self.assertNotIn("two agents", text)
 
     def test_a_full_review_says_none(self):
         text = commands.report_md(self.AUDIT, ["m1", "m2"], [], [], [])

@@ -569,7 +569,9 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             new_text = git_source(repo, b, f["new"]) if f["new"] else ""
             if f["new"] and parse_module(new_text) is None:
                 # Not "removed": the functions can still be there, and no function of the file can be a target.
-                skipped.append({"file": path, "function": None, "reason": "the file does not parse at the end of the range"})
+                # A test file is never a target, so its reason stays "test file" (it holds no code under audit).
+                reason = "test file" if is_test_file(path) else "the file does not parse at the end of the range"
+                skipped.append({"file": path, "function": None, "reason": reason})
                 continue
             new_fns = functions_of(new_text) if f["new"] else []
             old_text = git_source(repo, a, f["old"]) if f["old"] else ""
@@ -1535,12 +1537,27 @@ def cell(x: Any) -> str:
     return text.replace("\\", "\\\\").replace("|", "\\|")
 
 
+def code_cell(x: Any) -> str:
+    """A code span with the text of `x`, for one cell of a Markdown table.
+
+    Markdown does not process a backslash escape in a code span, so a backslash stays as it is. Only a bar gets
+    its escape: the table reads `\\|` as a bar of the cell, also in a code span. The fence is one backtick longer
+    than the longest run of backticks in the text. Markdown removes one space at each end of a code span when the
+    two ends have one, so a space goes at each end when the text has a backtick or a space at its two ends."""
+    text = re.sub(r"\s+", " ", str("" if x is None else x))[:300]
+    if not text.strip():
+        return ""
+    fence = "`" * (max((len(r) for r in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if "`" in (text[0], text[-1]) or (text[0] == " " and text[-1] == " ") else ""
+    return f"{fence}{pad}{text.replace('|', chr(92) + '|')}{pad}{fence}"
+
+
 def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, Any]], bugs: List[Dict[str, Any]],
               unreviewed: Optional[List[Dict[str, Any]]] = None) -> str:
     lines = [f"# hpflow audit of {Path(audit['repo']).name} at {audit['commit'][:12]}", "",
              f"Verifiers: {', '.join(models)}. A claim is confirmed (grade 2) when each verifier says `real`.",
              "When the first verifier does not say `real` for a claim of a group, the other verifiers can be absent for that group.",
-             "Grade 2 is the agreement of two agents, not a proof. The owner of the code decides what is a bug.", "",
+             "Grade 2 is the agreement of the verifier agents, not a proof. The owner of the code decides what is a bug.", "",
              f"Confirmed bugs after duplicates fold: {len(bugs)}.", ""]
     titles = [("confirmed", "Confirmed"), ("real_unreachable", "Real but not reachable"), ("by_design", "By design"),
               ("mixed", "Mixed")]
@@ -1555,8 +1572,9 @@ def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, A
         for c in rows:
             info = c["details"].get(models[0]) or {}
             verdicts = ", ".join(f"{m}: {v}" for m, v in c["verdicts"].items())
-            lines.append(f"| `{cell(c['file'])}:{cell(c['function'])}` k={c['k']} | {cell(c.get('source') or REVIEW_SOURCE)} | {cell(c['claim'])} | "
-                         f"{cell(c['duplicate_of'])} | {cell(verdicts)} | `{cell(c['result_now'])}` | "
+            where = code_cell(f"{c['file']}:{c['function']}")
+            lines.append(f"| {where} k={c['k']} | {cell(c.get('source') or REVIEW_SOURCE)} | {cell(c['claim'])} | "
+                         f"{cell(c['duplicate_of'])} | {cell(verdicts)} | {code_cell(c['result_now'])} | "
                          f"{cell(info.get('what_goes_wrong'))} | {cell(info.get('caller'))} |")
         lines.append("")
     # The code that no reviewer read: a reader of "0 confirmed" must see it.
@@ -1565,7 +1583,7 @@ def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, A
     if unreviewed:
         lines += ["`hpf gate` fails while this list is not empty, unless `--allow-partial`.", "",
                   "| File | Function | Reason |", "| --- | --- | --- |"]
-        lines += [f"| `{cell(x.get('file'))}` | {cell(x.get('function') or '(the file)')} | {cell(x.get('reason'))} |"
+        lines += [f"| {code_cell(x.get('file'))} | {cell(x.get('function') or '(the file)')} | {cell(x.get('reason'))} |"
                   for x in unreviewed]
     else:
         lines.append("None.")
@@ -2191,7 +2209,7 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_parti
     ok = not incomplete and not open_rows and (allow_partial or not unreviewed)
     report = {"command": "gate", "ok": ok, "verdict": "pass" if ok else "fail", "audited_commit": audit["commit"],
               "checked_commit": commit, "targets": status["targets"],
-              "coverage": {"reviewed": status["targets"], "not_reviewed": len(unreviewed), "allow_partial": allow_partial},
+              "coverage": {"not_reviewed": len(unreviewed), "allow_partial": allow_partial},
               "not_reviewed": unreviewed, "confirmed_bugs": len(confirmed),
               "closed": sum(1 for r in rows if r["state"] == "closed"), "waived": sum(1 for r in rows if r["state"] == "waived"),
               "open": open_rows, "incomplete": incomplete, "bugs": rows,
