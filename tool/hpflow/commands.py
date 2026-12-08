@@ -1531,10 +1531,29 @@ def cell(x: Any) -> str:
     """The text of one cell of a Markdown table, on one line.
 
     Each run of space characters (a line feed, a carriage return, a tab and the others) becomes one space. The
-    cut to 300 characters comes before the escapes, so it cannot cut an escape in two. A backslash is doubled
-    before a bar gets its escape, so a backslash of the text cannot take the escape of the bar."""
+    cut to 300 characters comes before the escapes, so it cannot cut an escape in two. Outside a code span, a
+    backslash is doubled before a bar gets its escape, so a backslash of the text cannot take the escape of the
+    bar."""
     text = re.sub(r"\s+", " ", str("" if x is None else x))[:300]
-    return text.replace("\\", "\\\\").replace("|", "\\|")
+    out: List[str] = []
+    i = 0
+    while i < len(text):
+        # A code span of the text (a reviewer writes `'\n'`) keeps each backslash: Markdown does not process an
+        # escape there. Its bars get the escape of the table. A run of backticks with no closing run of the same
+        # length is plain text, as in Markdown.
+        m = re.compile(r"`+").search(text, i)
+        if m is None:
+            out.append(text[i:].replace("\\", "\\\\").replace("|", "\\|"))
+            break
+        out.append(text[i:m.start()].replace("\\", "\\\\").replace("|", "\\|"))
+        close = re.compile(f"(?<!`){m.group()}(?!`)").search(text, m.end())
+        if close is None:
+            out.append(m.group())
+            i = m.end()
+            continue
+        out.append(m.group() + text[m.end():close.start()].replace("|", "\\|") + close.group())
+        i = close.end()
+    return "".join(out)
 
 
 def code_cell(x: Any) -> str:

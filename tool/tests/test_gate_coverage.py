@@ -147,6 +147,23 @@ class CodeCellTest(unittest.TestCase):
         self.assertEqual((commands.code_cell(None), commands.code_cell("  ")), ("", ""))
 
 
+class CellCodeSpanTest(unittest.TestCase):
+    """Free text of a reviewer (a claim) can hold a code span. Its backslashes stay single there."""
+
+    def test_a_backslash_in_a_code_span_stays_single(self):
+        self.assertEqual(commands.cell("gives `'\\n'` not C:\\x"), "gives `'\\n'` not C:\\\\x")
+
+    def test_a_bar_in_a_code_span_gets_the_table_escape(self):
+        self.assertEqual(commands.cell("`a|b` c|d"), "`a\\|b` c\\|d")
+
+    def test_a_longer_fence_closes_only_on_a_run_of_its_length(self):
+        self.assertEqual(commands.cell("``a`\\b``"), "``a`\\b``")
+
+    def test_a_backtick_with_no_close_is_plain_text(self):
+        self.assertEqual(commands.cell("a ` b\\c"), "a ` b\\\\c")
+        self.assertEqual(commands.cell("``a`\\b"), "``a`\\\\b")
+
+
 class ReportNotReviewedTest(unittest.TestCase):
     AUDIT = {"repo": "/r", "commit": "0" * 40}
 
