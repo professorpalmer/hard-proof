@@ -814,10 +814,11 @@ recovery changes nothing. A lost `snapshot/` is copied from a slot that holds
 the snapshot, else written again from the audited commit.
 
 An audit folder of hpflow 0.7 or older has the snapshot only in `src/`, and
-its stored results have that path. The first command copies `src/` to
-`snapshot/`. The stored results stay valid, as each run is still at `src/`.
-A 0.7 folder with `src.incomplete` (an `init` that stopped) has a partial
-`src/`, so its snapshot is written from the commit of `audit.json` instead.
+its stored results have that path. Its repros ran in `src/` and could change
+files there. So the first command writes `snapshot/` from the commit of
+`audit.json`, not from `src/`. The stored results stay valid, as each run is
+still at `src/`. Only when git cannot write that commit (the repository
+moved) is `src/` copied, as it is then the only copy of the source.
 
 Model names: on the `claude-code` adapter, `haiku`, `sonnet` and `opus` map to
 `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`. A full model id

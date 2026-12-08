@@ -884,6 +884,158 @@ class RoundSixTest(Folder):
         snap = slot.snapshot(self.out)
         self.assertEqual(self.text(snap), "X = 'commit'\n")
 
+class RoundSevenTest(Folder):
+    def legacy_audit(self, repo: Path, commit: str) -> None:
+        (self.out / "audit.json").write_text(json.dumps({"repo": str(repo), "commit": commit, "paths": ["pkg"]}))
+
+    def test_the_snapshot_of_hpflow_0_7_comes_from_the_commit_not_from_a_changed_slot(self):
+        repo = tree_with(self.base / "repo", "X = 'commit'\n")
+        self.legacy_audit(repo, git_repo(repo))
+        # A 0.7 repro ran in the slot and changed it.
+        (self.out / "src" / "pkg" / "__init__.py").write_text("X = 999\n", encoding="utf-8")
+        self.assertEqual(self.text(slot.snapshot(self.out)), "X = 'commit'\n")
+        with slot.held(self.out) as here:
+            self.assertEqual(self.text(here), "X = 'commit'\n")
+
+    def test_the_slot_of_hpflow_0_7_is_copied_when_git_cannot_write_the_commit(self):
+        repo = tree_with(self.base / "repo", "X = 'commit'\n")
+        self.legacy_audit(repo, git_repo(repo))
+        slot.remove(repo)
+        self.assertEqual(self.text(slot.snapshot(self.out)), "X = 'snapshot'\n")
+
+    def test_a_failed_init_on_a_folder_of_hpflow_0_7_leaves_the_slot_usable(self):
+        repo = tree_with(self.base / "repo", "X = 'commit'\n")
+        commit = git_repo(repo)
+        self.legacy_audit(repo, commit)
+        ctx = commands.Context(self.out, None)
+        with mock.patch.object(commands, "write_commit", return_value=(1, "smudge filter failed")):
+            with self.assertRaises(common.StepError):
+                commands.cmd_init(ctx, str(repo), commit, None, None, None)
+        self.assertFalse((self.out / "src.incomplete").exists())
+        # Git still cannot write the commit: the intact slot is the snapshot.
+        slot.remove(repo)
+        self.assertEqual(self.text(slot.snapshot(self.out)), "X = 'snapshot'\n")
+
+    @unittest.skipIf(WINDOWS, "a backslash is a separator on Windows")
+    def test_a_second_init_keeps_a_stored_path_with_a_backslash(self):
+        repo = self.base / "repo"
+        (repo / "c\\d").mkdir(parents=True)
+        (repo / "c\\d" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+        commit = git_repo(repo)
+        ctx = commands.Context(self.base / "out2", None)
+        first = commands.cmd_init(ctx, str(repo), commit, None, None, None)
+        second = commands.cmd_init(ctx, str(repo), commit, None, None, None)
+        self.assertEqual(first["audit"]["paths"], ["c\\d"])
+        self.assertEqual(second["audit"]["paths"], ["c\\d"])
+
+    def test_an_interrupted_commit_tree_leaves_no_part_folder(self):
+        repo = tree_with(self.base / "repo", "X = 1\n")
+        commit = git_repo(repo)
+        ctx = commands.Context(self.out, None)
+        with mock.patch.object(commands, "write_commit", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                commands.commit_tree(ctx, repo, commit, ["pkg"], "gate")
+        self.assertEqual([p.name for p in (self.out / "gate").iterdir()], [])
+        tree = commands.commit_tree(ctx, repo, commit, ["pkg"], "gate")
+        self.assertEqual(self.text(tree), "X = 1\n")
+
+    @unittest.skipIf(WINDOWS, "a pid is not tested on Windows")
+    def test_the_part_folder_of_a_killed_run_is_removed(self):
+        repo = tree_with(self.base / "repo", "X = 1\n")
+        commit = git_repo(repo)
+        ctx = commands.Context(self.out, None)
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            name = f"{commit[:12]}-{common.digest('paths', 'pkg')[-8:]}"
+            gone = self.out / "gate" / f"{name}.part-{dead.pid}-1"
+            kept = self.out / "gate" / f"{name}.part-{live.pid}-1"
+            for part in (gone, kept):
+                part.mkdir(parents=True)
+            commands.commit_tree(ctx, repo, commit, ["pkg"], "gate")
+            self.assertFalse(gone.exists())
+            self.assertTrue(kept.exists())
+        finally:
+            live.kill()
+            live.wait()
+
+    def test_bug_text_lists_the_result_of_each_claim(self):
+        bug = {"id": "b1", "function": "f", "claims": [1, 2], "what_goes_wrong": "w", "claim": "c",
+               "result_now": "'one'", "caller": "x", "fix_idea": "i",
+               "repros": [{"k": 1, "result_now": "'one'"}, {"k": 2, "result_now": "'two'"}]}
+        text = commands.bug_text([bug])
+        self.assertIn("Result now of claim 1: 'one'", text)
+        self.assertIn("Result now of claim 2: 'two'", text)
+        # A bug with no list of repros keeps the one result.
+        text = commands.bug_text([dict(bug, repros=[])])
+        self.assertIn("Result now: 'one'", text)
+
+    def test_the_fix_briefs_do_not_pass_a_bug_that_the_worker_calls_by_design(self):
+        from hpflow import briefs
+        self.assertNotIn("shown to be by design", briefs.BUILD)
+        self.assertIn("hpf waive", briefs.BUILD)
+        self.assertNotIn("by design", briefs.JUDGE)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "sys.orig_argv is new in Python 3.10")
+    def test_the_repro_does_not_see_the_interpreter_arguments_of_the_runner(self):
+        repro = self.base / "r.py"
+        repro.write_text("import sys\n\n\ndef run():\n    return repr(sys.orig_argv[1:] == sys.argv)\n",
+                         encoding="utf-8")
+        got = run_snippet(self.other, repro, self.base / "home", sys.executable)
+        self.assertEqual(got.get("result"), "True", got)
+
+    @unittest.skipIf(WINDOWS, "the watch runs only on POSIX")
+    def test_the_watch_ends_the_repro_when_it_cannot_write_its_group_file(self):
+        pid_file = self.base / "pid"
+        code = f"import os, time\nopen({str(pid_file)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+        read, write = os.pipe()
+        try:
+            watch = subprocess.run([sys.executable, "-I", "-c", common.WATCHER, str(read),
+                                    str(self.base / "gone" / "group"), "60", "null", sys.executable, "-c", code],
+                                   pass_fds=(read,), capture_output=True, timeout=60)
+        finally:
+            os.close(read)
+            os.close(write)
+        self.assertNotEqual(watch.returncode, 0)
+        deadline = time.time() + 10
+        alive = True
+        while alive and time.time() < deadline:
+            try:
+                os.kill(int(pid_file.read_text()), 0)
+                time.sleep(0.1)
+            except (ProcessLookupError, ValueError, FileNotFoundError):
+                alive = False
+        self.assertFalse(alive)
+
+    def test_a_test_file_too_deep_for_the_parser_is_not_related(self):
+        self.assertFalse(fixcheck.imports_module("x = " + "-" * 100000 + "1\n", "mod"))
+
+    def test_a_root_test_that_imports_the_module_is_related_with_a_nested_tests_folder(self):
+        tree = tree_with(self.base / "wt", "")
+        (tree / "pkg" / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+        (tree / "pkg" / "tests").mkdir()
+        (tree / "tests").mkdir()
+        (tree / "tests" / "test_util.py").write_text("from pkg.mod import f\n", encoding="utf-8")
+        # Only an import counts in the root folder: this test has the name of the module and tests another one.
+        (tree / "tests" / "test_mod.py").write_text("import json\n", encoding="utf-8")
+        got = fixcheck.related_tests({"tests_dir": "pkg/tests"}, tree, "pkg/mod.py", tree / "pkg" / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_util.py"])
+
+    def test_a_relative_import_of_a_helper_does_not_relate_a_module_of_the_same_name(self):
+        tree = self.base / "wt"
+        (tree / "app").mkdir(parents=True)
+        (tree / "app" / "core.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+        (tree / "tests" / "core").mkdir(parents=True)
+        (tree / "tests" / "core" / "helpers.py").write_text("x = 1\n", encoding="utf-8")
+        (tree / "tests" / "core" / "test_other.py").write_text("from .helpers import x\n", encoding="utf-8")
+        (tree / "tests" / "core" / "test_uses.py").write_text("from app.core import f\n", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "app/core.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_uses.py"])
+        self.assertTrue(fixcheck.imports_module("from .. import f\n", "pkg", ("pkg", "tests"), ("pkg",)))
+        self.assertTrue(fixcheck.imports_module("from .. import mod\n", "mod", ("pkg", "tests"), ("pkg", "mod")))
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

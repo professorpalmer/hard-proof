@@ -66,18 +66,23 @@ def module_name(file: str) -> str:
     return path.parent.name if path.stem == "__init__" else path.stem
 
 
-def imports_module(source: str, stem: str, package: Sequence[str] = ()) -> bool:
+def imports_module(source: str, stem: str, package: Sequence[str] = (), module: Sequence[str] = ()) -> bool:
     """True when a test file imports the module `stem` in any form: `import mod`, `import pkg.mod`,
     `from pkg.mod import f`, `from mod import f`, `from pkg import a, mod`, with or without `as`, and a relative
     import (`from .. import f` in `pkg/tests`) that names it. `package`: the folders of the test file, from the root
     of the tree, which a relative import starts from.
 
+    `module`: the path of the module from the root of the tree (`("pkg", "mod")` for `pkg/mod.py`). With it, a
+    relative import counts only when it names that module or a name in it. A folder of the test tree that only
+    has the name of the stem (`from .helpers import x` in `tests/core`) is not the module `app/core.py`.
+
     The Python parser reads the imports, so the form of the line does not matter. A file that does not parse
-    has no import that Python can run, so it is not related."""
+    has no import that Python can run, so it is not related. A file too deep for the parser is not related either."""
     try:
         tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
+    module = list(module)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             if any(stem in alias.name.split(".") for alias in node.names):
@@ -88,7 +93,11 @@ def imports_module(source: str, stem: str, package: Sequence[str] = ()) -> bool:
                 continue
             name = (node.module or "").split(".")
             if node.level and node.level - 1 <= len(package):
-                name = [*package[:len(package) - node.level + 1], *name]
+                name = [p for p in (*package[:len(package) - node.level + 1], *name) if p]
+                if module:
+                    if any(c[:len(module)] == module for c in (name, *([*name, a.name] for a in node.names))):
+                        return True
+                    continue
             if stem in name or any(alias.name == stem for alias in node.names):
                 return True
     return False
@@ -123,18 +132,25 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     # searched as a whole. Not the root: it holds each other folder of the repository (a venv also).
     top = Path(file).parts[:1] if len(Path(file).parts) > 1 else ()
     dirs += [(tree / top[0], True)] if top else []
+    # The root `tests` folder when `tests_dir` is another one (`pkg/tests`): a test there can import the module. Only
+    # an import counts there, not the name: a test of the same name can test the module of another package.
+    root_tests = tree / "tests"
+    dirs += [(root_tests, True)] if root_tests != dirs[0][0] else []
+    parts = Path(file).with_suffix("").parts
+    module = parts[:-1] if parts[-1:] == ("__init__",) else parts
     seen = set()
     found: List[Path] = []
     for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):
         find = tests_dir.rglob if deep else tests_dir.glob
+        by_name = tests_dir != root_tests or root_tests == dirs[0][0]
         # A file named *_test.py is a test file too (see common.is_test_file).
         for t in sorted(set(find("test_*.py")) | set(find("*_test.py"))):
             if t == test_file or t in seen:
                 continue
             seen.add(t)
             text = t.read_text(encoding="utf-8-sig", errors="replace")
-            if stem and (part in f"_{test_name(t.stem)}_"
-                         or imports_module(text, stem, t.relative_to(tree).parent.parts)):
+            if stem and ((by_name and part in f"_{test_name(t.stem)}_")
+                         or imports_module(text, stem, t.relative_to(tree).parent.parts, module)):
                 found.append(t)
     return found
 

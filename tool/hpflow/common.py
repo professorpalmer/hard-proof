@@ -420,14 +420,20 @@ try:
 except OSError as e:
     sys.stderr.write(str(e))
     os._exit(127)
-with open(group_file + ".part", "w") as f:
-    f.write(str(child.pid))
-os.replace(group_file + ".part", group_file)
 def end():
     try:
         os.killpg(child.pid, signal.SIGKILL)
     except OSError:
         pass
+# hpflow can remove the folder of the group file on a Ctrl-C while the repro starts. Then no one can end the group
+# with that file, and the watch of the pipe does not run yet, so the watch ends the group itself.
+try:
+    with open(group_file + ".part", "w") as f:
+        f.write(str(child.pid))
+    os.replace(group_file + ".part", group_file)
+except BaseException:
+    end()
+    raise
 def watch():
     try:
         while os.read(fd, 1):
@@ -463,6 +469,10 @@ root, path, result_file = sys.argv[1:4]
 # The snippet and the code under test see the command line of `python <snippet>`, not the arguments of the runner:
 # code that reads its command line (argparse) must not get them.
 sys.argv = [path]
+# From Python 3.10, code can read the command line of the interpreter in sys.orig_argv (to start itself again, for
+# example), so it gets the same `python <snippet>`.
+if hasattr(sys, "orig_argv"):
+    sys.orig_argv = [sys.orig_argv[0], path]
 sys.path.insert(0, root)
 sys.dont_write_bytecode = True
 ns = {}

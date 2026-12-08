@@ -22,9 +22,10 @@ next hold fills the slot again from the snapshot.
 
 A folder that a process holds open cannot be removed on Windows, so a removal there is tried again for some seconds.
 
-An audit folder of hpflow 0.7 or older has the snapshot only in `<out>/src`. The first call copies it to
-`<out>/snapshot`, under the lock. A lost snapshot is written again from the audited commit. An audit folder that
-never had a snapshot does not get one: there a run on another tree leaves the slot empty.
+An audit folder of hpflow 0.7 or older has the snapshot only in `<out>/src`, where its repros could change it. The
+first call writes `<out>/snapshot` from the audited commit, under the lock, and copies the slot only when git cannot
+write that commit. A lost snapshot is written again from the audited commit. An audit folder that never had a
+snapshot does not get one: there a run on another tree leaves the slot empty.
 """
 from __future__ import annotations
 
@@ -247,30 +248,42 @@ def _fill(out: Path, tree: Path, paths: Optional[List[str]], value: str) -> None
 def _write_snapshot(out: Path) -> None:
     """Make `<out>/snapshot` when it is not there. Hold the lock.
 
-    With no marker, the slot is the snapshot of an audit folder of hpflow 0.7 or older, so it is copied. A marker
-    that says that the slot holds the snapshot as it got it gives the same copy. Else a marker that records a
-    snapshot shows that it is lost, and it is written again from the commit of audit.json. A 0.7 folder with
-    `src.incomplete` gets the same rebuild. Else the folder never had one."""
+    With no marker, the folder is an audit folder of hpflow 0.7 or older. Its repros ran in the slot and could
+    change it, so the snapshot is written from the commit of audit.json, not copied from the slot. When git cannot
+    write that commit (audit.json names none, or the repository moved), the slot is the only copy of the source, so
+    it is copied. A slot that a killed 0.7 `init` left with `src.incomplete` is partial and is never copied.
+    A marker that says that the slot holds the snapshot as it got it gives a copy too. Else a marker that records
+    a snapshot shows that it is lost, and it is written again from the commit. Else the folder never had one."""
     snap = out / SNAPSHOT
     if snap.is_dir():
         return
     part = out / (SNAPSHOT + ".part")
     remove(part)
     legacy = not (out / MARK).exists()
+    audit = read_json(out / "audit.json")
+    known = (isinstance(audit, dict) and bool(audit.get("repo")) and bool(audit.get("commit"))
+             and isinstance(audit.get("paths"), list))
     # A killed `init` of hpflow 0.7 leaves `src.incomplete` beside a partial slot: that slot is no snapshot.
-    torn = legacy and (out / "src.incomplete").exists()
-    if (out / SLOT).is_dir() and not torn and (legacy or clean(out)):
-        _copy(out / SLOT, part, None)
+    copyable = (out / SLOT).is_dir() and (not (out / "src.incomplete").exists() if legacy else clean(out))
+    if legacy:
+        # A 0.7 folder with no slot and no `src.incomplete` never had a snapshot.
+        had = (out / SLOT).is_dir() or (out / "src.incomplete").exists()
     else:
-        audit = read_json(out / "audit.json")
-        if not ((torn or _record(out).get("snapshot") is True) and isinstance(audit, dict) and audit.get("repo")
-                and audit.get("commit") and isinstance(audit.get("paths"), list)):
-            return
+        had = _record(out).get("snapshot") is True
+    detail = "audit.json names no commit"
+    if known and had and (legacy or not copyable):
         part.mkdir(parents=True)
         code, detail = write_commit(Path(audit["repo"]), audit["commit"], audit["paths"], part, out / "snapshot.index")
-        if code != 0:
-            remove(part)
-            raise UsageError(f"the snapshot of {out} is lost, and git cannot write it again: {detail[-300:]}")
+        if code == 0:
+            part.rename(snap)
+            return
+        remove(part)
+    if not copyable:
+        if known and had:
+            what = "is an audit folder of hpflow 0.7 or older with a partial slot" if legacy else "has lost its snapshot"
+            raise UsageError(f"{out} {what}, and git cannot write the audited commit: {detail[-300:]}")
+        return
+    _copy(out / SLOT, part, None)
     part.rename(snap)
 
 
@@ -292,8 +305,8 @@ def settle(out: Path) -> None:
 def snapshot(out: Path) -> Path:
     """The path of the snapshot of the audit folder `out`: `<out>/snapshot`. The folder can be missing.
 
-    The first call on an audit folder of hpflow 0.7 or older copies its snapshot from the slot, and a call on a
-    folder whose marker records a lost snapshot writes it again. When the marker says that the slot holds another
+    The first call on an audit folder of hpflow 0.7 or older writes its snapshot from the audited commit, and a call
+    on a folder whose marker records a lost snapshot writes it again. When the marker says that the slot holds another
     tree, the call does not wait for the lock: a holder of another tree made the snapshot before it filled the slot,
     and that holder can be a caller of this function in the same thread. When no process holds the lock, the holder
     stopped, and the call writes the snapshot."""

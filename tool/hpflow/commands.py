@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import difflib
+import glob
 import hashlib
 import io
 import os
@@ -205,6 +206,9 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
         return git(root, "cat-file", "-e", f"{commit}:{p}")[0] == 0
 
     old = read_json(ctx.out / "audit.json")
+    # Only the paths of --paths and --import-root are user text. The stored paths are already in the form of the
+    # repository, and a second pass through `repo_path` can change them (a backslash in a folder name on POSIX).
+    given, given_root = bool(paths), import_root is not None
     if old and old.get("commit") == commit:
         # A second `init` of the same commit keeps each option that it does not give: the repair that
         # `project_python` names gives only --python. Paths found below another --import-root are not kept.
@@ -214,7 +218,7 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
         if import_root is None:
             import_root = old.get("import_root")
         test_cmd = test_cmd or old.get("test_cmd")
-    import_root = repo_path(import_root or ".", "--import-root")
+    import_root = repo_path(import_root or ".", "--import-root") if given_root else (import_root or "")
     if import_root and not present(import_root):
         raise UsageError(f"the import root {import_root} is not in {commit[:12]}")
     if import_root and git(root, "cat-file", "-t", f"{commit}:{import_root}")[1].strip() != "tree":
@@ -222,7 +226,7 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
         raise UsageError(f"--import-root takes a folder, and {import_root} is a file")
     if paths:
         # One entry for each path, in the order of the option: `pkg` and `pkg/` are one path.
-        paths = list(dict.fromkeys(repo_path(p, "--paths") for p in paths))
+        paths = list(dict.fromkeys(repo_path(p, "--paths") if given else p for p in paths))
         if "" in paths:
             raise UsageError("--paths takes folders and files of the repository, not the repository root")
         missing = [p for p in paths if not present(p)]
@@ -260,7 +264,9 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
     snapshot = "kept"
     # The marker stays until the new audit.json is written: a killed or interrupted rewrite leaves a partial snapshot
     # beside the old audit.json, and the next `init` must not keep it.
-    incomplete = ctx.out / "src.incomplete"
+    # Not `src.incomplete`: in a folder of hpflow 0.7 that name says that the slot is partial, and a failed `init`
+    # here leaves the slot as it was.
+    incomplete = ctx.out / "snapshot.incomplete"
     # `ctx.src` is not read: its read can write a lost snapshot from the repository path of the old audit.json,
     # and this call writes the snapshot anyway.
     if ctx.redo or not old or old.get("paths") != paths or not (ctx.out / slot.SNAPSHOT).is_dir() or incomplete.exists():
@@ -309,6 +315,9 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
             report["set_aside"] = {"folder": str(aside), "files": moved}
     write_json(ctx.out / "audit.json", audit)
     incomplete.unlink(missing_ok=True)
+    if snapshot == "written":
+        # The marker of a stopped `init` of hpflow 0.7: the slot now holds the new snapshot.
+        (ctx.out / "src.incomplete").unlink(missing_ok=True)
     return report
 
 
@@ -1045,6 +1054,26 @@ def range_refs(repo: Path, changed: str) -> Tuple[str, str]:
     return ids[0], ids[1]
 
 
+def remove_dead_parts(tree: Path) -> None:
+    """Remove the part folders of `tree` that a killed process left: their process no longer runs.
+
+    Only on POSIX, where signal 0 only asks if a process runs. On Windows `os.kill` ends the process, so the part
+    folders of a killed run stay there. A process that now has the pid of a dead run keeps its folder too."""
+    if WINDOWS:
+        return
+    for part in tree.parent.glob(f"{glob.escape(tree.name)}.part-*"):
+        pid = part.name[len(tree.name) + len(".part-"):].split("-")[0]
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            slot.remove(part)
+        except OSError:
+            # The process runs as another user.
+            continue
+
+
 def commit_tree(ctx: Context, repo: Path, commit: str, paths: List[str], kind: str) -> Path:
     """The folder `<out>/<kind>/<commit>-<paths>` with the audited paths of a commit. A path that the commit does
     not have is left out. The folder is written one time. The paths are a part of the name: an `init` with other
@@ -1058,10 +1087,15 @@ def commit_tree(ctx: Context, repo: Path, commit: str, paths: List[str], kind: s
     own = f"{os.getpid()}-{threading.get_ident()}"
     part = tree.with_name(f"{tree.name}.part-{own}")
     index = ctx.out / f"{kind}.{own}.index"
+    remove_dead_parts(tree)
     slot.remove(part)
     part.mkdir(parents=True)
     try:
         code, detail = write_commit(repo, commit, paths, part, index)
+    except BaseException:
+        # Ctrl-C too: no later run has the name of this part folder, so it must go now.
+        slot.remove(part)
+        raise
     finally:
         for f in (index, index.with_name(index.name + ".lock")):
             f.unlink(missing_ok=True)
@@ -1649,9 +1683,13 @@ def slug_of(file: str, unique: bool = False) -> str:
 def bug_text(bugs: List[Dict[str, Any]]) -> str:
     rows = []
     for b in bugs:
+        # Each repro file `<id>_claim_<k>.py` has its own result now: the claims of one bug can give other results.
+        results = "".join(f"  Result now of claim {rp['k']}: {rp['result_now']}\n" for rp in b.get("repros") or [])
+        if not results:
+            results = f"  Result now: {b['result_now']}\n"
         rows.append(f"- Bug `{b['id']}` in `{b['function']}` (claims {', '.join(str(k) for k in b['claims'])}).\n"
                     f"  What goes wrong: {b['what_goes_wrong']}\n  The review said: {b['claim']}\n"
-                    f"  Result now: {b['result_now']}\n  A caller that reaches it: {b['caller']}\n"
+                    f"{results}  A caller that reaches it: {b['caller']}\n"
                     f"  Fix idea of a reviewer (not binding): {b['fix_idea']}")
     return "\n".join(rows)
 
