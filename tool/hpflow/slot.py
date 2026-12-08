@@ -165,8 +165,12 @@ def _open_up(path: Path) -> None:
     take them, and then the entries cannot be removed. A link is not followed. A permission that cannot be given
     makes the removal fail later, with its own error."""
     def own(entry: str) -> None:
-        if not os.path.islink(entry) and not os.access(entry, os.R_OK | os.W_OK | os.X_OK):
-            os.chmod(entry, os.stat(entry).st_mode | OPEN)
+        try:
+            if not os.path.islink(entry) and not os.access(entry, os.R_OK | os.W_OK | os.X_OK):
+                os.chmod(entry, os.stat(entry).st_mode | OPEN)
+        except OSError:
+            # A path longer than PATH_MAX, or a mode that cannot change: the removal decides if the tree can go.
+            pass
     own(str(path))
     for top, dirs, _ in os.walk(path):
         for name in dirs:

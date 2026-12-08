@@ -585,6 +585,14 @@ except BaseException as e:
               "where": traceback.format_exc().split("\n")[-4:-1]}
     if not called:
         result["before_run"] = True
+    # A failed import below a function of the tree (a lazy import in the code under test) is not a failed import of
+    # the repro: the repro reached the code.
+    tb = e.__traceback__
+    while tb is not None:
+        if in_tree(tb.tb_frame.f_code.co_filename) and tb.tb_frame.f_code.co_name != "<module>":
+            result["in_code"] = True
+            break
+        tb = tb.tb_next
     name = failed_import(e, e.__traceback__)
     if name:
         result["not_imported"] = name
@@ -694,8 +702,8 @@ def repro_state(got: Dict[str, Any], result_before: str, flags_before: Optional[
 
     "same": the old result, so the bug is there. "new": another result, or an exception of the code under test.
     "unknown": the repro did not run to an answer (a timeout, a name that the new code does not have, or no
-    result, a module of the code that does not import, or a call whose arguments do not fit the new code), so it does
-    not show that the bug is closed.
+    result, a module of the code that does not import, a call whose arguments do not fit the new code, or an error
+    of the top level of the repro before run()), so it does not show that the bug is closed.
 
     `flags_before`: the `run_flags` of the run on the code under audit. The old result can be a caught exception
     class, so the same result after a call that no longer fits, or an import that now fails, did not reach the code.
@@ -708,7 +716,9 @@ def repro_state(got: Dict[str, Any], result_before: str, flags_before: Optional[
         # A repro that catches an exception and returns its class name can return the import error of a removed name.
         missing = result in [q + n + q for n in MISSING for q in ("", "'", '"')]
         return "unknown" if missing or got.get("not_bound") or got.get("not_imported") else "new"
-    return "unknown" if got.get("error") in NO_ANSWER or got.get("not_imported") or got.get("not_bound") else "new"
+    # An error of the top level of the repro file came before run() was called, so it says nothing about the code.
+    return ("unknown" if got.get("error") in NO_ANSWER or got.get("not_imported") or got.get("not_bound")
+            or got.get("before_run") else "new")
 
 
 def apply_cost_rule(steps: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:

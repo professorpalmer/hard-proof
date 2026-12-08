@@ -147,8 +147,12 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     parts = Path(file).with_suffix("").parts
     module = parts[:-1] if parts[-1:] == ("__init__",) else parts
     # A name of the standard library that the tree also has at its import root can be the module of the tree.
-    base = tree / (spec.get("import_root") or "")
+    root = spec.get("import_root") or ""
+    base = tree / root
     stdlib = {n for n in STDLIB if not (base / n).exists() and not (base / f"{n}.py").exists()}
+    # The changed module itself is a module of the tree, also when the change deleted or renamed it.
+    rel = Path(file).relative_to(root) if root and Path(file).is_relative_to(root) else Path(file)
+    stdlib.discard(rel.parts[0][:-3] if rel.parts[0].endswith(".py") else rel.parts[0])
     seen = set()
     found: List[Path] = []
     for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):

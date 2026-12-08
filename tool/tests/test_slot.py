@@ -1253,6 +1253,52 @@ class RoundNineTest(Folder):
         self.assertIn("fails for that bug while its repro gives the listed result", briefs.BUILD)
 
 
+class RoundTenTest(Folder):
+    def test_a_lazy_import_that_fails_in_the_code_is_an_error_of_run(self):
+        tree = tree_with(self.base / "lazy", "def f():\n    from pkg import broken\n    return broken\n")
+        (tree / "pkg" / "broken.py").write_text("missing_name\n", encoding="utf-8")
+        repro = self.base / "r.py"
+        repro.write_text("from pkg import f\n\n\ndef run():\n    return f()\n", encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertEqual((got.get("error"), got.get("in_code"), bool(got.get("not_imported"))), ("NameError", True, True))
+        ctx = commands.Context(self.out, None)
+        with mock.patch.object(commands, "run_snippet", return_value=got):
+            row = commands.repro_grade(ctx, repro, sys.executable, 60, "")
+        self.assertTrue(row["reason"].startswith("run() raised NameError"), row)
+
+    def test_an_error_of_the_top_level_of_the_repro_does_not_close_a_bug(self):
+        got = {"ok": False, "error": "KeyError", "message": "'x'", "before_run": True}
+        self.assertEqual(common.repro_state(got, "'old'", []), "unknown")
+        # An error that run() raised is still a new result.
+        self.assertEqual(common.repro_state({"ok": False, "error": "KeyError", "message": "'x'"}, "'old'", []), "new")
+
+    def test_a_folder_deeper_than_path_max_is_removed(self):
+        if WINDOWS:
+            self.skipTest("the limit of a path differs on Windows")
+        top = self.base / "deep"
+        top.mkdir()
+        here = top
+        # Each step goes in by a relative name, so the full path can be longer than PATH_MAX.
+        cwd = os.getcwd()
+        try:
+            os.chdir(top)
+            for _ in range(int(os.pathconf("/", "PC_PATH_MAX")) // 100 + 2):
+                os.mkdir("d" * 99)
+                os.chdir("d" * 99)
+        finally:
+            os.chdir(cwd)
+        slot.remove(here)
+        self.assertFalse(here.exists())
+
+    @unittest.skipIf(sys.version_info < (3, 10), "Python 3.9 has no list of the standard library modules")
+    def test_a_test_of_a_deleted_module_with_a_standard_library_name_is_related(self):
+        tree = self.base / "wt"
+        (tree / "tests").mkdir(parents=True)
+        (tree / "tests" / "test_api.py").write_text("import secrets\n", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "secrets.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_api.py"])
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

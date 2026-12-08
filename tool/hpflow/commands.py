@@ -768,7 +768,7 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
     elif got.get("error") == "no output":
         # The interpreter stopped (os._exit, a crash), so nothing was raised.
         reason = "the repro process ended without a result" + (f": {got.get('message')}" if got.get("message") else "")
-    elif got.get("not_imported") and (got.get("error") in MISSING or got.get("before_run")):
+    elif got.get("not_imported") and not got.get("in_code") and (got.get("error") in MISSING or got.get("before_run")):
         # A module of the tree can raise another error at its top level. When that stops the import of the repro,
         # run() is never called, so "run() raised" would be false.
         reason = f"the repro cannot import the function: {got.get('error')}: {got.get('message')}"
