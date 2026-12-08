@@ -359,7 +359,7 @@ class ThreadAfterRunTest(unittest.TestCase):
 
     def test_a_run_that_does_not_return_still_times_out(self):
         got = self.run_snippet_text("import time\n\n\ndef run():\n    time.sleep(30)\n    return 1\n")
-        self.assertEqual(got.get("error"), "timeout", got)
+        self.assertEqual(got.get("error"), "time limit", got)
 
 
 class CaughtSyntaxErrorTest(unittest.TestCase):

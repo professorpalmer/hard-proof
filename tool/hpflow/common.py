@@ -430,10 +430,13 @@ try:
     sys.settrace(trace)
     try:
         exec(code, ns)
-        out = ns["run"]()
+        has_run = "run" in ns
+        out = ns["run"]() if has_run else None
     finally:
         sys.settrace(None)
-    result = {"ok": True, "result": out if isinstance(out, str) else repr(out)}
+    # A marker of the runner has a space, so no class name of an exception is equal to it.
+    result = ({"ok": True, "result": out if isinstance(out, str) else repr(out)} if has_run
+              else {"ok": False, "error": "no run", "message": "the repro file defines no run() function"})
 except BaseException as e:
     result = {"ok": False, "error": type(e).__name__, "message": str(e)[:300],
               "where": traceback.format_exc().split("\n")[-4:-1]}
@@ -458,7 +461,7 @@ with open(result_file, "w", encoding="utf-8") as handle:
 
 MISSING = ("ImportError", "AttributeError", "ModuleNotFoundError", "NameError")
 # A repro with one of these results did not run to an answer, so it says nothing about the code.
-NO_ANSWER = ("timeout", "no output") + MISSING
+NO_ANSWER = ("time limit", "no output", "no run") + MISSING
 
 
 def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: float = 60,
@@ -484,21 +487,74 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
             result = None
     # A thread that is not a daemon can keep the interpreter alive after run() returned and its result was written.
     if code is None and not (isinstance(result, dict) and isinstance(result.get("ok"), bool)):
-        return {"ok": False, "error": "timeout", "message": f"run() did not return in {timeout} seconds"}
+        # The markers of the runner have a space, so no class name of an exception (socket.timeout) is equal to one.
+        return {"ok": False, "error": "time limit", "message": f"run() did not return in {timeout} seconds"}
     if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
         # The process ended before it wrote a result: the snippet or the code under test stopped the interpreter.
         return {"ok": False, "error": "no output", "message": err[-300:]}
     return result
 
 
-def snapshot_result(result: str, tree: Path, src: Path) -> str:
+def snapshot_result(result: str, tree: Path, src: Path, expected: Optional[str] = None) -> str:
     """`result` with each path of `tree` written as the same path of the audit snapshot `src`.
 
     `result_now` was recorded in the snapshot, so a path of another tree in a result is that path, not a new
-    result. The path is mapped in each form of `path_forms`."""
-    for x, y in zip(path_forms(tree), path_forms(src)):
-        result = result.replace(x, y)
-    return result
+    result. The path is mapped in each form of `path_forms`.
+
+    When `tree` has no character that repr() escapes and `src` has one, several forms of `tree` are one text, and
+    the text does not tell a path that a repr() quoted from one that a message quoted by hand. So the quotes around
+    each place of the path also give a mapping, and it is taken only when it gives `expected`, the stored result."""
+    forms, targets = path_forms(tree), path_forms(src)
+    plain = result
+    for x, y in zip(forms, targets):
+        plain = plain.replace(x, y)
+    if expected is None or plain == expected:
+        return plain
+    for i, x in enumerate(forms):
+        same = [j for j, f in enumerate(forms) if f == x]
+        if len({targets[j] for j in same}) == 1 or not x:
+            result = result.replace(x, targets[i])
+            continue
+        spans = [m.span() for m in re.finditer(re.escape(x), result)]
+        parts, last = [], 0
+        for (start, end), kind in zip(spans, quoted_kinds(result, spans)):
+            # Each text of `path_forms` gives 5 forms: as text, in repr with `"`, with `'`, in bytes with `"`, with `'`.
+            parts += [result[last:start], next((targets[j] for j in same if j >= 2 and (j - 2) % 5 == kind), targets[i])]
+            last = end
+        result = "".join(parts) + result[last:]
+    return result if result == expected else plain
+
+
+def quoted_kinds(text: str, spans: List[Tuple[int, int]]) -> List[int]:
+    """The kind of the literal that holds each span of `text`, in one pass: 0 for none, 1 and 2 for a text in `"`
+    and in `'`, 3 and 4 for bytes in `"` and in `'`. A quote after a letter or a digit (an apostrophe in a word)
+    opens no literal, and repr() puts a text in `"` only when it holds an apostrophe."""
+    kinds: List[int] = []
+    quote, i, opened = "", 0, 0
+    # Whether the literal in `"` that opened at a place holds an apostrophe, so a literal is read once.
+    has_apostrophe: Dict[int, bool] = {}
+    for start, end in spans:
+        while i < start:
+            c = text[i]
+            if quote and c == "\\":
+                i += 1
+            elif quote and c == quote:
+                quote = ""
+            elif not quote and c in "'\"" and (i == 0 or not text[i - 1].isalnum() or (
+                    text[i - 1] in "bB" and (i == 1 or not text[i - 2].isalnum()))):
+                quote, opened = c, i
+            i += 1
+        data = opened > 0 and text[opened - 1] in "bB"
+        if not quote:
+            kinds.append(0)
+        elif quote == '"':
+            if opened not in has_apostrophe:
+                close = text.find('"', end)
+                has_apostrophe[opened] = "'" in text[opened:close if close >= 0 else len(text)]
+            kinds.append((3 if data else 1) if has_apostrophe[opened] else 0)
+        else:
+            kinds.append(4 if data else 2)
+    return kinds
 
 
 def path_forms(path: Path) -> List[str]:

@@ -317,7 +317,7 @@ class ReproResultTest(unittest.TestCase):
         self.assertEqual(repro_state({"ok": True, "result": "1"}, "1"), "same")
         self.assertEqual(repro_state({"ok": True, "result": "2"}, "1"), "new")
         self.assertEqual(repro_state({"ok": False, "error": "ValueError"}, "1"), "new")
-        for error in ("timeout", "no output", "ImportError", "ModuleNotFoundError", "AttributeError", "NameError"):
+        for error in ("time limit", "no output", "ImportError", "ModuleNotFoundError", "AttributeError", "NameError"):
             self.assertEqual(repro_state({"ok": False, "error": error}, "1"), "unknown", error)
 
     def test_a_fix_that_removes_the_name_of_the_repro_is_not_accepted(self):

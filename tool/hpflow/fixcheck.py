@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -115,13 +116,31 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
     # `result_now` was recorded with the home of the audit (`<audit>/home`, next to the snapshot `<audit>/src`),
     # so a repro that reads the home folder gives the same result only with that home.
     home = Path(spec["src"]).parent / "home" if spec.get("src") else info / "home"
+    # The snapshot holds only the audit paths, as the gate tree does. So the repros run on those paths of the
+    # worktree, with its changed and new files: a file of the commit outside them must not give a new result on
+    # unchanged code. The audit paths are the scope less the paths that the snapshot does not hold (`tests/**`).
+    # A spec.json with no scope has the top folders of the snapshot. The copy has the name of the worktree.
+    where = tree
+    if spec.get("src") and Path(spec["src"]).is_dir():
+        src = Path(spec["src"])
+        paths = [e[:-3] if e.endswith("/**") else e for e in spec.get("scope") or []] or [p.name for p in src.iterdir()]
+        holder = tempfile.TemporaryDirectory(prefix="hpflow-fixcheck-")
+        where = Path(holder.name) / tree.name
+        where.mkdir()
+        for p in paths:
+            if (src / p).exists() and (tree / p).exists():
+                (where / p).parent.mkdir(parents=True, exist_ok=True)
+                if (tree / p).is_dir():
+                    copy_tree(tree / p, where / p)
+                else:
+                    shutil.copy2(tree / p, where / p)
     for b in spec["bugs"]:
         for r in b["repros"]:
-            got = run_snippet(tree, info / r["file"], home, python, import_root=spec.get("import_root") or "")
+            got = run_snippet(where, info / r["file"], home, python, import_root=spec.get("import_root") or "")
             if got.get("ok") and isinstance(got.get("result"), str):
-                # As in the release gate: a path of this worktree in a result is the same path of the snapshot.
+                # As in the release gate: a path of the tree of the run in a result is the same path of the snapshot.
                 if spec.get("src"):
-                    got = dict(got, result=snapshot_result(got["result"], tree, Path(spec["src"])))
+                    got = dict(got, result=snapshot_result(got["result"], where, Path(spec["src"]), r["result_now"]))
                 elif any(form in got["result"] for form in path_forms(tree)):
                     # With no snapshot path the result cannot be compared, so it does not show that the bug is closed.
                     problems.append(f"bug {b['id']}: the repro {r['file']} returns a path of the worktree and "
@@ -135,7 +154,7 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                     base = Path(tmp) / tree.name
                     copy_tree(Path(spec["src"]), base)
                     again = run_snippet(base, info / r["file"], home, python, import_root=spec.get("import_root") or "")
-                    before = (snapshot_result(again["result"], base, Path(spec["src"]))
+                    before = (snapshot_result(again["result"], base, Path(spec["src"]), r["result_now"])
                               if again.get("ok") and isinstance(again.get("result"), str) else None)
                 if before != r["result_now"]:
                     if before is None:
@@ -154,6 +173,8 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                        else f"run() returned {got.get('result')!r}" + (f" after {got['not_bound']}" if got.get("not_bound") else ""))
                 problems.append(f"bug {b['id']}: the repro {r['file']} does not run after the change "
                                 f"({why}). Keep the names that the repro uses")
+    if where != tree:
+        holder.cleanup()
     test_file = tree / spec["test_file"]
     if not test_file.exists():
         problems.append(f"the test file {spec['test_file']} does not exist")
@@ -167,14 +188,18 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
         part = ("" if stem.startswith("_") else "_") + stem + ("" if stem.endswith("_") else "_")
         # A package can hold its own tests folder (`pkg/tests`), so the `tests` folder in each folder above the
         # changed file is searched too. The root has no such folder of its own: its tests folder is `tests_dir`.
-        dirs = [tree / (spec.get("tests_dir") or "tests")]
-        dirs += [tree / d / "tests" for d in Path(spec["file"]).parents if d != Path(".")]
+        dirs = [(tree / (spec.get("tests_dir") or "tests"), True)]
+        dirs += [(tree / d / "tests", True) for d in Path(spec["file"]).parents if d != Path(".")]
+        # A test can sit beside its module (`pkg/test_mod.py`), so each folder above the changed file is searched
+        # too. Not its subfolders: they are searched as tests folders, or they hold other modules.
+        dirs += [(tree / d, False) for d in Path(spec["file"]).parents]
         seen = set()
         batches = []
-        for tests_dir in (d for d in dirs if d.is_dir()):
+        for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):
             related = []
+            find = tests_dir.rglob if deep else tests_dir.glob
             # A file named *_test.py is a test file too (see common.is_test_file).
-            for t in sorted(set(tests_dir.rglob("test_*.py")) | set(tests_dir.rglob("*_test.py"))):
+            for t in sorted(set(find("test_*.py")) | set(find("*_test.py"))):
                 if t == test_file or t in seen:
                     continue
                 seen.add(t)

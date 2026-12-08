@@ -352,11 +352,26 @@ def functions_of(source: str) -> List[Dict[str, Any]]:
         return git_line[min(k, len(git_line)) - 1]
 
     out: List[Dict[str, Any]] = []
+    ats: Optional[List[Tuple[int, int]]] = None
+
+    def at_line(d: ast.expr) -> int:
+        # The parse gives the line of the expression of a decorator, and `@(` can stand on a line of its own before
+        # it. The `@` of the decorator is the last one before its expression. The file is only read when it has one.
+        nonlocal ats
+        if ats is None:
+            text = source[1:] if source.startswith("\ufeff") else source
+            try:
+                # Universal newlines, as the parse also ends a line at "\r".
+                ats = [t.start for t in tokenize.generate_tokens(io.StringIO(text, newline=None).readline)
+                       if t.exact_type == tokenize.AT]
+            except (tokenize.TokenError, SyntaxError):
+                ats = []
+        return max([p[0] for p in ats if p < (d.lineno, d.col_offset)], default=d.lineno)
 
     def walk(body: List[Any], prefix: str) -> None:
         for node in body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+                start = min([node.lineno] + [at_line(d) for d in node.decorator_list])
                 out.append({"function": prefix + node.name, "start": line(start), "end": line(node.end_lineno or node.lineno)})
             elif isinstance(node, ast.ClassDef):
                 walk(node.body, prefix + node.name + ".")
@@ -668,7 +683,7 @@ def unsteady(ctx: Context, tree: Path, snippet: Path, python: str, repro_timeout
     again = run_snippet(tree, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
     if again.get("ok") and isinstance(again.get("result"), str):
         # `first` is a result of the snapshot, so a path of another tree is that path of the snapshot.
-        again = dict(again, result=snapshot_result(again["result"], tree, ctx.src))
+        again = dict(again, result=snapshot_result(again["result"], tree, ctx.src, first["result"]))
     if again.get("ok") and again.get("result") == first["result"]:
         return None
     second = again.get("result") if again.get("ok") else again.get("error")
@@ -698,8 +713,10 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
         if reason:
             return {"run_result": got, "grade": 0, "result": got["result"], "reason": reason}
         return {"run_result": got, "grade": 1, "result": got["result"]}
-    if got.get("error") == "timeout":
+    if got.get("error") == "time limit":
         reason = f"the repro timed out ({repro_timeout} seconds)"
+    elif got.get("error") == "no run":
+        reason = "the repro file defines no run() function"
     elif got.get("error") == "no output":
         # The interpreter stopped (os._exit, a crash), so nothing was raised.
         reason = "the repro process ended without a result" + (f": {got.get('message')}" if got.get("message") else "")
@@ -1051,7 +1068,7 @@ def change_grade(ctx: Context, base: Path, snippet: Path, kind: Any, python: str
     before = run_snippet(base, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
     if before.get("ok"):
         # A path of the base tree in the result is the same path of the snapshot, not another behavior.
-        row["result_base"] = snapshot_result(before["result"], base, ctx.src)
+        row["result_base"] = snapshot_result(before["result"], base, ctx.src, row["result"])
         if kind == "regression" and row["result_base"] == row["result"]:
             return dict(row, grade=0, reason="the finding says regression, and the repro gives the same result on the source before the change")
     else:
@@ -2081,7 +2098,7 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
                 got = run_snippet(tree, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
                                   import_root=audit.get("import_root") or "")
                 if got.get("ok") and isinstance(got.get("result"), str):
-                    got = dict(got, result=snapshot_result(got["result"], tree, ctx.src))
+                    got = dict(got, result=snapshot_result(got["result"], tree, ctx.src, rp["result_now"]))
                 state = repro_state(got, rp["result_now"], rp.get("result_flags"))
                 if state == "new" and got.get("ok"):
                     # A result that changes from run to run is new on each run, also on the audited commit. So the

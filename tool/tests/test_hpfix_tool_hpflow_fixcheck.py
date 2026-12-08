@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -323,6 +324,99 @@ class NoTestRan(unittest.TestCase):
         result = self.check_no_test("X = 1\n", "import mod\n\n\ndef make():\n    return mod.X\n")
         self.assertEqual(result["verdict"], "reject", result)
         self.assertIn("the new test file fails", "\n".join(result["problems"]))
+
+
+DATA_CODE = ("import os\n\n\ndef has_data():\n"
+             "    return os.path.exists(os.path.join(os.path.dirname(__file__), '..', 'data.txt'))\n")
+
+
+class ReprosOnTheAuditPaths(unittest.TestCase):
+    """The repros run on the audit paths of the worktree, as the snapshot holds only those paths."""
+
+    def check_paths(self, body: str, scope: list, extra: dict) -> dict:
+        from hpflow.common import run_snippet
+        with tempfile.TemporaryDirectory() as tmp:
+            audit = Path(tmp).resolve()
+            src, tree, info = audit / "src", audit / "fix" / "mod", audit / "fixinfo" / "mod"
+            for d in (src / "pkg", tree / "pkg", tree / "tests", info):
+                d.mkdir(parents=True)
+            (src / "pkg" / "mod.py").write_text(DATA_CODE)
+            (tree / "pkg" / "mod.py").write_text(body)
+            # A file of the commit outside the audit path `pkg`.
+            (tree / "data.txt").write_text("x\n")
+            if scope:
+                # The check of the scope reads the status of the worktree, so the commit holds the files above.
+                for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@localhost",
+                                                           "commit", "-q", "-m", "c"]):
+                    subprocess.run(["git", *args], cwd=tree, check=True, capture_output=True)
+            for name, text in extra.items():
+                (tree / name).write_text(text)
+            (tree / "tests" / "test_new.py").write_text(PASSING)
+            (info / "repro.py").write_text("def run():\n    from pkg import mod\n    return repr(mod.has_data())\n")
+            before = run_snippet(src, info / "repro.py", audit / "home", sys.executable)["result"]
+            bugs = [{"id": "b1", "repros": [{"file": "repro.py", "result_now": before}]}]
+            spec = {"file": "pkg/mod.py", "test_file": "tests/test_new.py", "python": sys.executable, "bugs": bugs,
+                    "test_cmd": "{python} -m unittest {tests}", "src": str(src)}
+            if scope:
+                spec["scope"] = scope
+            (info / "spec.json").write_text(json.dumps(spec))
+            return fixcheck.check(info, tree)
+
+    def test_unchanged_code_that_reads_a_file_outside_the_audit_paths_rejects_the_fix(self):
+        result = self.check_paths(DATA_CODE, [], {})
+        self.assertEqual(result["verdict"], "reject", result)
+        self.assertIn("still gives the old result", "\n".join(result["problems"]))
+
+    def test_with_a_scope_a_file_outside_the_audit_paths_is_not_seen(self):
+        # `tests/**` is in the scope of each fix, but the snapshot does not hold it, so it is no audit path.
+        result = self.check_paths(DATA_CODE, ["pkg/**", "tests/**"], {})
+        self.assertEqual(result["verdict"], "reject", result)
+
+    def test_a_real_fix_still_accepts(self):
+        result = self.check_paths("def has_data():\n    return True\n", [], {})
+        self.assertEqual(result["verdict"], "accept", result)
+
+    def test_a_new_file_of_the_worktree_in_an_audit_path_is_seen(self):
+        body = ("import os\n\n\ndef has_data():\n"
+                "    return os.path.exists(os.path.join(os.path.dirname(__file__), 'data.txt'))\n")
+        result = self.check_paths(body, ["pkg/**", "tests/**"], {"pkg/data.txt": "x\n"})
+        self.assertEqual(result["verdict"], "accept", result)
+
+
+class TestsBesideTheModule(unittest.TestCase):
+    """A repository can keep the test of a module beside it (pkg/test_mod.py)."""
+
+    def check_beside(self, name: str, test: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            tree, info = Path(tmp) / "tree", Path(tmp) / "info"
+            for d in (tree / "tests", (tree / "pkg" / name).parent, info):
+                d.mkdir(parents=True, exist_ok=True)
+            (tree / "tests" / "test_new.py").write_text(PASSING)
+            (tree / "pkg" / "__init__.py").write_text("")
+            (tree / "pkg" / "mod.py").write_text("def add(a, b):\n    return a - b\n")
+            (tree / "pkg" / "other.py").write_text("def add(a, b):\n    return a - b\n")
+            (tree / "pkg" / name).write_text(test)
+            (info / "spec.json").write_text(json.dumps({"file": "pkg/mod.py", "test_file": "tests/test_new.py",
+                                                        "python": sys.executable, "bugs": [],
+                                                        "test_cmd": "{python} -m unittest {tests}"}))
+            return fixcheck.check(info, tree)
+
+    def failing(self, module: str) -> str:
+        return (f"import unittest\nfrom pkg.{module} import add\n\n\nclass T(unittest.TestCase):\n"
+                "    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n")
+
+    def test_a_failing_test_beside_the_module_rejects_the_fix(self):
+        result = self.check_beside("test_mod.py", self.failing("mod"))
+        self.assertEqual(result["verdict"], "reject", result)
+        self.assertIn("tests of the repository fail", "\n".join(result["problems"]))
+
+    def test_a_failing_test_with_test_suffix_beside_the_module_rejects_the_fix(self):
+        result = self.check_beside("mod_test.py", self.failing("mod"))
+        self.assertEqual(result["verdict"], "reject", result)
+
+    def test_a_failing_test_of_another_module_beside_it_is_not_run(self):
+        result = self.check_beside("test_other.py", self.failing("other"))
+        self.assertEqual(result["verdict"], "accept", result)
 
 
 if __name__ == "__main__":

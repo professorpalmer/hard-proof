@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 
 TOOL = Path(__file__).resolve().parent.parent
 if str(TOOL) not in sys.path:
@@ -2851,6 +2852,144 @@ class FixcheckRootNameTest(unittest.TestCase):
 
     def test_a_fix_that_changes_a_steady_result_is_accepted(self):
         self.assertEqual(self.check("def label():\n    return 1\n", "def label():\n    return 2\n"), [])
+
+
+class DecoratorAtLineTest(unittest.TestCase):
+    """Bug 13586455399139517923: a decorator with `@(` on a line of its own started at its expression."""
+
+    def spans(self, source: str) -> list:
+        return [(f["function"], f["start"], f["end"]) for f in commands.functions_of(source)]
+
+    def test_a_decorator_with_its_parenthesis_on_its_own_line_starts_at_the_at(self):
+        self.assertEqual(self.spans("@(\n    staticmethod\n)\ndef f():\n    return 1\n"), [("f", 1, 5)])
+        self.assertEqual(self.spans("x = 1\n\n\n@ (\n  # a comment\n  dec)\nasync def g():\n    pass\n"), [("g", 4, 8)])
+
+    def test_targets_records_the_whole_function(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "audit.json").write_text(json.dumps({"repo": tmp, "commit": "0" * 40, "paths": ["pkg"]}))
+            ctx = commands.Context(out, None)
+            (ctx.src / "pkg").mkdir(parents=True)
+            (ctx.src / "pkg" / "m.py").write_text("@(\n    staticmethod\n)\ndef f():\n    return 1\n")
+            commands.cmd_targets(ctx, None, None, ["pkg/m.py"], 150, None)
+            data = json.loads((out / "targets.json").read_text())
+            self.assertEqual([(t["function"], t["lines"], t["length"]) for t in data["targets"]], [("f", [1, 5], 5)])
+
+    def test_near_inputs_keep_their_start(self):
+        self.assertEqual(self.spans("@staticmethod\ndef f():\n    return 1\n"), [("f", 1, 3)])
+        self.assertEqual(self.spans("@dec(\n    1,\n)\ndef f():\n    return 1\n"), [("f", 1, 5)])
+        self.assertEqual(self.spans("a = b @ c\n\n\n@(a @ b)\n@d\ndef f():\n    pass\n"), [("f", 4, 7)])
+        self.assertEqual(self.spans("\ufeff@d\ndef f():\n    pass\n"), [("f", 1, 3)])
+        self.assertEqual(self.spans("def f():\n    pass\n"), [("f", 1, 2)])
+
+
+class EscapedSnapshotPathTest(unittest.TestCase):
+    """Bug 13268478799846683113: a snapshot path that repr() escapes was written in its raw form when the path of
+    the other tree has no such character."""
+
+    def folders(self, tmp: str) -> tuple:
+        base = Path(tmp).resolve()
+        src, tree = base / "my\xa0audit" / "src", base / "copy" / "src"
+        src.mkdir(parents=True)
+        tree.mkdir(parents=True)
+        return base, src, tree
+
+    def test_a_steady_repro_with_a_path_in_a_repr_is_steady(self):
+        from hpflow.common import run_snippet
+        with tempfile.TemporaryDirectory() as tmp:
+            base, src, tree = self.folders(tmp)
+            snippet = base / "snippet.py"
+            snippet.write_text("import os\ndef run():\n    return repr([os.getcwd()])\n", encoding="utf-8")
+            ctx = SimpleNamespace(src=src, home=base / "home")
+            first = run_snippet(src, snippet, ctx.home, sys.executable)
+            self.assertIn("\\xa0", first["result"])
+            self.assertIsNone(commands.unsteady(ctx, tree, snippet, sys.executable, 60, "", first))
+
+    def test_each_literal_gets_the_form_of_the_snapshot_path(self):
+        from hpflow.common import snapshot_result
+        with tempfile.TemporaryDirectory() as tmp:
+            _, src, tree = self.folders(tmp)
+            for make in (lambda p: repr([str(p / "m.py")]), lambda p: repr({"k": (str(p / "m.py"), 1)}),
+                         lambda p: repr(os.fsencode(str(p / "m.py"))), lambda p: repr(str(p / "m.py")),
+                         lambda p: repr([p / "m.py"]), lambda p: repr(FileNotFoundError(2, "gone", str(p / "m.py"))),
+                         lambda p: str(FileNotFoundError(2, "gone", str(p / "m.py"))),
+                         lambda p: repr(ValueError("bad: " + str(p / "m.py"))),
+                         lambda p: repr({"k": [frozenset([str(p / "m.py")])]}),
+                         lambda p: repr(["it's", str(p / "m.py"), 'say "hi"', b"x" + os.fsencode(str(p))])):
+                self.assertEqual(snapshot_result(make(tree), tree, src, make(src)), make(src), make(tree))
+
+    def test_a_steady_repro_with_a_path_object_in_a_list_is_steady(self):
+        from hpflow.common import run_snippet
+        with tempfile.TemporaryDirectory() as tmp:
+            base, src, tree = self.folders(tmp)
+            snippet = base / "snippet.py"
+            ctx = SimpleNamespace(src=src, home=base / "home")
+            for body in ("repr([pathlib.Path(os.getcwd())])", "\"cannot open '%s'\" % os.getcwd()"):
+                snippet.write_text(f"import os, pathlib\ndef run():\n    return {body}\n", encoding="utf-8")
+                first = run_snippet(src, snippet, ctx.home, sys.executable)
+                self.assertIsNone(commands.unsteady(ctx, tree, snippet, sys.executable, 60, "", first), body)
+
+    def test_near_inputs_keep_their_old_result(self):
+        from hpflow.common import snapshot_result
+        with tempfile.TemporaryDirectory() as tmp:
+            _, src, tree = self.folders(tmp)
+            # With no stored result, each text gets the plain mapping, as before.
+            for line in ("%s", 'File "%s", line 1', "it's in %s", "cannot open '%s'", "rock 'n roll: %s"):
+                self.assertEqual(snapshot_result(line % (tree / "m.py"), tree, src), line % (src / "m.py"), line)
+            for result in ("1", "['a', 'b']", "{'b', 'a', 'c'}", "x = ['a']", "None"):
+                self.assertEqual(snapshot_result(result, tree, src), result)
+
+    def test_a_path_that_a_message_quotes_keeps_its_raw_form(self):
+        from hpflow.common import snapshot_result
+        with tempfile.TemporaryDirectory() as tmp:
+            _, src, tree = self.folders(tmp)
+            # A message can put its own quotes around a path, as a traceback does: the raw path stays.
+            for line in ("%s", 'File "%s", line 1', "it's in %s", "cannot open '%s'", "rock 'n roll: %s",
+                         "bad: '%s' and %r" % ("%s", "x")):
+                old, new = line % (tree / "m.py"), line % (src / "m.py")
+                self.assertEqual(snapshot_result(old, tree, src, new), new, line)
+            for result in ("1", "['a', 'b']", "{'b', 'a', 'c'}", "x = ['a']", "None"):
+                self.assertEqual(snapshot_result(result, tree, src, "2"), result)
+            # Another result stays another result, in the form of the plain mapping.
+            old = repr([str(tree / "m.py")])
+            self.assertEqual(snapshot_result(old, tree, src, repr([str(src / "n.py")])), old.replace(str(tree), str(src)))
+
+
+class ReproRunnerMarkerTest(unittest.TestCase):
+    """Bugs 10927881563338578070 and 09520780627086453449: a repro file with no run() was reported as a KeyError of
+    run(), and an exception class named `timeout` as the time limit of the runner."""
+
+    def grade(self, snippet_text: str, module: str = "", repro_timeout: float = 60) -> tuple:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp).resolve()
+            ctx = commands.Context(out, None)
+            (ctx.src / "pkg").mkdir(parents=True)
+            (ctx.src / "pkg" / "__init__.py").write_text(module)
+            snippet = out / "r.py"
+            snippet.write_text(snippet_text)
+            got = commands.repro_grade(ctx, snippet, sys.executable, repro_timeout, "")
+            return got["grade"], got.get("reason"), got["run_result"]
+
+    def test_a_repro_file_with_no_run_says_so(self):
+        grade, reason, got = self.grade("def main():\n    return 1\n")
+        self.assertEqual((grade, reason), (0, "the repro file defines no run() function"))
+        self.assertEqual(commands.repro_state(got, "1"), "unknown")
+
+    def test_a_key_error_of_run_is_still_reported(self):
+        grade, reason, got = self.grade("def run():\n    return {}['run']\n")
+        self.assertEqual((grade, reason), (0, "run() raised KeyError: 'run'"))
+        self.assertEqual(commands.repro_state(got, "1"), "new")
+
+    def test_an_exception_named_timeout_is_not_the_time_limit(self):
+        module = "class timeout(OSError):\n    pass\n\n\ndef f():\n    raise timeout('read timed out')\n"
+        grade, reason, got = self.grade("def run():\n    from pkg import f\n    return repr(f())\n", module)
+        self.assertEqual((grade, reason), (0, "run() raised timeout: read timed out"))
+        self.assertEqual(commands.repro_state(got, "1"), "new")
+
+    def test_the_time_limit_is_still_reported(self):
+        grade, reason, got = self.grade("def run():\n    while True:\n        pass\n", repro_timeout=2)
+        self.assertEqual((grade, reason), (0, "the repro timed out (2 seconds)"))
+        self.assertEqual(commands.repro_state(got, "1"), "unknown")
 
 
 if __name__ == "__main__":
