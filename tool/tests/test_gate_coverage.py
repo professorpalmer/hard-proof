@@ -118,6 +118,24 @@ class BrokenTestFileTest(unittest.TestCase):
             self.assertEqual(commands.not_reviewed(commands.Context(out, None)), [])
 
 
+class OldTargetsFileTest(unittest.TestCase):
+    """An audit folder of hpflow 0.7.0 can name a broken test file "does not parse". In `--changed` mode it is a test
+    file all the same, so the gate does not count it. A named target (`--file`) still counts."""
+
+    def run_on(self, mode: str) -> list:
+        entry = {"file": "tests/test_bad.py", "function": None, "reason": "the file does not parse at the end of the range"}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "targets.json").write_text(json.dumps({"mode": mode, "targets": [], "skipped": [entry]}))
+            return commands.not_reviewed(commands.Context(out, None))
+
+    def test_changed_mode_skips_a_test_file(self):
+        self.assertEqual(self.run_on("changed"), [])
+
+    def test_named_mode_counts_it(self):
+        self.assertEqual(len(self.run_on("named")), 1)
+
+
 class CodeCellTest(unittest.TestCase):
     """The text in a code span of REPORT.md is the value itself: Markdown does not process escapes there."""
 

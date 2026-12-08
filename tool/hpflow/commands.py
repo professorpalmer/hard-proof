@@ -2131,8 +2131,12 @@ NOT_CODE_TO_REVIEW = ("test file", "removed")
 def not_reviewed(ctx: Context) -> List[Dict[str, Any]]:
     """The functions and files that `targets` skipped although they hold code under audit."""
     data = read_json(ctx.out / "targets.json")
-    skipped = data.get("skipped") if isinstance(data, dict) else None
-    return [x for x in skipped or [] if isinstance(x, dict) and x.get("reason") not in NOT_CODE_TO_REVIEW]
+    if not isinstance(data, dict):
+        return []
+    # In `--changed` mode a test file is never a target. hpflow 0.7.0 wrote "does not parse" for a broken test file.
+    changed = data.get("mode") == "changed"
+    return [x for x in data.get("skipped") or [] if isinstance(x, dict) and x.get("reason") not in NOT_CODE_TO_REVIEW
+            and not (changed and is_test_file(str(x.get("file") or "")))]
 
 
 def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_partial: bool = False) -> Dict[str, Any]:
