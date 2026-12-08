@@ -1497,19 +1497,21 @@ class CommitTreeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             repo = make_repo(Path(t), {"m.py": "x = 1\n"})
             ctx = commands.Context(Path(t) / "out", None)
-            real = commands.git
+            from hpflow import common
+            real = common.git
 
             def interrupted(where, *args, **kw):
                 if args[0] == "checkout-index":
                     raise KeyboardInterrupt
                 return real(where, *args, **kw)
 
-            commands.git = interrupted
+            # `write_commit` is in hpflow.common, and it calls git there.
+            common.git = interrupted
             try:
                 with self.assertRaises(KeyboardInterrupt):
                     commands.commit_tree(ctx, repo, head(repo), ["m.py"], "gate")
             finally:
-                commands.git = real
+                common.git = real
             tree = commands.commit_tree(ctx, repo, head(repo), ["m.py"], "gate")
             self.assertEqual(sorted(p.name for p in tree.iterdir()), ["m.py"])
 
@@ -2849,10 +2851,11 @@ class FixcheckRootNameTest(unittest.TestCase):
             return [p for p in fixcheck.check(info, tree)["problems"] if p.startswith("bug b1")]
 
     def test_a_result_with_the_root_folder_name_on_unfixed_code_is_no_fix(self):
+        # The worktree runs at the path of the snapshot, so the name of the root folder is the same.
         code = "from pathlib import Path\n\n\ndef label():\n    return Path(__file__).parents[1].name\n"
         problems = self.check(code, code)
         self.assertEqual(len(problems), 1)
-        self.assertIn("on a copy of the code under audit", problems[0])
+        self.assertIn("still gives the old result", problems[0])
 
     def test_a_fix_that_changes_a_steady_result_is_accepted(self):
         self.assertEqual(self.check("def label():\n    return 1\n", "def label():\n    return 2\n"), [])
@@ -2887,80 +2890,6 @@ class DecoratorAtLineTest(unittest.TestCase):
         self.assertEqual(self.spans("def f():\n    pass\n"), [("f", 1, 2)])
 
 
-class EscapedSnapshotPathTest(unittest.TestCase):
-    """Bug 13268478799846683113: a snapshot path that repr() escapes was written in its raw form when the path of
-    the other tree has no such character."""
-
-    def folders(self, tmp: str) -> tuple:
-        base = Path(tmp).resolve()
-        src, tree = base / "my\xa0audit" / "src", base / "copy" / "src"
-        src.mkdir(parents=True)
-        tree.mkdir(parents=True)
-        return base, src, tree
-
-    def test_a_steady_repro_with_a_path_in_a_repr_is_steady(self):
-        from hpflow.common import run_snippet
-        with tempfile.TemporaryDirectory() as tmp:
-            base, src, tree = self.folders(tmp)
-            snippet = base / "snippet.py"
-            snippet.write_text("import os\ndef run():\n    return repr([os.getcwd()])\n", encoding="utf-8")
-            ctx = SimpleNamespace(src=src, home=base / "home")
-            first = run_snippet(src, snippet, ctx.home, sys.executable)
-            self.assertIn("\\xa0", first["result"])
-            self.assertIsNone(commands.unsteady(ctx, tree, snippet, sys.executable, 60, "", first))
-
-    def test_each_literal_gets_the_form_of_the_snapshot_path(self):
-        from hpflow.common import snapshot_result
-        with tempfile.TemporaryDirectory() as tmp:
-            _, src, tree = self.folders(tmp)
-            for make in (lambda p: repr([str(p / "m.py")]), lambda p: repr({"k": (str(p / "m.py"), 1)}),
-                         lambda p: repr(os.fsencode(str(p / "m.py"))), lambda p: repr(str(p / "m.py")),
-                         lambda p: repr([p / "m.py"]), lambda p: repr(FileNotFoundError(2, "gone", str(p / "m.py"))),
-                         lambda p: str(FileNotFoundError(2, "gone", str(p / "m.py"))),
-                         lambda p: repr(ValueError("bad: " + str(p / "m.py"))),
-                         lambda p: repr({"k": [frozenset([str(p / "m.py")])]}),
-                         lambda p: repr(["it's", str(p / "m.py"), 'say "hi"', b"x" + os.fsencode(str(p))])):
-                self.assertEqual(snapshot_result(make(tree), tree, src, make(src)), make(src), make(tree))
-
-    def test_a_steady_repro_with_a_path_object_in_a_list_is_steady(self):
-        from hpflow.common import run_snippet
-        with tempfile.TemporaryDirectory() as tmp:
-            base, src, tree = self.folders(tmp)
-            snippet = base / "snippet.py"
-            ctx = SimpleNamespace(src=src, home=base / "home")
-            for body in ("repr([pathlib.Path(os.getcwd())])", "\"cannot open '%s'\" % os.getcwd()"):
-                snippet.write_text(f"import os, pathlib\ndef run():\n    return {body}\n", encoding="utf-8")
-                first = run_snippet(src, snippet, ctx.home, sys.executable)
-                self.assertIsNone(commands.unsteady(ctx, tree, snippet, sys.executable, 60, "", first), body)
-
-    def test_near_inputs_keep_their_old_result(self):
-        from hpflow.common import snapshot_result
-        with tempfile.TemporaryDirectory() as tmp:
-            _, src, tree = self.folders(tmp)
-            # With no stored result, each text gets the plain mapping, as before.
-            for line in ("%s", 'File "%s", line 1', "it's in %s", "cannot open '%s'", "rock 'n roll: %s"):
-                self.assertEqual(snapshot_result(line % (tree / "m.py"), tree, src), line % (src / "m.py"), line)
-            for result in ("1", "['a', 'b']", "{'b', 'a', 'c'}", "x = ['a']", "None"):
-                self.assertEqual(snapshot_result(result, tree, src), result)
-
-    def test_a_path_that_a_message_quotes_keeps_its_raw_form(self):
-        from hpflow.common import snapshot_result
-        with tempfile.TemporaryDirectory() as tmp:
-            _, src, tree = self.folders(tmp)
-            # A message can put its own quotes around a path, as a traceback does: the raw path stays.
-            for line in ("%s", 'File "%s", line 1', "it's in %s", "cannot open '%s'", "rock 'n roll: %s",
-                         "bad: '%s' and %r" % ("%s", "x")):
-                old, new = line % (tree / "m.py"), line % (src / "m.py")
-                self.assertEqual(snapshot_result(old, tree, src, new), new, line)
-            for result in ("1", "['a', 'b']", "{'b', 'a', 'c'}", "x = ['a']", "None"):
-                self.assertEqual(snapshot_result(result, tree, src, "2"), result)
-            # Another result stays another result, in the form of the plain mapping. On Windows, repr() doubles each
-            # backslash of the path, so the plain mapping is the reference here, not a replace of the raw path.
-            old, other = repr([str(tree / "m.py")]), repr([str(src / "n.py")])
-            got = snapshot_result(old, tree, src, other)
-            self.assertEqual(got, snapshot_result(old, tree, src))
-            self.assertNotEqual(got, other)
-            self.assertNotIn("copy", got)
 
 
 class ReproRunnerMarkerTest(unittest.TestCase):
@@ -3049,7 +2978,7 @@ class FixcheckRaisedOnSnapshotTest(unittest.TestCase):
         code = "def label():\n    raise ValueError('gone')\n"
         problems = self.check(code, code)
         self.assertEqual(len(problems), 1)
-        self.assertIn("on a copy of the code under audit", problems[0])
+        self.assertIn("on the code under audit", problems[0])
 
     def test_an_error_on_the_fixed_code_only_is_accepted(self):
         self.assertEqual(self.check("def label():\n    return 1\n", "def label():\n    raise ValueError('bad')\n"), [])

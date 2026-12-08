@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
-import math
 import os
 import re
 import shlex
@@ -15,7 +13,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 DEFAULT_CONCURRENCY = 5
 COST_NOTE = ("Cost is API-equivalent, as the provider tool reports it. "
@@ -351,6 +349,29 @@ def git_status(tree: Path) -> Optional[List[Dict[str, Optional[str]]]]:
     return entries
 
 
+def write_commit(repo: Path, commit: str, paths: List[str], dest: Path, index: Path) -> Tuple[int, str]:
+    """Write the files below `paths` of `commit` into the folder `dest`, as a checkout writes them. A path that the
+    commit does not have gives no file, so a commit with none of the paths gives an empty folder.
+
+    Not `git archive`: it leaves out each file that `.gitattributes` marks `export-ignore`, and it changes a file
+    with `export-subst`. A temporary index `index` holds the commit, and `git checkout-index` writes the files."""
+    env = {"GIT_INDEX_FILE": str(index.resolve())}
+    try:
+        code, out = git(repo, "read-tree", commit, env=env)
+        if code != 0:
+            return code, out
+        code, names = git(repo, "ls-files", "-z", "--", *paths, env=env)
+        if code != 0 or not names:
+            return code, names
+        # checkout-index reads .gitattributes from the index, else from the work tree. An empty work tree keeps
+        # the rules of the current checkout off a commit that has no such file.
+        with tempfile.TemporaryDirectory(prefix="hpflow-attr-") as empty:
+            return git(repo, "checkout-index", "-f", "-z", f"--prefix={dest.resolve().as_posix()}/", "--stdin",
+                       env=dict(env, GIT_WORK_TREE=empty), stdin=names)
+    finally:
+        index.unlink(missing_ok=True)
+
+
 def copy_tree(src: Path, dest: Path) -> None:
     """Copy a folder. On macOS `cp -Rc` makes a clone, which is fast and uses no space."""
     if sys.platform == "darwin" and not dest.exists():
@@ -501,129 +522,6 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
         # The process ended before it wrote a result: the snippet or the code under test stopped the interpreter.
         return {"ok": False, "error": "no output", "message": err[-300:]}
     return result
-
-
-def snapshot_result(result: str, tree: Path, src: Path, expected: Optional[str] = None) -> str:
-    """`result` with each path of `tree` written as the same path of the audit snapshot `src`.
-
-    `result_now` was recorded in the snapshot, so a path of another tree in a result is that path, not a new
-    result. The path is mapped in each form of `path_forms`.
-
-    When `tree` has no character that repr() escapes and `src` has one, several forms of `tree` are one text, and
-    the text does not tell a path that a repr() quoted from one that a message quoted by hand. So the quotes around
-    each place of the path also give a mapping, and it is taken only when it gives `expected`, the stored result.
-
-    The limit: a text can have quotes that no rule reads (two stray apostrophes around a path). When no reading
-    gives `expected`, the result is the plain mapping. The gate and the fix check then read a new result, find that
-    the snapshot does not give the stored result, and do not close the bug. A text that is not read never closes one."""
-    forms, targets = path_forms(tree), path_forms(src)
-    plain = result
-    for x, y in zip(forms, targets):
-        plain = plain.replace(x, y)
-    if expected is None or plain == expected:
-        return plain
-
-    def mapped(text: str, pick: Iterator[str], options: List[List[str]]) -> str:
-        for i, x in enumerate(forms):
-            same = [j for j, f in enumerate(forms) if f == x]
-            if len({targets[j] for j in same}) == 1 or not x:
-                text = text.replace(x, targets[i])
-                continue
-            spans = [m.span() for m in re.finditer(re.escape(x), text)]
-            parts, last = [], 0
-            for (start, end), kind in zip(spans, quoted_kinds(text, spans)):
-                # Each text of `path_forms` gives 5 forms: as text, in repr with `"`, with `'`, in bytes with `"`, `'`.
-                guess = next((targets[j] for j in same if j >= 2 and (j - 2) % 5 == kind), targets[i])
-                parts += [text[last:start], next(pick, guess)]
-                options.append(sorted({targets[j] for j in same}))
-                last = end
-            text = "".join(parts) + text[last:]
-        return text
-
-    def requoted(text: str, pick: Iterator[str], options: List[List[str]]) -> str:
-        # Each literal is mapped alone, as the path of `src` can hold its quote, and then gets the quote that repr()
-        # gives its text. The literals are found by the rule of `quoted_kinds`.
-        parts, last = [], 0
-        for m in re.finditer(r"(?<![^\W_])[bB]?" + LITERAL.pattern, text, flags=re.S):
-            parts.append(mapped(text[last:m.start()], pick, options))
-            head = m.group()[:m.start("q") - m.start() + 1]
-            body = mapped(m.group(), pick, options)[len(head):-1]
-            if body != m.group("body"):
-                body = re.sub(r"\\(.)", lambda e: e.group(1) if e.group(1) in "'\"" else e.group(), body, flags=re.S)
-                q = '"' if "'" in body and '"' not in body else "'"
-                head, body = head[:-1] + q, body.replace("'", "\\'") if q == "'" else body
-            parts.append(head + body + head[-1])
-            last = m.end()
-        return "".join(parts) + mapped(text[last:], pick, options)
-
-    # A text with a stray apostrophe is ambiguous, so when the reading of `quoted_kinds` does not give `expected`,
-    # each combination of the targets of the places is tried, if there are at most 4096.
-    ways = []
-    for way in (mapped, requoted):
-        options: List[List[str]] = []
-        if way(result, iter(()), options) == expected:
-            return expected
-        ways.append((way, options))
-    for way, options in ways:
-        if math.prod(len(o) for o in options) <= 4096:
-            for pick in itertools.product(*options):
-                if way(result, iter(pick), []) == expected:
-                    return expected
-    return plain
-
-
-# A literal from its opening quote to its closing quote. As a quote after a letter or a digit opens no literal, a
-# quote before one closes none ("isn't"). A quote after a space, an opening bracket or one of `=:,` could open a
-# literal too (`path='...'`), so it closes one only before a delimiter, and not when it opens a literal of one
-# character (' ' or '.'). So a stray apostrophe ("the '90s") opens no literal.
-LITERAL = re.compile(r"""(?P<q>['"])(?P<body>(?:(?!(?P=q))[^\\]|\\.)*)(?:(?<![\s(\[{=:,])(?P=q)(?![^\W_])"""
-                     r"""|(?P=q)(?![^\s,.;:!?)\]}>'"])(?![^\\,](?P=q)(?![^\W_])))""", re.S)
-
-
-def quoted_kinds(text: str, spans: List[Tuple[int, int]]) -> List[int]:
-    """The kind of the literal that holds each span of `text`, in one pass: 0 for none, 1 and 2 for a text in `"`
-    and in `'`, 3 and 4 for bytes in `"` and in `'`. A quote after a letter or a digit (an apostrophe in a word)
-    opens no literal, and repr() puts a text in `"` only when it holds an apostrophe."""
-    kinds: List[int] = []
-    quote, i, opened = "", 0, 0
-    # Whether the literal in `"` that opened at a place holds an apostrophe, so a literal is read once.
-    has_apostrophe: Dict[int, bool] = {}
-    for start, end in spans:
-        while i < start:
-            c = text[i]
-            if quote and c == "\\":
-                i += 1
-            elif quote and c == quote:
-                quote = ""
-            elif not quote and c in "'\"" and (i == 0 or not text[i - 1].isalnum() or (
-                    text[i - 1] in "bB" and (i == 1 or not text[i - 2].isalnum()))) and LITERAL.match(text, i):
-                quote, opened = c, i
-            i += 1
-        data = opened > 0 and text[opened - 1] in "bB"
-        if not quote:
-            kinds.append(0)
-        elif quote == '"':
-            if opened not in has_apostrophe:
-                close = text.find('"', end)
-                has_apostrophe[opened] = "'" in text[opened:close if close >= 0 else len(text)]
-            kinds.append((3 if data else 1) if has_apostrophe[opened] else 0)
-        else:
-            kinds.append(4 if data else 2)
-    return kinds
-
-
-def path_forms(path: Path) -> List[str]:
-    """The forms in which a result can hold `path`: as text, in repr form and with slashes. repr() doubles a
-    backslash and escapes a character such as a no-break space, and the repr of a list or a tuple holds the repr of
-    each text in it. The repr of a text with both quote characters escapes an apostrophe, and the repr of bytes
-    (the runner keeps it for a bytes result) escapes each byte that is not ASCII. Each repr form is made for the
-    text with slashes too, as on Windows that is another text."""
-    here = path.resolve()
-    forms = [str(here), str(here).replace("\\", "\\\\")]
-    for text in (str(here), here.as_posix()):
-        data = os.fsencode(text)
-        forms += [text, repr(text)[1:-1], repr(text + '"')[1:-2], repr(data)[2:-1], repr(data + b'"')[2:-2]]
-    return forms
 
 
 # The flags of a run that did not reach the code (see RUNNER).

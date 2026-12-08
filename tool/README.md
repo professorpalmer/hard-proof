@@ -372,8 +372,8 @@ What a Puppetmaster flow had that hpflow does not have:
 - The write-scope gate. Puppetmaster failed a worker that wrote outside the
   `files` of its node (`puppetmaster/gates.py`, `_gate_write_scope`). hpflow
   names the files in the prompt. What covers it: a reviewer and a verifier
-  work on a copy (`runs/<id>/project/`), and the repro runs on the snapshot
-  `src/`, so a stray write cannot change a grade. For a fix, the script check
+  work on a copy (`runs/<id>/project/`), and the repro runs on a copy of the
+  snapshot in the slot `src/`, so a stray write cannot change a grade. For a fix, the script check
   rejects a change outside the audit paths and the tests (`hpflow/fixcheck.py`),
   and the worker gets one visit to put it right.
 - Durable resume of a flow. Puppetmaster saved a run after each step, and
@@ -619,9 +619,10 @@ does not repeat a worker run that has a stored result. `--redo` makes the
 runs again. A stored run with a launch error runs again.
 
 - `init --repo PATH --ref REF [--paths ...] [--python PATH] [--test-cmd "..."]`:
-  write `audit.json` and the snapshot `src/` (the files of the paths at the
+  write `audit.json` and the snapshot `snapshot/` (the files of the paths at the
   commit of `REF`, as a checkout writes them, also a file with
-  `export-ignore`). The default paths are each top-level folder with an
+  `export-ignore`), and put a copy of the snapshot in the slot `src/` (see
+  "The fixed path of a repro run"). The default paths are each top-level folder with an
   `__init__.py`, and `tests`, `docs`, `README.md` and `pyproject.toml` when
   they are present. `--python` is the Python of the project: it runs each
   repro and the test command, and it is `python3` in the shell of each
@@ -642,8 +643,8 @@ runs again. A stored run with a launch error runs again.
   one reviewer run for the changed functions of each file (at most
   `--group-size` functions in one run), and for each pass. `--group function`
   gives one run for each function. Each finding has a repro file
-  `finding_<n>.py` with `run()`. A script runs each repro on `src/` in a
-  separate process. A finding has grade 1 when `run()` returns, and a second
+  `finding_<n>.py` with `run()`. A script runs each repro on the snapshot in
+  the slot `src/`, in a separate process. A finding has grade 1 when `run()` returns, and a second
   run gives the same result. Else it stays
   at grade 0 with the reason (no repro file, a repro file with no `run()`, an
   import error, a run past `--repro-timeout` (the error `time limit`), an
@@ -656,7 +657,8 @@ runs again. A stored run with a launch error runs again.
   write `change.json`. One session lists the statements of the change and
   looks for a regression. Then one session for each statement tries to break
   it, at most `--max-promises` (0: only the first session). A script runs each
-  repro two times on `src/` and one time on the source before the change.
+  repro two times on the snapshot and one time on the source before the change,
+  each time in the slot `src/`.
   A range that changes no file of the audited paths starts no worker.
 - `import --findings FILE ... [--source NAME] [--adapter NAME] [--model sonnet] [--repro-timeout 60]`:
   read the findings of another reviewer (see "Findings of another reviewer")
@@ -686,9 +688,12 @@ runs again. A stored run with a launch error runs again.
   `test_hpfix_<slug>_2.py`, `_3` and so on. A name is not free when it is the
   test file name of another file with a confirmed bug. A script check (`python3 -m hpflow.fixcheck`)
   runs each repro (it must give a new result), the new test file and the
-  related tests. The repros run with the home folder of the audit, on a copy
-  that holds only the audit paths of the worktree, as the snapshot holds them.
-  `spec.json` stores the audit paths (`paths`). Related
+  related tests. The repros run with the home folder of the audit, in the
+  slot `src/` of the audit folder, on a copy that holds only the audit paths of
+  the worktree, as the snapshot holds them. `spec.json` stores the audit paths
+  (`paths`) and the snapshot (`src`), whose parent is the audit folder. A
+  `spec.json` with no `src` cannot put the worktree at the path of the audit,
+  so each of its repros is a problem of the check. Related
   tests come from the tests folder of the audit (else `tests`), from a
   `tests`, `test` or `testing` folder in each package folder above the changed file, and from the
   test files that are directly in the folders above the changed file (such as
@@ -715,15 +720,50 @@ runs again. A stored run with a launch error runs again.
   confirmed bug stays as it is. A waiver needs a reason.
 - `gate [--ref REF] [--repro-timeout 60]`: pass only when the audit is
   complete and each confirmed bug is closed or waived. The report lists each
-  bug with its state and the reason. No model call. With `--ref`, a repro
-  that gives a new result also runs on a copy of the snapshot of the audited
-  commit, in a folder with the name of the checked tree.
-  When it does not give the stored result there, the result changes from run
-  to run, or with the name of the folder, and does not close the bug. A repro
-  that raises an error on the checked commit has the same check: an error of
-  the environment also comes on the snapshot. The
-  fix check has the same rule. An audit folder with no snapshot gets a
+  bug with its state and the reason. No model call. With `--ref`, each repro
+  runs on the tree of that commit in the slot `src/`. A repro that gives a new
+  result also runs on the snapshot of the audited commit. When it does not
+  give the stored result there, the result changes from run to run, and it
+  does not close the bug. A repro that raises an error on the checked commit
+  has the same check: an error of the environment also comes on the snapshot.
+  The fix check has the same rule. An audit folder with no snapshot gets a
   second run on the commit of `--ref`, and two results there do not close the bug.
+
+### The fixed path of a repro run
+
+A repro result can hold the path of the code that it ran: a file name in a
+message, the repr of a `Path`, a path in bytes. So each repro runs with the
+tree under test at one fixed path, the slot `src/` of the audit folder, and
+two results are compared as plain text. hpflow does not change a path in a
+result. The rule is the same for each step:
+
+| Step | Tree in the slot |
+| --- | --- |
+| `review`, `import`, `change` (grade) | the snapshot of the audited commit |
+| `change` (the source before the change) | the tree of the base commit |
+| `fix` (script check) | the audit paths of the fix worktree, then the snapshot |
+| `gate --ref` | the tree of the `--ref` commit, then the snapshot |
+
+The audit folder holds these entries:
+
+- `snapshot/`: the snapshot of the audited commit. Nothing moves it after
+  `init`. A reviewer copy and each other read come from it.
+- `src/`: the slot. At rest it holds a copy of the snapshot.
+- `src.json`: what the slot holds (`"snapshot"`, the path of another tree, or
+  null while it changes).
+- `src.lock`: the lock of the slot. Runs on the snapshot share it. A run on
+  another tree holds it alone, so the fix checks of parallel worktrees and the
+  runs of `change` wait in turn. On Windows each hold is alone.
+
+After a run on another tree, the slot gets a copy of the snapshot again. If
+a process stops in the middle, the system releases its lock. The next hold
+then finds a slot that does not hold the snapshot and fills it again. A second
+recovery changes nothing. A lost `snapshot/` is copied from a slot that holds
+the snapshot, else written again from the audited commit.
+
+An audit folder of hpflow 0.7 or older has the snapshot only in `src/`, and
+its stored results have that path. The first command copies `src/` to
+`snapshot/`. The stored results stay valid, as each run is still at `src/`.
 
 Model names: on the `claude-code` adapter, `haiku`, `sonnet` and `opus` map to
 `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`. A full model id
@@ -756,7 +796,7 @@ The report of `review`, `verify` and `fix` has `adapter`, `effort` and
 `adapter_notes`: what hpflow does not limit for that adapter.
 
 Workers get a snapshot of the source, never the repository of the user. Each
-run folder is `runs/<digits>`, and each worker gets a copy of `src/` as
+run folder is `runs/<digits>`, and each worker gets a copy of `snapshot/` as
 `project/`. The name holds no word and no function name.
 
 Cost is API-equivalent, as the agent tool reports it. Plan billing can apply.

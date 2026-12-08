@@ -11,7 +11,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import tokenize
 from concurrent.futures import ThreadPoolExecutor
@@ -19,10 +18,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from . import adapters, briefs, outside
+from . import adapters, briefs, outside, slot
 from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree, digest,
                      find_python, git, git_status, is_test_file, lines_of, project_python, read_json, repro_state,
-                     run_flags, run_snippet, shell_python, shell_quote, snapshot_result, write_json)
+                     run_flags, run_snippet, shell_python, shell_quote, write_commit, write_json)
 from .fixcheck import CACHE_PARTS, check as fix_check
 from .direct import check_template
 from .runner import Runner, agent_graph
@@ -52,7 +51,10 @@ class Context:
 
     @property
     def src(self) -> Path:
-        return self.out / "src"
+        """The snapshot of the audited commit, `<out>/snapshot`. Nothing moves it, so a reader needs no lock.
+
+        A repro does not run here: it runs in the slot `<out>/src` (see `slot.held`)."""
+        return slot.snapshot(self.out)
 
     @property
     def home(self) -> Path:
@@ -261,14 +263,20 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
     if ctx.redo or not old or old.get("paths") != paths or not ctx.src.is_dir() or incomplete.exists():
         ctx.out.mkdir(parents=True, exist_ok=True)
         incomplete.write_text("", encoding="utf-8")
-        if ctx.src.exists():
-            shutil.rmtree(ctx.src)
-        ctx.src.mkdir(parents=True)
-        code, detail = write_commit(root, commit, paths, ctx.src, ctx.out / "src.index")
-        if code != 0:
-            # A partial snapshot beside the old audit.json would be kept by the next `init`.
-            shutil.rmtree(ctx.src, ignore_errors=True)
-            raise StepError(f"git checkout-index failed: {detail[-300:]}")
+        # The lock of the slot: a repro must not run in the slot while the snapshot changes. `ctx.src` is not read
+        # under the lock, as its first read in an older audit folder takes the lock.
+        snap = ctx.out / slot.SNAPSHOT
+        with slot.file_lock(ctx.out / slot.LOCK, shared=False):
+            slot.remove(snap)
+            snap.mkdir(parents=True)
+            code, detail = write_commit(root, commit, paths, snap, ctx.out / "src.index")
+            if code != 0:
+                # A partial snapshot beside the old audit.json would be kept by the next `init`.
+                slot.remove(snap)
+                raise StepError(f"git checkout-index failed: {detail[-300:]}")
+            # The slot can hold the old snapshot: a marker that says that it holds none makes `settle` fill it again.
+            slot.mark(ctx.out, None)
+            slot.settle(ctx.out)
         snapshot = "written"
     report = {"command": "init", "ok": True, "audit": audit, "snapshot": snapshot, "src": str(ctx.src)}
     if old and old.get("commit") != commit:
@@ -681,17 +689,17 @@ def review_groups(targets: List[Dict[str, Any]], group: str, group_size: int) ->
     return out
 
 
-def unsteady(ctx: Context, tree: Path, snippet: Path, python: str, repro_timeout: float, import_root: str,
+def unsteady(ctx: Context, here: Path, snippet: Path, python: str, repro_timeout: float, import_root: str,
              first: Dict[str, Any]) -> Optional[str]:
     """The reason when a second run of a repro that ran gives another result on the same tree, else None.
+
+    `here`: the slot, which the caller holds with the tree of `first` in it (see `slot.held`). Each run is in the
+    slot, so two results are compared as plain text.
 
     Each repro runs in a new process, so a result that holds a time, a random value or the address of an object can
     change from run to run. Such a result cannot show later that the code changed. (The hash seed is fixed, see
     `snippet_env`, so the repr of a set of strings is steady.)"""
-    again = run_snippet(tree, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
-    if again.get("ok") and isinstance(again.get("result"), str):
-        # `first` is a result of the snapshot, so a path of another tree is that path of the snapshot.
-        again = dict(again, result=snapshot_result(again["result"], tree, ctx.src, first["result"]))
+    again = run_snippet(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
     if again.get("ok") and again.get("result") == first["result"]:
         return None
     second = again.get("result") if again.get("ok") else again.get("error")
@@ -714,10 +722,11 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
     gives the same result on a second run, else grade 0 and the reason. No model call."""
     if not snippet.exists():
         return {"grade": 0, "reason": "no repro file"}
-    got = run_snippet(ctx.src, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
-    if got.get("ok"):
+    with slot.held(ctx.out) as here:
+        got = run_snippet(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
         # The later steps compare a new run with this result.
-        reason = unsteady(ctx, ctx.src, snippet, python, repro_timeout, import_root, got)
+        reason = unsteady(ctx, here, snippet, python, repro_timeout, import_root, got) if got.get("ok") else None
+    if got.get("ok"):
         if reason:
             return {"run_result": got, "grade": 0, "result": got["result"], "reason": reason}
         return {"run_result": got, "grade": 1, "result": got["result"]}
@@ -1020,29 +1029,6 @@ def range_refs(repo: Path, changed: str) -> Tuple[str, str]:
     return ids[0], ids[1]
 
 
-def write_commit(repo: Path, commit: str, paths: List[str], dest: Path, index: Path) -> Tuple[int, str]:
-    """Write the files below `paths` of `commit` into the folder `dest`, as a checkout writes them. A path that the
-    commit does not have gives no file, so a commit with none of the paths gives an empty folder.
-
-    Not `git archive`: it leaves out each file that `.gitattributes` marks `export-ignore`, and it changes a file
-    with `export-subst`. A temporary index `index` holds the commit, and `git checkout-index` writes the files."""
-    env = {"GIT_INDEX_FILE": str(index.resolve())}
-    try:
-        code, out = git(repo, "read-tree", commit, env=env)
-        if code != 0:
-            return code, out
-        code, names = git(repo, "ls-files", "-z", "--", *paths, env=env)
-        if code != 0 or not names:
-            return code, names
-        # checkout-index reads .gitattributes from the index, else from the work tree. An empty work tree keeps
-        # the rules of the current checkout off a commit that has no such file.
-        with tempfile.TemporaryDirectory(prefix="hpflow-attr-") as empty:
-            return git(repo, "checkout-index", "-f", "-z", f"--prefix={dest.resolve().as_posix()}/", "--stdin",
-                       env=dict(env, GIT_WORK_TREE=empty), stdin=names)
-    finally:
-        index.unlink(missing_ok=True)
-
-
 def commit_tree(ctx: Context, repo: Path, commit: str, paths: List[str], kind: str) -> Path:
     """The folder `<out>/<kind>/<commit>-<paths>` with the audited paths of a commit. A path that the commit does
     not have is left out. The folder is written one time. The paths are a part of the name: an `init` with other
@@ -1073,10 +1059,11 @@ def change_grade(ctx: Context, base: Path, snippet: Path, kind: Any, python: str
     row = repro_grade(ctx, snippet, python, repro_timeout, import_root)
     if row["grade"] == 0:
         return row
-    before = run_snippet(base, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
+    # In the slot, as the run on the snapshot: a path in the result is the same path on the two trees.
+    with slot.held(ctx.out, base) as here:
+        before = run_snippet(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
     if before.get("ok"):
-        # A path of the base tree in the result is the same path of the snapshot, not another behavior.
-        row["result_base"] = snapshot_result(before["result"], base, ctx.src, row["result"])
+        row["result_base"] = before["result"]
         if kind == "regression" and row["result_base"] == row["result"]:
             return dict(row, grade=0, reason="the finding says regression, and the repro gives the same result on the source before the change")
     else:
@@ -2098,6 +2085,8 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
         if commit is None:
             raise UsageError(f"the ref {ref} is not a commit of {repo}")
         tree = commit_tree(ctx, repo, commit, audit["paths"], "gate")
+    # Read before a hold of the slot: the first read of `ctx.src` in an older audit folder takes the lock of the slot.
+    has_snapshot = ctx.src.is_dir()
     rows: List[Dict[str, Any]] = []
     for b in confirmed:
         row = {"id": b["id"], "file": b["file"], "function": b["function"], "what_goes_wrong": b.get("what_goes_wrong"),
@@ -2117,32 +2106,29 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
                     # The repro of another claim says nothing about this bug.
                     unknown.append(f"claim {rp['k']}: the repro file is not the one that the verifiers read (run `verify` again)")
                     continue
-                got = run_snippet(tree, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
-                                  import_root=audit.get("import_root") or "")
-                if got.get("ok") and isinstance(got.get("result"), str):
-                    got = dict(got, result=snapshot_result(got["result"], tree, ctx.src, rp["result_now"]))
-                state = repro_state(got, rp["result_now"], rp.get("result_flags"))
-                # A raised error is checked too: an error of the environment also comes on the unchanged snapshot.
-                # With no snapshot, a failed run has no result to compare a second run with.
-                if state == "new" and (got.get("ok") or ctx.src.is_dir()):
-                    # A result that changes from run to run is new on each run, also on the audited commit. So the
-                    # repro must still give the stored result on the snapshot of the audited commit. A second run on
-                    # the new commit does not tell: a fix can put a value of the run, such as a commit id, in the result.
-                    # An audit folder with no snapshot has only the new commit, so there the second run is the check.
-                    # The snapshot runs from a copy named as the gate tree, as a result can hold a part of the path
-                    # (the name of the root folder) that the mapping of the whole path does not reach.
-                    if ctx.src.is_dir():
-                        with tempfile.TemporaryDirectory(prefix="hpflow-gate-") as tmp:
-                            where = Path(tmp) / tree.name
-                            copy_tree(ctx.src, where)
-                            reason = unsteady(ctx, where, Path(rp["path"]), python, repro_timeout,
-                                              audit.get("import_root") or "", {"result": rp["result_now"]})
-                    else:
-                        reason = unsteady(ctx, tree, Path(rp["path"]), python, repro_timeout,
-                                          audit.get("import_root") or "", got)
-                    if reason:
-                        unknown.append(f"claim {rp['k']}: {reason}")
-                        continue
+                import_root = audit.get("import_root") or ""
+                reason = None
+                # The tree runs in the slot, the path where each stored result was recorded, so a result is compared
+                # as plain text.
+                with slot.held(ctx.out, tree) as here:
+                    got = run_snippet(here, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
+                                      import_root=import_root)
+                    state = repro_state(got, rp["result_now"], rp.get("result_flags"))
+                    if state == "new" and got.get("ok") and not has_snapshot:
+                        # An audit folder with no snapshot has only the new commit, so there the second run is the
+                        # check. A failed run has no result to compare a second run with.
+                        reason = unsteady(ctx, here, Path(rp["path"]), python, repro_timeout, import_root, got)
+                # A result that changes from run to run is new on each run, also on the audited commit. So the repro
+                # must still give the stored result on the snapshot of the audited commit. A second run on the new
+                # commit does not tell: a fix can put a value of the run, such as a commit id, in the result. A raised
+                # error is checked too: an error of the environment also comes on the unchanged snapshot.
+                if state == "new" and has_snapshot:
+                    with slot.held(ctx.out) as here:
+                        reason = unsteady(ctx, here, Path(rp["path"]), python, repro_timeout, import_root,
+                                          {"result": rp["result_now"]})
+                if reason:
+                    unknown.append(f"claim {rp['k']}: {reason}")
+                    continue
                 if state == "same":
                     same.append(rp["k"])
                 elif state == "unknown":
