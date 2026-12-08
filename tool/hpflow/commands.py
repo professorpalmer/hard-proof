@@ -1508,7 +1508,7 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
                                          "claims": claims_out})
     write_json(ctx.out / "confirmed.json", bugs)
     # A file name from git can hold a surrogate escape of a byte that is not UTF-8.
-    (ctx.out / "REPORT.md").write_text(report_md(audit, mids, claims_out, bugs), encoding="utf-8",
+    (ctx.out / "REPORT.md").write_text(report_md(audit, mids, claims_out, bugs, not_reviewed(ctx)), encoding="utf-8",
                                        errors="surrogateescape")
     failed = [{"run": r["run"], "model": r["model"], "error": r.get("error") or ("no verdicts.json" if r.get("verdicts") is None
                                                                                 else "no valid verdict for each claim")}
@@ -1535,7 +1535,8 @@ def cell(x: Any) -> str:
     return text.replace("\\", "\\\\").replace("|", "\\|")
 
 
-def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, Any]], bugs: List[Dict[str, Any]]) -> str:
+def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, Any]], bugs: List[Dict[str, Any]],
+              unreviewed: Optional[List[Dict[str, Any]]] = None) -> str:
     lines = [f"# hpflow audit of {Path(audit['repo']).name} at {audit['commit'][:12]}", "",
              f"Verifiers: {', '.join(models)}. A claim is confirmed (grade 2) when each verifier says `real`.",
              "When the first verifier does not say `real` for a claim of a group, the other verifiers can be absent for that group.",
@@ -1558,6 +1559,17 @@ def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, A
                          f"{cell(c['duplicate_of'])} | {cell(verdicts)} | `{cell(c['result_now'])}` | "
                          f"{cell(info.get('what_goes_wrong'))} | {cell(info.get('caller'))} |")
         lines.append("")
+    # The code that no reviewer read: a reader of "0 confirmed" must see it.
+    unreviewed = unreviewed or []
+    lines += [f"## Not reviewed ({len(unreviewed)})", ""]
+    if unreviewed:
+        lines += ["`hpf gate` fails while this list is not empty, unless `--allow-partial`.", "",
+                  "| File | Function | Reason |", "| --- | --- | --- |"]
+        lines += [f"| `{cell(x.get('file'))}` | {cell(x.get('function') or '(the file)')} | {cell(x.get('reason'))} |"
+                  for x in unreviewed]
+    else:
+        lines.append("None.")
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -2072,8 +2084,23 @@ def cmd_waive(ctx: Context, bug: str, reason: str, by: Optional[str]) -> Dict[st
     return {"command": "waive", "ok": True, "bug": bug, "waivers": len(waivers)}
 
 
-def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str, Any]:
+# A skipped function with one of these reasons has no code to review in the audit: a test file, or a function that
+# the range removed. Each other reason (over `--max`, too long, a file that does not parse) leaves code unreviewed.
+NOT_CODE_TO_REVIEW = ("test file", "removed")
+
+
+def not_reviewed(ctx: Context) -> List[Dict[str, Any]]:
+    """The functions and files that `targets` skipped although they hold code under audit."""
+    data = read_json(ctx.out / "targets.json")
+    skipped = data.get("skipped") if isinstance(data, dict) else None
+    return [x for x in skipped or [] if isinstance(x, dict) and x.get("reason") not in NOT_CODE_TO_REVIEW]
+
+
+def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_partial: bool = False) -> Dict[str, Any]:
     """Pass only when the audit is complete and each confirmed bug is closed. No model call.
+
+    The audit is not complete when `targets` left code unreviewed (over `--max`, too long, a file that does not
+    parse). The gate then fails, unless `allow_partial`: a pass must not hide code that no reviewer read.
 
     With `--ref`, a bug is closed when each of its repros gives a new result on that commit.
     With no `--ref`, a bug is closed when it has a fix with an accepted check and a PASS judge.
@@ -2160,9 +2187,12 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float) -> Dict[str
             row.update(state="open", reason="no accepted fix and no waiver")
         rows.append(row)
     open_rows = [r for r in rows if r["state"] == "open"]
-    ok = not incomplete and not open_rows
+    unreviewed = not_reviewed(ctx)
+    ok = not incomplete and not open_rows and (allow_partial or not unreviewed)
     report = {"command": "gate", "ok": ok, "verdict": "pass" if ok else "fail", "audited_commit": audit["commit"],
-              "checked_commit": commit, "targets": status["targets"], "confirmed_bugs": len(confirmed),
+              "checked_commit": commit, "targets": status["targets"],
+              "coverage": {"reviewed": status["targets"], "not_reviewed": len(unreviewed), "allow_partial": allow_partial},
+              "not_reviewed": unreviewed, "confirmed_bugs": len(confirmed),
               "closed": sum(1 for r in rows if r["state"] == "closed"), "waived": sum(1 for r in rows if r["state"] == "waived"),
               "open": open_rows, "incomplete": incomplete, "bugs": rows,
               "note": "A pass says that each bug that two verifier agents confirmed is closed or waived. It is not a proof that the code has no bug."}
