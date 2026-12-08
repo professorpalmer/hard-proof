@@ -2954,9 +2954,13 @@ class EscapedSnapshotPathTest(unittest.TestCase):
                 self.assertEqual(snapshot_result(old, tree, src, new), new, line)
             for result in ("1", "['a', 'b']", "{'b', 'a', 'c'}", "x = ['a']", "None"):
                 self.assertEqual(snapshot_result(result, tree, src, "2"), result)
-            # Another result stays another result, in the form of the plain mapping.
-            old = repr([str(tree / "m.py")])
-            self.assertEqual(snapshot_result(old, tree, src, repr([str(src / "n.py")])), old.replace(str(tree), str(src)))
+            # Another result stays another result, in the form of the plain mapping. On Windows, repr() doubles each
+            # backslash of the path, so the plain mapping is the reference here, not a replace of the raw path.
+            old, other = repr([str(tree / "m.py")]), repr([str(src / "n.py")])
+            got = snapshot_result(old, tree, src, other)
+            self.assertEqual(got, snapshot_result(old, tree, src))
+            self.assertNotEqual(got, other)
+            self.assertNotIn("copy", got)
 
 
 class ReproRunnerMarkerTest(unittest.TestCase):
