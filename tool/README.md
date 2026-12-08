@@ -627,7 +627,10 @@ runs again. A stored run with a launch error runs again.
   repro and the test command, and it is `python3` in the shell of each
   worker. The default is `.venv/bin/python` of the
   repository (`.venv\Scripts\python.exe` on Windows), else the Python that
-  runs `hpflow`. The test command is a
+  runs `hpflow`. A second `init` of the same commit without `--python` keeps
+  the stored Python if it still runs. `init --redo` with another commit moves
+  the result files of the steps to `old/<commit>/` in the audit folder, so
+  `status` and `gate` do not count them for the new commit. The test command is a
   template with `{python}` and `{tests}`; the default is
   `{python} -m pytest -q -p no:cacheprovider {tests}`.
 - `targets (--changed A..B | --function FILE:NAME ... | --file FILE ...) [--max-lines 150] [--max N]`:
@@ -676,7 +679,9 @@ runs again. A stored run with a launch error runs again.
   report names it: such a file can run for a long time, and the CI of the
   repository runs it. A judge reviews the diff with a rubric. A failed check or a
   FAIL or PARTIAL review goes back to the builder. `hpflow` never commits,
-  pushes or merges. The report lists each worktree, its diff stat, its new
+  pushes or merges. If the branch of a worktree has commits that are not in
+  the base, `fix` does not delete the branch: the report gives an error for
+  that worktree. The report lists each worktree, its diff stat, its new
   files, the check verdict and the judge verdict.
 - `audit ...`: `init`, `targets`, `review` and `verify` in one call, with the
   options of each. It stops at the first step that fails. With

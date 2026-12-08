@@ -359,7 +359,7 @@ def copy_tree(src: Path, dest: Path) -> None:
 
 
 RUNNER = r'''
-import os, re, sys, json, traceback
+import dis, os, re, sys, json, traceback
 root, path, result_file = sys.argv[1:4]
 sys.path.insert(0, root)
 sys.dont_write_bytecode = True
@@ -373,16 +373,56 @@ BINDING = re.compile(r"got an unexpected keyword argument|got multiple values fo
                      r"|takes (exactly|at most|at least) \w+ (positional )?arguments?"
                      r"|positional-only arguments passed as keyword|is an invalid keyword argument for")
 not_bound = []
+not_imported = []
+# A module of the tree that does not compile, or that fails while its top level runs, stopped the import, so the
+# repro did not reach the code. A syntax error of a text that the code parses has a name such as "<unknown>",
+# not the absolute path of a module, and an error of a call of a function has no `<module>` frame of the tree.
+def in_tree(name):
+    return (isinstance(name, str) and os.path.isabs(name)
+            and os.path.realpath(name).startswith(os.path.join(os.path.realpath(root), "")))
+def failed_import(e, tb):
+    names = [getattr(e, "filename", None)] if isinstance(e, SyntaxError) else []
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name == "<module>":
+            names.append(tb.tb_frame.f_code.co_filename)
+        tb = tb.tb_next
+    for name in names:
+        if in_tree(name):
+            return name
+    return None
+# The last entry of the traceback of a binding error is the frame that made the call, as the function did not
+# start. When that frame is the snippet, the call of the snippet does not fit. When it is code of the tree that
+# passes its own arguments on (`fn(*args, **kwargs)`, as a decorator does), the call of the snippet does not fit
+# either. An explicit call in the code of the tree is an error of the code. Each other case counts as not bound.
+def call_does_not_fit(tb):
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    code = tb.tb_frame.f_code
+    if code.co_filename == path or not in_tree(code.co_filename) or not 0 <= tb.tb_lasti < len(code.co_code):
+        return True
+    name = dis.opname[code.co_code[tb.tb_lasti]]
+    return not (name.startswith(("CALL", "PRECALL")) and name != "CALL_FUNCTION_EX"
+                and not name.startswith("CALL_INTRINSIC"))
 def in_snippet(frame, event, arg):
-    if event == "exception" and not not_bound and isinstance(arg[1], TypeError) and BINDING.search(str(arg[1])):
-        not_bound.append(str(arg[1])[:300])
+    if event == "exception":
+        if (not not_bound and isinstance(arg[1], TypeError) and BINDING.search(str(arg[1]))
+                and call_does_not_fit(arg[2])):
+            not_bound.append(str(arg[1])[:300])
+        # The snippet can catch the error of an import, so it is kept when it reaches a frame of the snippet.
+        # The frame of the snippet itself is not a module of the tree.
+        if not not_imported:
+            name = failed_import(arg[1], arg[2].tb_next)
+            if name:
+                not_imported.append(name)
     return in_snippet
 def trace(frame, event, arg):
     return in_snippet if frame.f_code.co_filename == path else None
 try:
-    exec(compile(open(path, encoding="utf-8").read(), path, "exec"), ns)
+    code = compile(open(path, encoding="utf-8").read(), path, "exec")
+    # The top level of the snippet is traced too, as it can catch a failed import.
     sys.settrace(trace)
     try:
+        exec(code, ns)
         out = ns["run"]()
     finally:
         sys.settrace(None)
@@ -390,22 +430,11 @@ try:
 except BaseException as e:
     result = {"ok": False, "error": type(e).__name__, "message": str(e)[:300],
               "where": traceback.format_exc().split("\n")[-4:-1]}
-    # A module of the tree that does not compile, or that fails while its top level runs, stopped the import, so the
-    # repro did not reach the code. A syntax error of a text that the code parses has a name such as "<unknown>",
-    # not the absolute path of a module, and an error of a call of a function has no `<module>` frame of the tree.
-    def in_tree(name):
-        return (isinstance(name, str) and os.path.isabs(name)
-                and os.path.realpath(name).startswith(os.path.join(os.path.realpath(root), "")))
-    names = [getattr(e, "filename", None)] if isinstance(e, SyntaxError) else []
-    tb = e.__traceback__
-    while tb is not None:
-        if tb.tb_frame.f_code.co_name == "<module>":
-            names.append(tb.tb_frame.f_code.co_filename)
-        tb = tb.tb_next
-    for name in names:
-        if in_tree(name):
-            result["not_imported"] = name
-            break
+    name = failed_import(e, e.__traceback__)
+    if name:
+        result["not_imported"] = name
+if result["ok"] and not_imported:
+    result["not_imported"] = not_imported[0]
 if not_bound:
     result["not_bound"] = not_bound[0]
 with open(result_file, "w", encoding="utf-8") as handle:
@@ -433,15 +462,28 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
         # The child runs in `tree`, so each path that it gets is absolute.
         code, _, err = run_group([python, "-I", "-c", RUNNER, str((tree / import_root).resolve()),
                                   str(snippet.resolve()), str(result_file)], tree, timeout, env=snippet_env(home))
-        if code is None:
-            return {"ok": False, "error": "timeout", "message": f"run() did not return in {timeout} seconds"}
         try:
             result = clean_text(json.loads(result_file.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             result = None
+    # A thread that is not a daemon can keep the interpreter alive after run() returned and its result was written.
+    if code is None and not (isinstance(result, dict) and isinstance(result.get("ok"), bool)):
+        return {"ok": False, "error": "timeout", "message": f"run() did not return in {timeout} seconds"}
     if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
         # The process ended before it wrote a result: the snippet or the code under test stopped the interpreter.
         return {"ok": False, "error": "no output", "message": err[-300:]}
+    return result
+
+
+def snapshot_result(result: str, tree: Path, src: Path) -> str:
+    """`result` with each path of `tree` written as the same path of the audit snapshot `src`.
+
+    `result_now` was recorded in the snapshot, so a path of another tree in a result is that path, not a new
+    result. The path is mapped as text, in repr form (doubled backslashes) and with slashes."""
+    here, there = tree.resolve(), src.resolve()
+    for x, y in ((str(here), str(there)), (str(here).replace("\\", "\\\\"), str(there).replace("\\", "\\\\")),
+                 (here.as_posix(), there.as_posix())):
+        result = result.replace(x, y)
     return result
 
 
@@ -459,7 +501,7 @@ def repro_state(got: Dict[str, Any], result_before: str) -> str:
             return "same"
         # A repro that catches an exception and returns its class name can return the import error of a removed name.
         missing = result in [q + n + q for n in MISSING for q in ("", "'", '"')]
-        return "unknown" if missing or got.get("not_bound") else "new"
+        return "unknown" if missing or got.get("not_bound") or got.get("not_imported") else "new"
     return "unknown" if got.get("error") in NO_ANSWER or got.get("not_imported") or got.get("not_bound") else "new"
 
 

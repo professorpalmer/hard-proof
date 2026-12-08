@@ -95,5 +95,86 @@ class RelatedTestSearch(unittest.TestCase):
             self.assertEqual(fixcheck.check(info, tree)["verdict"], "accept")
 
 
+HEAD = "import unittest\n"
+CASE = "\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.assertEqual(1, %d)\n"
+# Python accepts a UTF-8 byte order mark at the start of a source file.
+BOM = chr(0xFEFF)
+
+
+def flat_tree(tmp: Path, file: str, tests: dict, src: str = "") -> tuple:
+    tree, info = tmp / "tree", tmp / "info"
+    (tree / "tests").mkdir(parents=True)
+    info.mkdir()
+    for name in (file, "module.py"):
+        (tree / name).write_text("")
+    (tree / "tests" / "test_new.py").write_text(HEAD + CASE % 1)
+    for name, text in tests.items():
+        (tree / "tests" / name).write_bytes(text.encode("utf-8"))
+    (info / "spec.json").write_text(json.dumps({"file": file, "test_file": "tests/test_new.py",
+                                                "python": sys.executable,
+                                                "test_cmd": "{python} -m unittest {tests}", "bugs": []}))
+    return info, tree
+
+
+class StemInTestName(unittest.TestCase):
+    def test_a_test_whose_name_only_contains_the_stem_is_not_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info, tree = flat_tree(Path(tmp), "mod.py", {"test_module.py": HEAD + "import module\n" + CASE % 2})
+            self.assertEqual(fixcheck.check(info, tree)["verdict"], "accept")
+
+    def test_a_private_module_still_matches_its_test_name(self):
+        # `_utils` was a part of `test_utils` before the fix too.
+        with tempfile.TemporaryDirectory() as tmp:
+            info, tree = flat_tree(Path(tmp), "_utils.py", {"test_utils.py": HEAD + CASE % 2})
+            self.assertEqual(fixcheck.check(info, tree)["verdict"], "reject")
+
+
+class ByteOrderMark(unittest.TestCase):
+    def test_a_failing_test_with_a_byte_order_mark_that_imports_the_module_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info, tree = flat_tree(Path(tmp), "mod.py", {"test_other.py": BOM + HEAD + "import mod\n" + CASE % 2})
+            self.assertEqual(fixcheck.check(info, tree)["verdict"], "reject")
+
+    def test_a_test_with_a_byte_order_mark_that_imports_another_module_is_not_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info, tree = flat_tree(Path(tmp), "mod.py", {"test_other.py": BOM + HEAD + "import module\n" + CASE % 2})
+            self.assertEqual(fixcheck.check(info, tree)["verdict"], "accept")
+
+
+class SnapshotPath(unittest.TestCase):
+    def check_path(self, body: str, with_src: bool = True) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            src, tree, info = base / "src", base / "tree", base / "info"
+            for d in (src, tree, info, tree / "tests"):
+                d.mkdir()
+            (src / "mod.py").write_text("def where():\n    return __file__\n")
+            (tree / "mod.py").write_text(body)
+            (tree / "tests" / "test_new.py").write_text(HEAD + CASE % 1)
+            (info / "repro.py").write_text("def run():\n    import mod\n    return repr(mod.where())\n")
+            # `result_now` was recorded in the snapshot `src`, and `fix` writes that folder into spec.json.
+            bugs = [{"id": "b1", "repros": [{"file": "repro.py", "result_now": repr(str(src / "mod.py"))}]}]
+            (info / "spec.json").write_text(json.dumps({"file": "mod.py", "test_file": "tests/test_new.py",
+                                                        "python": sys.executable, "bugs": bugs,
+                                                        "test_cmd": "{python} -m unittest {tests}"}
+                                                       | ({"src": str(src)} if with_src else {})))
+            return fixcheck.check(info, tree)
+
+    def test_an_unchanged_path_result_rejects_the_fix(self):
+        result = self.check_path("def where():\n    return __file__\n")
+        self.assertEqual(result["verdict"], "reject", result)
+        self.assertIn("still gives the old result", "\n".join(result["problems"]))
+
+    def test_a_path_result_with_no_snapshot_path_rejects_the_fix(self):
+        # A spec.json with no `src` gives no way to compare a worktree path with the old result.
+        result = self.check_path("def where():\n    return __file__\n", with_src=False)
+        self.assertEqual(result["verdict"], "reject", result)
+        self.assertIn("no snapshot path", "\n".join(result["problems"]))
+
+    def test_a_changed_path_result_accepts_the_fix(self):
+        result = self.check_path("import os\n\n\ndef where():\n    return os.path.dirname(__file__)\n")
+        self.assertEqual(result["verdict"], "accept", result)
+
+
 if __name__ == "__main__":
     unittest.main()

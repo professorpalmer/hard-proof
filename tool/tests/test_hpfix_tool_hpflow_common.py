@@ -281,5 +281,133 @@ class CaughtImportErrorTest(unittest.TestCase):
         self.assertEqual(repro_state({"ok": True, "result": "'ImportError: x'"}, "1"), "new")
 
 
+class BindingErrorInTheBodyTest(unittest.TestCase):
+    MODULE = "def g(a):\n    return a\n\n\ndef f(x):\n    return g(x, 2)\n"
+
+    def test_a_binding_error_in_the_body_of_the_code_is_new(self):
+        got = run_repro(self.MODULE, "def run():\n    from mod import f\n    return f(1)\n")
+        self.assertEqual((got.get("error"), "not_bound" in got, repro_state(got, "1")), ("TypeError", False, "new"), got)
+        got = run_repro(self.MODULE, RenamedParameterTest.CAUGHT.replace("value=1", "1"))
+        self.assertEqual((got.get("result"), "not_bound" in got, repro_state(got, "1")), ("TypeError", False, "new"), got)
+
+    def test_a_binding_error_in_the_body_of_a_variadic_function_is_new(self):
+        got = run_repro("def g(a):\n    return a\n\n\ndef f(*xs):\n    return g(1, 2)\n",
+                        "def run():\n    from mod import f\n    return f(1)\n")
+        self.assertEqual((got.get("error"), "not_bound" in got, repro_state(got, "1")), ("TypeError", False, "new"), got)
+
+    def test_a_binding_error_of_a_builtin_or_a_same_named_call_in_the_body_is_new(self):
+        for module in ("def f(x):\n    print(x, foo=1)\n",
+                       "class Backend:\n    def f(self, x):\n        return x\n\n\nbackend = Backend()\n\n\n"
+                       "def f(x):\n    return backend.f(x, 2)\n",
+                       "def g(a):\n    return a\n\n\nclass f:\n    def __init__(self, x):\n        g(x, 2)\n"):
+            got = run_repro(module, "def run():\n    from mod import f\n    return f(1)\n")
+            self.assertEqual((got.get("error"), "not_bound" in got, repro_state(got, "1")),
+                             ("TypeError", False, "new"), (module, got))
+
+    def test_a_binding_error_below_a_helper_of_the_tree_or_of_the_snippet_is_new(self):
+        deep = "def g(a):\n    return a\n\n\ndef helper(x):\n    return g(x, 2)\n\n\ndef f(x):\n    return helper(x)\n"
+        got = run_repro(deep, "def run():\n    from mod import f\n    return f(1)\n")
+        self.assertEqual((got.get("error"), "not_bound" in got, repro_state(got, "1")), ("TypeError", False, "new"), got)
+        got = run_repro(self.MODULE, "def call():\n    from mod import f\n    return f(1)\n\n\n"
+                                     "def run():\n    return call()\n")
+        self.assertEqual((got.get("error"), "not_bound" in got, repro_state(got, "1")), ("TypeError", False, "new"), got)
+        got = run_repro("def g(a):\n    return a\n\n\nclass C:\n    @classmethod\n    def f(cls, x, done=None):\n"
+                        "        return g(x, 2)\n", "def run():\n    from mod import C\n    return C.f(1, done=print)\n")
+        self.assertEqual((got.get("error"), "not_bound" in got, repro_state(got, "1")), ("TypeError", False, "new"), got)
+
+    def test_a_call_that_does_not_fit_through_an_alias_or_on_many_lines_stays_unknown(self):
+        deco = "def deco(fn):\n    def wrapper(*a, **k):\n        return fn(*a, **k)\n    return wrapper\n\n\n"
+        for module, snippet in (
+                (deco + "@deco\ndef f(item):\n    return item\n",
+                 "def run():\n    from mod import f as h\n    return repr(h(value=1))\n"),
+                (deco + "def _impl(item):\n    return item\n\n\nf = deco(_impl)\n",
+                 "def run():\n    from mod import f\n    return repr(f(value=1))\n"),
+                (deco + "@deco\ndef f(item):\n    return item\n",
+                 "def run():\n    from mod import f\n    return repr(f(\n        value=1,\n    ))\n"),
+                (deco + "class C:\n    @deco\n    def __init__(self, item):\n        self.item = item\n\n\n",
+                 "def run():\n    from mod import C\n    return repr(C(value=1))\n")):
+            got = run_repro(module, snippet)
+            self.assertEqual((got.get("error"), repro_state(got, "1")), ("TypeError", "unknown"), (snippet, got))
+
+    def test_a_call_that_does_not_fit_stays_unknown(self):
+        got = run_repro(self.MODULE, "def run():\n    from mod import f\n    return f(1, 2)\n")
+        self.assertEqual((got.get("error"), "not_bound" in got, repro_state(got, "1")), ("TypeError", True, "unknown"), got)
+
+    def test_a_call_that_does_not_fit_through_a_decorator_with_a_helper_stays_unknown(self):
+        snippet = "def run():\n    from mod import f\n    with f(value=1):\n        return 1\n"
+        got = run_repro("import contextlib\n\n\n@contextlib.contextmanager\ndef f(item):\n    yield item\n", snippet)
+        self.assertEqual((got.get("error"), repro_state(got, "1")), ("TypeError", "unknown"), got)
+        module = ("def call(fn, a, k):\n    return fn(*a, **k)\n\n\ndef deco(fn):\n    def wrapper(*a, **k):\n"
+                  "        return call(fn, a, k)\n    return wrapper\n\n\n@deco\ndef f(item):\n    return item\n")
+        got = run_repro(module, "def run():\n    from mod import f\n    return repr(f(value=1))\n")
+        self.assertEqual((got.get("error"), repro_state(got, "1")), ("TypeError", "unknown"), got)
+        self.assertEqual(repro_state(run_repro(module, RenamedParameterTest.CAUGHT), "1"), "unknown")
+
+
+class ThreadAfterRunTest(unittest.TestCase):
+    def run_snippet_text(self, snippet: str) -> dict:
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            root = Path(tmp)
+            (root / "tree").mkdir()
+            (root / "r.py").write_text(snippet, encoding="utf-8")
+            return run_snippet(root / "tree", root / "r.py", root / "home", sys.executable, timeout=3)
+
+    def test_a_result_written_before_the_timeout_is_kept(self):
+        got = self.run_snippet_text("import threading\nimport time\n\n\ndef run():\n"
+                                    "    threading.Thread(target=time.sleep, args=(30,)).start()\n    return 1\n")
+        self.assertEqual((got.get("ok"), got.get("result")), (True, "1"), got)
+
+    def test_a_run_that_does_not_return_still_times_out(self):
+        got = self.run_snippet_text("import time\n\n\ndef run():\n    time.sleep(30)\n    return 1\n")
+        self.assertEqual(got.get("error"), "timeout", got)
+
+
+class CaughtSyntaxErrorTest(unittest.TestCase):
+    def test_a_caught_error_of_a_module_that_does_not_compile_is_unknown(self):
+        got = run_repro("def f():\n    return (\n", CaughtImportErrorTest.SNIPPET)
+        self.assertEqual((got.get("ok"), got.get("result")), (True, "SyntaxError"), got)
+        self.assertEqual(repro_state(got, "1"), "unknown")
+        # A module whose top level raises is caught the same way.
+        got = run_repro("raise ValueError('bad')\n", CaughtImportErrorTest.SNIPPET)
+        self.assertEqual((got.get("result"), repro_state(got, "1")), ("ValueError", "unknown"), got)
+
+    def test_a_failed_import_caught_at_the_top_level_of_the_snippet_is_unknown(self):
+        snippet = ("try:\n    from mod import f\n    r = repr(f())\nexcept Exception as e:\n    r = type(e).__name__\n\n\n"
+                   "def run():\n    return r\n")
+        got = run_repro("def f():\n    return (\n", snippet)
+        self.assertEqual((got.get("result"), repro_state(got, "1")), ("SyntaxError", "unknown"), got)
+        # A module that imports keeps its result.
+        got = run_repro("def f():\n    return 2\n", snippet)
+        self.assertEqual((got.get("result"), repro_state(got, "1")), ("2", "new"), got)
+
+    def run_with_extra(self, extra: str, snippet: str) -> dict:
+        with tempfile.TemporaryDirectory(prefix="hpflow-") as tmp:
+            root = Path(tmp)
+            (root / "tree").mkdir()
+            (root / "tree" / "extra.py").write_text(extra, encoding="utf-8")
+            (root / "tree" / "mod.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+            (root / "r.py").write_text(snippet, encoding="utf-8")
+            return run_snippet(root / "tree", root / "r.py", root / "home", sys.executable)
+
+    def test_a_caught_failed_import_stays_unknown_when_other_code_of_the_tree_runs(self):
+        # A function of another module that runs after the failed import does not show that the target ran.
+        snippet = ("def run():\n    try:\n        import extra\n        return repr(extra.h())\n"
+                   "    except Exception as e:\n        from mod import f\n        f()\n        return type(e).__name__\n")
+        got = self.run_with_extra("def h(:\n", snippet)
+        self.assertEqual((got.get("result"), repro_state(got, "1")), ("SyntaxError", "unknown"), got)
+
+    def test_a_caught_missing_optional_module_stays_new(self):
+        # A module that is not in the tree did not fail to import as code of the tree.
+        snippet = ("def run():\n    try:\n        import no_such_optional_module\n    except ImportError:\n        pass\n"
+                   "    from mod import f\n    return repr(f())\n")
+        got = self.run_with_extra("def h():\n    return 1\n", snippet)
+        self.assertEqual((got.get("result"), "not_imported" in got, repro_state(got, "1")), ("2", False, "new"), got)
+
+    def test_a_syntax_error_that_the_code_raises_on_its_input_stays_new(self):
+        got = run_repro("def f():\n    return compile('(', '<unknown>', 'exec')\n", CaughtImportErrorTest.SNIPPET)
+        self.assertEqual((got.get("result"), "not_imported" in got, repro_state(got, "1")),
+                         ("SyntaxError", False, "new"), got)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .common import UsageError, git_status, project_python, repro_state, run_group, run_snippet, shell_quote
+from .common import (UsageError, git_status, project_python, repro_state, run_group, run_snippet, shell_quote,
+                     snapshot_result)
 
 MAX_RELATED_BYTES = 400_000
 # The number of related test files in one test command.
@@ -113,6 +114,16 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
     for b in spec["bugs"]:
         for r in b["repros"]:
             got = run_snippet(tree, info / r["file"], info / "home", python, import_root=spec.get("import_root") or "")
+            if got.get("ok") and isinstance(got.get("result"), str):
+                # As in the release gate: a path of this worktree in a result is the same path of the snapshot.
+                if spec.get("src"):
+                    got = dict(got, result=snapshot_result(got["result"], tree, Path(spec["src"])))
+                elif any(form in got["result"] for form in (str(tree.resolve()), str(tree.resolve()).replace("\\", "\\\\"),
+                                                            tree.resolve().as_posix())):
+                    # With no snapshot path the result cannot be compared, so it does not show that the bug is closed.
+                    problems.append(f"bug {b['id']}: the repro {r['file']} returns a path of the worktree and "
+                                    "spec.json has no snapshot path (src) to compare it with")
+                    continue
             state = repro_state(got, r["result_now"])
             if state == "same":
                 problems.append(f"bug {b['id']}: the repro {r['file']} still gives the old result {r['result_now']!r}")
@@ -131,6 +142,9 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
         if p.returncode != 0:
             problems.append("the new test file fails:\n" + (p.stdout + p.stderr)[-1500:])
         stem = module_name(spec["file"])
+        # The stem must be a whole `_`-delimited part of the test name. An underscore at an end of the stem is
+        # already a delimiter, so `_utils` still matches `test_utils`.
+        part = ("" if stem.startswith("_") else "_") + stem + ("" if stem.endswith("_") else "_")
         related = []
         tests_dir = tree / (spec.get("tests_dir") or "tests")
         if tests_dir.is_dir():
@@ -138,7 +152,7 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
             for t in sorted(set(tests_dir.rglob("test_*.py")) | set(tests_dir.rglob("*_test.py"))):
                 if t == test_file:
                     continue
-                if stem and (stem in t.name or imports_module(t.read_text(encoding="utf-8", errors="replace"), stem)):
+                if stem and (part in f"_{t.stem}_" or imports_module(t.read_text(encoding="utf-8-sig", errors="replace"), stem)):
                     if t.stat().st_size > MAX_RELATED_BYTES:
                         # A very large test file can run for a long time. The CI of the repository runs it.
                         skipped.append(t.relative_to(tree).as_posix())
