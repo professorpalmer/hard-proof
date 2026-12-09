@@ -1788,6 +1788,25 @@ class RoundSeventeenTest(Folder):
         self.assertEqual(fixcheck.test_name("test_foo_test"), "foo")
 
 
+class RoundEighteenTest(Folder):
+    def test_a_failed_init_in_a_folder_that_another_init_made_leaves_no_folder(self):
+        out = self.base / "raced"
+        # Another `init` made the folder and failed: only the lock files are left.
+        (out / slot.STATE).mkdir(parents=True)
+        (out / slot.LOCK).touch()
+        with self.assertRaises(UsageError):
+            commands.cmd_init(commands.Context(out, None), str(self.base / "no-repo"), "HEAD", None, None, None)
+        self.assertFalse(out.exists())
+
+    def test_a_failed_init_keeps_a_folder_with_an_audit(self):
+        out = self.base / "kept"
+        out.mkdir()
+        (out / "audit.json").write_text("{}", encoding="utf-8")
+        with self.assertRaises(UsageError):
+            commands.cmd_init(commands.Context(out, None), str(self.base / "no-repo"), "HEAD", None, None, None)
+        self.assertTrue((out / "audit.json").exists())
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

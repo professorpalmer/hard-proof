@@ -194,14 +194,18 @@ def repo_path(text: str, option: str) -> str:
 
 def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], python: Optional[str],
              test_cmd: Optional[str], import_root: Optional[str] = None) -> Dict[str, Any]:
-    new_folder = not os.path.lexists(ctx.out)
     try:
         with slot.file_lock(ctx.out / slot.INIT_LOCK):
             return init_locked(ctx, repo, ref, paths, python, test_cmd, import_root)
     except BaseException:
-        # A failed `init` of a new folder leaves no folder that holds only the lock.
-        if new_folder and {p.relative_to(ctx.out).as_posix() for p in ctx.out.rglob("*")} <= {slot.STATE, slot.INIT_LOCK, slot.LOCK}:
-            shutil.rmtree(ctx.out, ignore_errors=True)
+        # A failed `init` leaves no folder that holds only the lock files, also when another `init` made the folder.
+        # The decision reads the folder while this run holds the lock again, so a run that works in it now keeps it.
+        if ctx.out.is_dir():
+            with slot.file_lock(ctx.out / slot.INIT_LOCK, wait=False) as got:
+                only_locks = {p.relative_to(ctx.out).as_posix() for p in ctx.out.rglob("*")} <= {
+                    slot.STATE, slot.INIT_LOCK, slot.LOCK}
+                if got and only_locks:
+                    shutil.rmtree(ctx.out, ignore_errors=True)
         raise
 
 
