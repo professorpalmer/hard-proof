@@ -309,6 +309,10 @@ def _write_snapshot(out: Path) -> None:
             if code == 0:
                 part.rename(snap)
                 return
+            # git can stop after it wrote a part of the commit: the copy of the slot goes into an empty folder.
+            remove(part)
+            part.mkdir()
+            os.chmod(part, FOLDER_MODE)
         if copyable:
             # A repro can take the permissions of a folder in the slot, and a copy cannot read it then.
             _open_up(out / SLOT)

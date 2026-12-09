@@ -1420,6 +1420,65 @@ class RoundElevenTest(Folder):
         self.assertEqual(common.find_python(given, self.base), given)
 
 
+class RoundTwelveTest(Folder):
+    def test_a_base_run_that_misses_a_module_of_the_new_source_did_not_reach_the_code(self):
+        new = tree_with(self.base / "new", "")
+        (new / "addon.py").write_text("X = 1\n", encoding="utf-8")
+        repro = self.base / "r.py"
+        repro.write_text(textwrap.dedent("""
+            def run():
+                try:
+                    import addon
+                except ImportError:
+                    return "load failed"
+                return "ok"
+        """), encoding="utf-8")
+        got = run_snippet(self.other, repro, self.base / "home", sys.executable, also=[new])
+        self.assertTrue(got.get("not_imported"), got)
+        got = run_snippet(self.other, repro, self.base / "home", sys.executable)
+        self.assertFalse(got.get("not_imported"), got)
+
+    @unittest.skipIf(WINDOWS, "a shell script is no program on Windows")
+    def test_a_program_whose_output_does_not_decode_is_a_usage_error(self):
+        prog = self.base / "bad"
+        prog.write_text("#!/bin/sh\nprintf '\\377\\376'\n", encoding="utf-8")
+        prog.chmod(0o755)
+        with self.assertRaises(UsageError):
+            common.find_python(str(prog), self.base)
+
+    def test_a_module_in_a_folder_that_is_no_package_is_not_the_standard_library(self):
+        tree = self.base / "wt"
+        (tree / "scripts").mkdir(parents=True)
+        (tree / "scripts" / "statistics.py").write_text("X = 1\n", encoding="utf-8")
+        (tree / "tests").mkdir()
+        (tree / "tests" / "test_stats.py").write_text("import statistics\n", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "scripts/statistics.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_stats.py"])
+
+    def test_a_test_in_a_declared_encoding_is_read_as_python_reads_it(self):
+        tree = tree_with(self.base / "wt", "")
+        (tree / "tests").mkdir()
+        (tree / "tests" / "test_l1.py").write_bytes(b"# -*- coding: latin-1 -*-\nimport pkg\nn\xe9 = 1\n")
+        got = fixcheck.related_tests({}, tree, "pkg/__init__.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_l1.py"])
+
+    def test_a_failed_git_write_leaves_nothing_in_the_copy_of_the_slot(self):
+        repo = tree_with(self.base / "repo", "")
+        (repo / "pkg" / "a.py").write_text("A = 'commit'\n", encoding="utf-8")
+        commit = git_repo(repo)
+        (self.out / slot.MARK).unlink(missing_ok=True)
+        slot.remove(self.out / slot.SNAPSHOT)
+        common.write_json(self.out / "audit.json", {"repo": str(repo), "commit": commit, "paths": ["pkg"]})
+        real = slot.write_commit
+
+        def partial(root, c, paths, dest, index):
+            real(root, c, paths, dest, index)
+            return 1, "the filter failed"
+        with mock.patch.object(slot, "write_commit", side_effect=partial):
+            snap = slot.snapshot(self.out)
+        self.assertFalse((snap / "pkg" / "a.py").exists())
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

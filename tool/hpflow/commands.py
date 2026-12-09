@@ -19,13 +19,14 @@ import tokenize
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from . import adapters, briefs, outside, slot
-from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree, digest,
+from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree,
+                     decode_source, digest,
                      find_python, git, git_status, is_test_file, lines_of, project_python, read_json, repro_state,
                      run_flags, run_snippet, shell_python, shell_quote, write_commit, write_json)
-from .fixcheck import CACHE_PARTS, check as fix_check
+from .fixcheck import CACHE_PARTS, check as fix_check, related_tests
 from .direct import check_template
 from .runner import Runner, agent_graph
 
@@ -332,17 +333,6 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
 
 
 # ---------------------------------------------------------------- targets
-
-def decode_source(data: bytes) -> str:
-    """The text of Python source bytes, decoded as Python decodes a file: with the encoding of a PEP 263 line or of
-    a byte order mark, else UTF-8. The line ends stay as they are, so the line numbers are those of git."""
-    try:
-        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
-        return data.decode(encoding, errors="replace")
-    except (SyntaxError, LookupError, ValueError):
-        # No encoding line, or one that names no codec or a codec that does not decode (`undefined`).
-        return data.decode("utf-8", errors="replace")
-
 
 def source_text(path: Path) -> str:
     """The text of a source file for `functions_of`. Bytes, not text mode: text mode makes a line end of each lone
@@ -1147,7 +1137,8 @@ def change_grade(ctx: Context, base: Path, snippet: Path, kind: Any, python: str
         return row
     # In the slot, as the run on the snapshot: a path in the result is the same path on the two trees.
     with slot.held(ctx.out, base) as here:
-        before = run_snippet(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
+        before = run_snippet(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root,
+                             also=[ctx.out / slot.SNAPSHOT / import_root])
     if before.get("ok"):
         row["result_base"] = before["result"]
         # A base run that did not reach the code (a call that did not fit, a failed import) shows nothing about
@@ -1746,14 +1737,17 @@ def fix_key(adapter: str, model: str, judge_model: str, rules: str) -> List[str]
     return [] if default else [model, judge_model, digest("rules", rules)]
 
 
-def fix_scope(ctx: Context, audit: Dict[str, Any], file: Optional[str] = None) -> List[str]:
+def fix_scope(ctx: Context, audit: Dict[str, Any], file: Optional[str] = None,
+              tests: Sequence[str] = ()) -> List[str]:
     """The paths that a fix worker can change: the audit paths and the tests. With `file`, also the test folders
     (`tests`, `test`, `testing`) in each folder above it, as the fix check runs the tests there
-    (`fixcheck.related_tests`) and the brief tells the worker to correct a test that asserts the wrong behavior."""
+    (`fixcheck.related_tests`) and the brief tells the worker to correct a test that asserts the wrong behavior.
+    `tests`: the paths of the tests that the fix check runs for `file`, also one beside it (`pkg/test_mod.py`)."""
     files = [f"{p}/**" if (ctx.src / p).is_dir() else p for p in audit["paths"]]
     extra = ["tests/**"]
     for d in Path(file).parents if file else ():
         extra += [(Path(d) / name).as_posix() + "/**" for name in ("tests", "test", "testing")]
+    extra += list(tests)
     for entry in extra:
         if entry not in files:
             files.append(entry)
@@ -1779,7 +1773,7 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
                                writable=(ctx.out / slot.SLOT, ctx.out / slot.STATE, ctx.home))
     judge_payload = adapters.payload(adapter, judge=True, shell=True, lean=ctx.lean, commands=commands, effort=ctx.effort,
                                      agent_cmd=template)
-    files = fix_scope(ctx, audit, g["file"])
+    files = fix_scope(ctx, audit, g["file"], g.get("tests") or ())
     # The bugs are a part of the id: two runs for one file with other bugs (`--only`) must not share a graph file.
     fid = digest("fixflow", g["slug"], base, *adapter_key(adapter, template, ctx.effort),
                  *fix_key(adapter, model, judge_model, rules), *sorted(b["id"] for b in g["bugs"]))
@@ -1930,7 +1924,10 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             with ctx.lock:
                 owners = fix_owners(ctx.out)
             r = ctx.stored(owners[str(tree)]) if owners.get(str(tree)) else None
-            if (r and tree.exists() and owns_tree(r, owners) and {b["id"] for b in keep} <= set(r.get("bugs") or [])
+            # Its run id must be the one of a run of its own bugs now: the base, the models and the rules are a part.
+            mine = dict(g, bugs=[b for b in g["bugs"] if b["id"] in set((r or {}).get("bugs") or [])])
+            if (r and r.get("run") == run_id(mine) and tree.exists() and owns_tree(r, owners)
+                    and {b["id"] for b in keep} <= set(r.get("bugs") or [])
                     and all(fix_matches(ctx.out, r, b) for b in keep)
                     and (r.get("check") or {}).get("verdict") == "accept" and r.get("judge") == "PASS"):
                 return r, False
@@ -1986,6 +1983,9 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             ctx.save(rid, result)
             set_owner(ctx, tree, rid)
             return result, None
+        # The tests that the fix check runs for the file, by name or import, are in the write scope.
+        g = dict(g, tests=[t.relative_to(tree).as_posix() for t in related_tests(
+            {"tests_dir": tests_dir, "import_root": audit.get("import_root") or ""}, tree, g["file"], tree / g["test_file"])])
         if info.exists():
             shutil.rmtree(info)
         info.mkdir(parents=True)
@@ -1998,7 +1998,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
                 repros.append({"k": rp["k"], "file": name, "result_now": rp["result_now"], "result_flags": rp.get("result_flags")})
             spec_bugs.append({"id": b["id"], "repros": repros})
         write_json(info / "spec.json", {"file": g["file"], "test_file": g["test_file"], "python": python,
-                                        "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit, g["file"]),
+                                        "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit, g["file"], g["tests"]),
                                         "import_root": audit.get("import_root") or "", "tests_dir": tests_dir,
                                         "src": str(ctx.src), "paths": audit["paths"]})
         (info / "check.py").write_text(check_script(info), encoding="utf-8")

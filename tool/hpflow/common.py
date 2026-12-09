@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tokenize
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -141,9 +143,10 @@ def find_python(python: Optional[str], root: Path) -> str:
         # Not abspath: it removes `..` by the text, and `link/..` is the parent of the target of the link.
         path = found if os.path.isabs(found) else os.path.join(os.getcwd(), found)
     try:
+        # Bytes: the output of a program that is not Python need not decode.
         p = subprocess.run([path, "-I", "-c", "import sys; print(sys.version_info[0])"], capture_output=True,
-                           text=True, timeout=60)
-        major = p.stdout.strip() if p.returncode == 0 else ""
+                           timeout=60)
+        major = p.stdout.strip().decode("ascii", "replace") if p.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         major = ""
     if major != "3":
@@ -477,6 +480,9 @@ if sys.path and sys.path[0] == "":
 started = set(sys.modules)
 import dis, os, re, json, threading, traceback
 root, path, result_file = sys.argv[1:4]
+# Other import roots (the new source, for a run on the source before a change): a module that only they have is a
+# module of the code too.
+also = sys.argv[4:]
 # The snippet and the code under test see the command line of `python <snippet>`, not the arguments of the runner:
 # code that reads its command line (argparse) must not get them.
 sys.argv = [path]
@@ -541,8 +547,9 @@ def missing_module(e, tb):
             return None
         tb = tb.tb_next
     top = (getattr(e, "name", None) or "").split(".")[0]
-    if top and (os.path.isdir(os.path.join(root, top)) or os.path.isfile(os.path.join(root, top + ".py"))):
-        return os.path.join(root, top)
+    for where in [root] + also:
+        if top and (os.path.isdir(os.path.join(where, top)) or os.path.isfile(os.path.join(where, top + ".py"))):
+            return os.path.join(root, top)
     return None
 # The last entry of the traceback of a binding error is the frame that made the call, as the function did not
 # start. When that frame is the snippet, the call of the snippet does not fit. When it is code of the tree that
@@ -639,13 +646,15 @@ def end_group(group_file: Path) -> None:
 
 
 def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: float = 60,
-                import_root: str = "") -> Dict[str, Any]:
+                import_root: str = "", also: Sequence[Path] = ()) -> Dict[str, Any]:
     """Run `run()` of a snippet file with `tree` first on the import path. A separate process, no bytecode.
 
     `python`: the Python of the project (see `project_python`). RUNNER must run on each Python 3 that a project can
     have, so it uses no new syntax.
 
     `import_root`: the folder inside `tree` that holds the top-level package, for example `src`.
+    `also`: other import roots. A failed import of a module that only one of them has counts as a failed import of
+    the code (the base run of a change review, for a module that the change added).
     The child writes its result to a file of its own. So text that the snippet or the code under test prints
     is not read as the result.
 
@@ -662,7 +671,7 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
             # The child runs in `tree`, so each path that it gets is absolute.
             # -s instead of -I: the environment is the small one of snippet_env, and its hash seed must take effect.
             cmd = [python, "-s", "-c", RUNNER, str((tree / import_root).resolve()), str(snippet.resolve()),
-                   str(result_file)]
+                   str(result_file), *(str(Path(a).resolve()) for a in also)]
             group_file = Path(tmp) / "group"
             env = snippet_env(home)
             if watch:
@@ -697,6 +706,17 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
 
 # The flags of a run that did not reach the code (see RUNNER).
 RUN_FLAGS = ("not_bound", "not_imported")
+
+
+def decode_source(data: bytes) -> str:
+    """The text of Python source bytes, decoded as Python decodes a file: with the encoding of a PEP 263 line or of
+    a byte order mark, else UTF-8. The line ends stay as they are, so the line numbers are those of git."""
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+        return data.decode(encoding, errors="replace")
+    except (SyntaxError, LookupError, ValueError):
+        # No encoding line, or one that names no codec or a codec that does not decode (`undefined`).
+        return data.decode("utf-8", errors="replace")
 
 
 def run_flags(got: Dict[str, Any]) -> List[str]:

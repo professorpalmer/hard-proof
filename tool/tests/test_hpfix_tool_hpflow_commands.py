@@ -1056,6 +1056,32 @@ class FixWaiverTest(unittest.TestCase):
         self.assertTrue(commands.waived({"A": {"claim_keys": ["k2", "k1"]}}, b))
         self.assertFalse(commands.waived({"A": {"claim_keys": ["k1"]}}, b))
 
+    def test_a_waiver_and_a_new_base_give_a_new_run(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            run_fix(out, MarkRunner())
+            commands.cmd_waive(commands.Context(out, None), "B", "by design", None)
+            repo = Path(t).resolve() / "repo"
+            (repo / "later.txt").write_text("x\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "b")
+            r = commands.cmd_fix(commands.Context(out, MarkRunner()), head(repo), None, None, None, None)
+            self.assertEqual((r["worker_runs"], r["worktrees"][0]["bugs"]), (1, ["A"]))
+
+    def test_a_test_beside_the_module_of_a_file_path_is_in_the_write_scope(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            repo = Path(t).resolve() / "repo"
+            (repo / "pkg" / "test_mod.py").write_text("import pkg.mod\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "b")
+            audit = json.loads((out / "audit.json").read_text())
+            audit.update(commit=head(repo), paths=["pkg/mod.py"])
+            (out / "audit.json").write_text(json.dumps(audit))
+            run_fix(out, MarkRunner())
+            spec = json.loads((out / "fixinfo" / "pkg-mod" / "spec.json").read_text())
+            self.assertIn("pkg/test_mod.py", spec["scope"])
+
     def test_only_fixes_a_waived_bug(self):
         with tempfile.TemporaryDirectory() as t:
             out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])

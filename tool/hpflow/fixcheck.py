@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Collection, Dict, List, Optional, Sequence
 
 from . import slot
-from .common import (UsageError, git_status, project_python, repro_state, run_group, run_snippet,
+from .common import (UsageError, decode_source, git_status, project_python, repro_state, run_group, run_snippet,
                      shell_quote)
 
 MAX_RELATED_BYTES = 400_000
@@ -159,6 +159,10 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     # The changed module itself is a module of the tree, also when the change deleted or renamed it.
     rel = Path(file).relative_to(root) if root and Path(file).is_relative_to(root) else Path(file)
     stdlib.discard(rel.parts[0][:-3] if rel.parts[0].endswith(".py") else rel.parts[0])
+    # A module in a folder that is no package (`scripts/statistics.py`) is imported by its own name, with its folder
+    # on sys.path: that name is the module of the tree too.
+    if not (tree / Path(file).parent / "__init__.py").exists():
+        stdlib.discard(stem)
     seen = set()
     found: List[Path] = []
     for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):
@@ -170,7 +174,8 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
             if t == test_file or t in seen or not t.is_file():
                 continue
             seen.add(t)
-            text = t.read_text(encoding="utf-8-sig", errors="replace")
+            # As Python decodes it: a PEP 263 line can name another encoding.
+            text = decode_source(t.read_bytes())
             if stem and ((by_name and part in f"_{test_name(t.stem)}_")
                          or imports_module(text, stem, t.relative_to(tree).parent.parts, module, stdlib)):
                 found.append(t)
