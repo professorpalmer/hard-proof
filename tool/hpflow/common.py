@@ -811,8 +811,13 @@ def repro_state(got: Dict[str, Any], result_before: str, flags_before: Optional[
         missing = result in [q + n + q for n in MISSING for q in ("", "'", '"')]
         return "unknown" if missing or got.get("not_bound") or got.get("not_imported") else "new"
     # An error of the top level of the repro file came before run() was called, so it says nothing about the code.
-    return ("unknown" if got.get("error") in NO_ANSWER or got.get("not_imported") or got.get("not_bound")
-            or got.get("before_run") else "new")
+    if got.get("not_imported") or got.get("not_bound") or got.get("before_run"):
+        return "unknown"
+    # An AttributeError, a NameError or an import error that a function of the tree raised is an answer of the code
+    # under test (`in_code`). The same error from the repro itself says nothing about the code.
+    if got.get("error") in MISSING and got.get("in_code"):
+        return "new"
+    return "unknown" if got.get("error") in NO_ANSWER else "new"
 
 
 def apply_cost_rule(steps: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:

@@ -1809,6 +1809,20 @@ class RoundEighteenTest(Folder):
         self.assertTrue((out / "audit.json").exists())
 
 
+class CiAuditTest(Folder):
+    def test_an_attribute_error_of_a_function_of_the_tree_is_a_new_result(self):
+        tree = tree_with(self.base / "t", "def f():\n    return None.size\n")
+        repro = self.base / "r.py"
+        repro.write_text("from pkg import f\n\n\ndef run():\n    return f()\n", encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertEqual((got.get("error"), got.get("in_code"), common.repro_state(got, "'old'", [])),
+                         ("AttributeError", True, "new"), got)
+        # The same error class from the repro itself is no answer of the code.
+        repro.write_text("import pkg\n\n\ndef run():\n    return None.size\n", encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertEqual(common.repro_state(got, "'old'", []), "unknown", got)
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''
