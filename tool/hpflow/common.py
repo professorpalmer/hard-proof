@@ -135,6 +135,11 @@ def find_python(python: Optional[str], root: Path) -> str:
     link stays as it is: the link of a venv is what makes it a venv."""
     if python is None:
         venv = venv_python(root)
+        link = root / ".venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
+        if venv is None and link.is_symlink():
+            # A link whose target is gone (its base Python was removed): the Python of hpflow often cannot import the
+            # dependencies of the project, so it is no silent stand-in.
+            raise UsageError(f"the Python of the venv of the repository, {link}, does not run: give --python")
         path = str(venv) if venv else sys.executable
     else:
         found = shutil.which(python)
@@ -144,8 +149,9 @@ def find_python(python: Optional[str], root: Path) -> str:
         path = found if os.path.isabs(found) else os.path.join(os.getcwd(), found)
     try:
         # Bytes: the output of a program that is not Python need not decode.
-        # The answer has a mark: a Python can print at its start (a .pth file), and only the marked line counts.
-        p = subprocess.run([path, "-I", "-c", "import sys; print('hpflow-major', sys.version_info[0])"],
+        # The answer has a mark: a Python can print at its start (a .pth file), and only the marked line counts. The
+        # empty line before it ends a text of the start that has no line end.
+        p = subprocess.run([path, "-I", "-c", "import sys; print(); print('hpflow-major', sys.version_info[0])"],
                            capture_output=True, timeout=60)
         marked = [ln for ln in p.stdout.splitlines() if ln.startswith(b"hpflow-major ")] if p.returncode == 0 else []
         major = marked[-1][len(b"hpflow-major "):].strip().decode("ascii", "replace") if marked else ""
@@ -390,14 +396,17 @@ def write_commit(repo: Path, commit: str, paths: List[str], dest: Path, index: P
         index.unlink(missing_ok=True)
 
 
-def copy_tree(src: Path, dest: Path) -> None:
+def copy_tree(src: Path, dest: Path, pass_fds: Sequence[int] = ()) -> None:
     """Copy a folder. On macOS `cp -Rc` makes a clone, which is fast and uses no space.
+
+    `pass_fds`: the file descriptors of the locks that the caller holds. The `cp` child gets them, so a lock stays
+    held while a `cp` that a stopped caller left still writes.
 
     A symbolic link is copied as a link, as `cp -R` and a git checkout write it, also when its target is missing.
     `dest` can be an empty folder: then the entries of `src` go into it."""
     empty = dest.is_dir() and not dest.is_symlink() and not any(dest.iterdir())
     if sys.platform == "darwin" and (empty or not os.path.lexists(dest)):
-        code, _ = sh(["cp", "-Rc", f"{src}/." if empty else str(src), str(dest)])
+        code, out, err = run_group(["cp", "-Rc", f"{src}/." if empty else str(src), str(dest)], pass_fds=pass_fds)
         if code == 0:
             return
         if empty:
@@ -574,10 +583,22 @@ def in_snippet(frame, event, arg):
         # The snippet can catch the error of an import, so it is kept when it reaches a frame of the snippet.
         # The frame of the snippet itself is not a module of the tree.
         if not not_imported:
-            name = failed_import(arg[1], arg[2].tb_next) or missing_module(arg[1], arg[2].tb_next)
+            name = (failed_import(arg[1], arg[2].tb_next) or missing_module(arg[1], arg[2].tb_next)
+                    or missing_attribute(arg[1], arg[2]))
             if name:
                 not_imported.append(name)
     return in_snippet
+# A name that the snippet reads from a module of the tree, and that the module does not have (`mod.helper` on a
+# source before the change that added it). Only an error of the snippet frame itself: an AttributeError that the code
+# raises in its own frame is an error of the code.
+MISSING_ATTRIBUTE = re.compile(r"^module '([^']+)' has no attribute '")
+def missing_attribute(e, tb):
+    if not isinstance(e, AttributeError) or tb.tb_next is not None:
+        return None
+    m = MISSING_ATTRIBUTE.match(text_of(e))
+    module = sys.modules.get(m.group(1)) if m else None
+    where = getattr(module, "__file__", None)
+    return where if in_tree(where) else None
 def trace(frame, event, arg):
     return in_snippet if frame.f_code.co_filename == path else None
 try:

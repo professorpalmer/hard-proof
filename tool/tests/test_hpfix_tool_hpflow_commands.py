@@ -740,6 +740,15 @@ class GateRefTest(GateCase):
         self.commit({"m.py": "import os\n\n\ndef f():\n    return os.urandom(8).hex()\n"})
         self.assertEqual(self.gate("HEAD"), ["fail", ["open"]])
 
+    def test_a_commit_that_removes_the_module_does_not_close_a_bug_whose_repro_catches_the_import(self):
+        caught = self.out / "caught.py"
+        caught.write_text("def run():\n    try:\n        import m\n    except ImportError as e:\n        return repr(e)\n"
+                          "    return repr(m.f())\n")
+        self.put("confirmed.json", [self.bug("b1", caught)])
+        (self.repo / "m.py").unlink()
+        self.commit({"n.py": "def f():\n    return 1\n"})
+        self.assertEqual(self.gate("HEAD"), ["fail", ["open"]])
+
     def test_a_module_that_does_not_compile_leaves_the_bug_open(self):
         self.put("confirmed.json", [self.bug("b1", self.snippet)])
         self.commit({"m.py": "<<<<<<< HEAD\ndef f():\n    return 2\n"})

@@ -164,10 +164,13 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     stdlib.discard(rel.parts[0][:-3] if rel.parts[0].endswith(".py") else rel.parts[0])
     # A module in a folder that is no package (`scripts/statistics.py`) is imported by its own name, with its folder
     # on sys.path: that name is the module of the tree too.
-    # For a package (`scripts/statistics/__init__.py`) the folder above the package counts.
-    holder = Path(file).parent.parent if Path(file).name == "__init__.py" else Path(file).parent
-    if not (tree / holder / "__init__.py").exists():
-        stdlib.discard(stem)
+    # The top package of the file: the folders above it that are packages. For `scripts/email/sender.py` it is
+    # `email`, for `scripts/statistics/__init__.py` `statistics`. Its name is a module of the tree.
+    top, holder = Path(file).stem, Path(file).parent
+    while holder != Path(".") and (tree / holder / "__init__.py").exists():
+        top, holder = holder.name, holder.parent
+    if top != "__init__":
+        stdlib.discard(top)
     seen = set()
     found: List[Path] = []
     for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):
@@ -275,11 +278,20 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                 problems.append(f"bug {b['id']}: the repro {r['file']} cannot run in the slot {out / slot.SLOT} "
                                 f"({no_slot[:200]})")
                 continue
+            # The file that review ran, while it is the same as the copy: a result can hold the path of the repro.
+            repro = info / r["file"]
+            try:
+                if r.get("path") and Path(r["path"]).read_bytes() == repro.read_bytes():
+                    repro = Path(r["path"])
+            except OSError:
+                pass
+            # A module that only the snapshot has (the fix removed or renamed it) is a failed import, as in the gate.
+            also = [snap / import_root] if snap is not None and snap.is_dir() else []
             try:
                 # The worktree runs in the slot. Other fix checks wait for the lock of the slot in turn.
                 with slot.held(out, tree, paths) as here:
                     drop_caches(here, snap)
-                    got = run_snippet(here, info / r["file"], home, python, import_root=import_root)
+                    got = run_snippet(here, repro, home, python, import_root=import_root, also=also)
                 state = repro_state(got, r["result_now"], r.get("result_flags"))
                 again = None
                 # A raised error is checked too: an error of the environment also comes on the unchanged snapshot.
@@ -287,7 +299,7 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                     # As in the release gate: a result that changes from run to run is new on each run, so the
                     # snapshot must still give the stored result.
                     with slot.held(out) as here:
-                        again = run_snippet(here, info / r["file"], home, python, import_root=import_root)
+                        again = run_snippet(here, repro, home, python, import_root=import_root)
             except (OSError, UsageError) as e:
                 problems.append(f"bug {b['id']}: the repro {r['file']} cannot run in the slot {out / slot.SLOT} "
                                 f"({type(e).__name__}: {str(e)[:200]})")

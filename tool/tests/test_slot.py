@@ -1527,6 +1527,138 @@ class RoundThirteenTest(Folder):
         self.assertEqual([t.relative_to(tree).as_posix() for t in got], ["Tests/test_pkg.py"])
 
 
+class RoundFourteenTest(Folder):
+    def test_a_waiver_holds_for_the_same_claims_under_a_new_id(self):
+        waivers = {"OLD": {"reason": "r", "claim_keys": ["k2", "k1"]}}
+        self.assertTrue(commands.waived(waivers, {"id": "NEW", "claim_keys": ["k1", "k2"]}))
+        self.assertFalse(commands.waived(waivers, {"id": "NEW", "claim_keys": ["k1"]}))
+        # A waiver of 0.7.0 has no keys and holds only for its id.
+        self.assertFalse(commands.waived({"OLD": {"reason": "r", "claim_keys": None}}, {"id": "NEW", "claim_keys": ["k1"]}))
+
+    def test_a_waiver_of_a_shared_id_holds_for_each_bug_of_it(self):
+        bugs = [{"id": "A", "claim_keys": ["k1"]}, {"id": "A", "claim_keys": ["k2"]}]
+        common.write_json(self.out / "confirmed.json", bugs)
+        commands.cmd_waive(commands.Context(self.out, None), "A", "by design", None)
+        waivers = json.loads((self.out / "waivers.json").read_text())
+        self.assertEqual([commands.waived(waivers, b) for b in bugs], [True, True])
+
+    def test_a_test_folder_above_the_file_is_in_the_scope_in_its_spelling_on_disk(self):
+        tree = tree_with(self.base / "wt", "")
+        (tree / "pkg" / "Tests").mkdir()
+        scope = commands.fix_scope(commands.Context(self.out, None), {"paths": ["pkg/__init__.py"]}, "pkg/__init__.py",
+                                   tree=tree)
+        self.assertIn("pkg/Tests/**" if (tree / "pkg" / "tests").exists() else "pkg/tests/**", scope)
+
+    def test_two_inits_of_one_folder_do_not_overlap(self):
+        repo = tree_with(self.base / "repo", "X = 1\n")
+        git_repo(repo)
+        ctx = commands.Context(self.base / "out2", None)
+        commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
+        held = threading.Event()
+        free = threading.Event()
+
+        def hold():
+            with slot.file_lock(ctx.out / slot.INIT_LOCK):
+                held.set()
+                free.wait(5)
+        t = threading.Thread(target=hold)
+        t.start()
+        held.wait(5)
+        done = []
+        other = threading.Thread(target=lambda: done.append(commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)))
+        other.start()
+        time.sleep(0.3)
+        self.assertEqual(done, [])
+        free.set()
+        other.join(10)
+        t.join(5)
+        self.assertEqual(len(done), 1)
+
+    def test_a_failed_init_of_a_new_folder_leaves_no_folder(self):
+        out = self.base / "never"
+        with self.assertRaises(UsageError):
+            commands.cmd_init(commands.Context(out, None), str(self.base / "no-repo"), "HEAD", None, None, None)
+        self.assertFalse(out.exists())
+
+    def test_a_caught_read_of_a_name_that_a_module_of_the_tree_does_not_have_did_not_reach_the_code(self):
+        tree = tree_with(self.base / "old", "X = 1\n")
+        repro = self.base / "r.py"
+        repro.write_text(textwrap.dedent("""
+            import pkg
+
+
+            def run():
+                try:
+                    pkg.helper()
+                except AttributeError:
+                    return "report written: False"
+                return "report written: True"
+        """), encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertTrue(got.get("not_imported"), got)
+        # An AttributeError that the code raises in its own frame is an error of the code.
+        code = tree_with(self.base / "own", "def helper():\n    raise AttributeError(\"module 'pkg' has no attribute 'x'\")\n")
+        got = run_snippet(code, repro, self.base / "home", sys.executable)
+        self.assertFalse(got.get("not_imported"), got)
+
+    @unittest.skipIf(WINDOWS, "a shell script is no program on Windows")
+    def test_a_python_whose_start_text_has_no_line_end_is_python_3(self):
+        prog = self.base / "py"
+        prog.write_text(f"#!/bin/sh\nprintf 'no line end'\nexec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
+        prog.chmod(0o755)
+        self.assertEqual(common.find_python(str(prog), self.base), str(prog))
+
+    @unittest.skipIf(WINDOWS, "a link needs a privilege on Windows")
+    def test_a_venv_python_whose_target_is_gone_is_a_usage_error(self):
+        root = self.base / "proj"
+        (root / ".venv" / "bin").mkdir(parents=True)
+        (root / ".venv" / "bin" / "python").symlink_to(self.base / "gone" / "python3")
+        with self.assertRaises(UsageError):
+            common.find_python(None, root)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "Python 3.9 has no list of the standard library modules")
+    def test_a_submodule_of_a_package_with_a_standard_library_name_relates_its_tests(self):
+        tree = self.base / "wt"
+        (tree / "scripts" / "email").mkdir(parents=True)
+        (tree / "scripts" / "email" / "__init__.py").write_text("", encoding="utf-8")
+        (tree / "scripts" / "email" / "sender.py").write_text("def send():\n    pass\n", encoding="utf-8")
+        (tree / "tests").mkdir()
+        (tree / "tests" / "test_mail.py").write_text("from email.sender import send\n", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "scripts/email/sender.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_mail.py"])
+
+    @unittest.skipIf(WINDOWS, "no flock on Windows")
+    def test_the_copy_child_holds_the_lock_of_the_slot(self):
+        seen = []
+        real = common.run_group
+
+        def spy(cmd, *a, **kw):
+            seen.append(tuple(kw.get("pass_fds") or ()))
+            return real(cmd, *a, **kw)
+        with mock.patch.object(common, "run_group", side_effect=spy):
+            with slot.held(self.out, self.other):
+                pass
+        if sys.platform == "darwin":
+            self.assertTrue(seen and all(seen), seen)
+        self.assertEqual(slot.held_fds(), ())
+
+    def test_the_fix_check_runs_the_repro_file_that_review_ran(self):
+        info = self.base / "info"
+        info.mkdir()
+        review = self.base / "review" / "finding_1.py"
+        review.parent.mkdir()
+        review.write_text("def run():\n    return __file__\n", encoding="utf-8")
+        (info / "A_claim_1.py").write_bytes(review.read_bytes())
+        tree = tree_with(self.base / "wt", "")
+        spec = {"file": "pkg/__init__.py", "test_file": "tests/t.py", "python": sys.executable,
+                "test_cmd": "{python} -c pass", "src": str(self.out / slot.SNAPSHOT), "paths": ["pkg"],
+                "bugs": [{"id": "A", "repros": [{"k": 1, "file": "A_claim_1.py", "path": str(review),
+                                                 "result_now": str(review.resolve())}]}]}
+        (info / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+        got = fixcheck.check(info, tree)
+        self.assertTrue(any("still gives the old result" in p for p in got["problems"]), got)
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

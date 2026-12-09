@@ -796,6 +796,12 @@ that time can see the write.
 A repro sees the command line `python <repro file>`: `sys.argv` holds only the
 path of the repro file.
 
+hpflow sees a failed import only in the repro process. A repro that starts the
+product as a child process and returns only its exit status cannot show that
+the child did not import the code. On the source before a change, the same
+exit status then counts as the same result. So a repro of a regression must
+return text that tells a failed import apart from other failures.
+
 A fix worker can run the script check itself, and the check writes `src/`,
 `slot/` and the home folder `home/` of the repros. `fix` makes the three
 folders before the first worker starts. A Codex fix worker gets them with

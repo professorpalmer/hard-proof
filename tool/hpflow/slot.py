@@ -36,6 +36,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -51,6 +52,9 @@ INIT_MARK = SNAPSHOT + ".incomplete"
 STATE = "slot"
 MARK = STATE + "/holds.json"
 LOCK = STATE + "/lock"
+# The lock of `init`: from the read of the old audit.json to the write of the new one, so two `init` runs of one audit
+# folder do not share the marker of an incomplete `init`.
+INIT_LOCK = STATE + "/init.lock"
 # The HOME of each repro run. A hold empties it, so a run cannot read what an earlier run wrote there (the runs on
 # the new source before the run on the base, in a change review).
 HOME = "home"
@@ -60,6 +64,16 @@ HOLDS_SNAPSHOT = "snapshot"
 REMOVE_TRIES = 40 if WINDOWS else 1
 REMOVE_WAIT = 0.25
 OPEN = stat.S_IRWXU
+
+
+# The descriptors of the locks that this thread holds (see `held_fds`).
+_held = threading.local()
+
+
+def held_fds() -> Tuple[int, ...]:
+    """The file descriptors of the locks that this thread holds now. A child that copies into the slot gets them, so
+    the lock stays held while the child lives, also when this process stopped."""
+    return tuple(getattr(_held, "fds", ()))
 
 
 @contextlib.contextmanager
@@ -93,8 +107,12 @@ def file_lock(path: Path, wait: bool = True) -> Iterator[bool]:
                 got = True
             except BlockingIOError:
                 pass
+        if got:
+            _held.fds = held_fds() + (fd,)
         yield got
     finally:
+        if got:
+            _held.fds = tuple(f for f in held_fds() if f != fd)
         if WINDOWS and got:
             import msvcrt
             os.lseek(fd, 0, os.SEEK_SET)
@@ -241,7 +259,7 @@ def _copy(tree: Path, dest: Path, paths: Optional[List[str]]) -> None:
     # cannot use the clone of macOS, so each tree is copied once. The path `.` is the whole tree.
     parts = sorted({PurePosixPath(p).parts for p in paths}) if paths is not None else [()]
     if () in parts:
-        copy_tree(tree, dest)
+        copy_tree(tree, dest, held_fds())
         return
     dest.mkdir(parents=True, exist_ok=True)
     kept = [p for i, p in enumerate(parts) if not any(p[:len(q)] == q for q in parts[:i])]
@@ -251,7 +269,7 @@ def _copy(tree: Path, dest: Path, paths: Optional[List[str]]) -> None:
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         if source.is_dir() and not source.is_symlink():
-            copy_tree(source, target)
+            copy_tree(source, target, held_fds())
         else:
             # A symbolic link is copied as a link, as the copy of a whole tree and a git checkout write it.
             shutil.copy2(source, target, follow_symlinks=False)

@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 
 from . import adapters, briefs, outside, slot
 from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree,
-                     decode_source, digest,
+                     decode_source, digest, disk_spelling,
                      find_python, git, git_status, is_test_file, lines_of, project_python, read_json, repro_state,
                      run_flags, run_snippet, shell_python, shell_quote, write_commit, write_json)
 from .fixcheck import CACHE_PARTS, check as fix_check, related_tests
@@ -194,6 +194,20 @@ def repo_path(text: str, option: str) -> str:
 
 def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], python: Optional[str],
              test_cmd: Optional[str], import_root: Optional[str] = None) -> Dict[str, Any]:
+    new_folder = not os.path.lexists(ctx.out)
+    try:
+        with slot.file_lock(ctx.out / slot.INIT_LOCK):
+            return init_locked(ctx, repo, ref, paths, python, test_cmd, import_root)
+    except BaseException:
+        # A failed `init` of a new folder leaves no folder that holds only the lock.
+        if new_folder and {p.relative_to(ctx.out).as_posix() for p in ctx.out.rglob("*")} <= {slot.STATE, slot.INIT_LOCK}:
+            shutil.rmtree(ctx.out, ignore_errors=True)
+        raise
+
+
+def init_locked(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], python: Optional[str],
+                test_cmd: Optional[str], import_root: Optional[str]) -> Dict[str, Any]:
+    """`init` while it holds the lock of `init` of the audit folder."""
     root = Path(repo).expanduser().resolve()
     code, top = git(root, "rev-parse", "--show-toplevel")
     if code != 0:
@@ -1744,7 +1758,7 @@ def fix_key(adapter: str, model: str, judge_model: str, rules: str) -> List[str]
 
 
 def fix_scope(ctx: Context, audit: Dict[str, Any], file: Optional[str] = None,
-              tests: Sequence[str] = (), tests_dir: str = "tests") -> List[str]:
+              tests: Sequence[str] = (), tests_dir: str = "tests", tree: Optional[Path] = None) -> List[str]:
     """The paths that a fix worker can change: the audit paths and the tests. With `file`, also the test folders
     (`tests`, `test`, `testing`) in each folder above it, as the fix check runs the tests there
     (`fixcheck.related_tests`) and the brief tells the worker to correct a test that asserts the wrong behavior.
@@ -1752,7 +1766,10 @@ def fix_scope(ctx: Context, audit: Dict[str, Any], file: Optional[str] = None,
     files = [f"{p}/**" if (ctx.src / p).is_dir() else p for p in audit["paths"]]
     extra = ["tests/**", f"{tests_dir}/**"]
     for d in Path(file).parents if file else ():
-        extra += [(Path(d) / name).as_posix() + "/**" for name in ("tests", "test", "testing")]
+        # The spelling on disk of the worktree: on a file system that ignores case, `pkg/tests` finds `pkg/Tests`,
+        # and git gives `pkg/Tests/...`.
+        extra += [(disk_spelling(tree, Path(d) / name) if tree else Path(d) / name).as_posix() + "/**"
+                  for name in ("tests", "test", "testing")]
     extra += list(tests)
     for entry in extra:
         if entry not in files:
@@ -1779,7 +1796,7 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
                                writable=(ctx.out / slot.SLOT, ctx.out / slot.STATE, ctx.home))
     judge_payload = adapters.payload(adapter, judge=True, shell=True, lean=ctx.lean, commands=commands, effort=ctx.effort,
                                      agent_cmd=template)
-    files = fix_scope(ctx, audit, g["file"], g.get("tests") or (), g.get("tests_dir") or "tests")
+    files = fix_scope(ctx, audit, g["file"], g.get("tests") or (), g.get("tests_dir") or "tests", g.get("tree"))
     # The bugs are a part of the id: two runs for one file with other bugs (`--only`) must not share a graph file.
     fid = digest("fixflow", g["slug"], base, *adapter_key(adapter, template, ctx.effort),
                  *fix_key(adapter, model, judge_model, rules), *sorted(b["id"] for b in g["bugs"]))
@@ -1847,13 +1864,30 @@ def kept_fix(r: Dict[str, Any], slugs: set) -> bool:
     return r.get("slug") not in slugs and (not r.get("tree") or Path(r["tree"]).is_dir())
 
 
-def waived(waivers: Dict[str, Any], b: Dict[str, Any]) -> bool:
-    """True when the owner waived the bug `b` for its claims. A waiver of a bug with other claims is not a decision
-    about this one. A waiver of 0.7.0 has no keys."""
+def waiver_of(waivers: Dict[str, Any], b: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The waiver of the owner for the bug `b` and its claims, or None. A waiver of a bug with other claims is not a
+    decision about this one. A waiver of 0.7.0 has no keys, and counts for its id.
+
+    The order of the keys is not a part of the claims. The id of a bug comes from finding numbers, and `review
+    --redo` can give the same claims other numbers and so another id: a waiver of the same claims under another id
+    counts too. Two bugs of an older review.json can share one id, and the waiver of that id holds the keys of each."""
+    keys = sorted(b.get("claim_keys") or [])
+
+    def covers(w: Any) -> bool:
+        if not isinstance(w, dict):
+            return False
+        sets = w.get("claim_key_sets") or ([w["claim_keys"]] if w.get("claim_keys") is not None else [])
+        return any(sorted(k) == keys for k in sets)
     waiver = waivers.get(b["id"])
-    # The order of the keys is not a part of the claims: `review --redo` can number two claims the other way round.
-    return bool(waiver) and (waiver.get("claim_keys") is None
-                             or sorted(waiver["claim_keys"]) == sorted(b.get("claim_keys") or []))
+    if isinstance(waiver, dict) and (waiver.get("claim_keys") is None or covers(waiver)):
+        return waiver
+    if keys:
+        return next((w for w in waivers.values() if covers(w)), None)
+    return None
+
+
+def waived(waivers: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    return waiver_of(waivers, b) is not None
 
 
 def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model: Optional[str], judge_model: Optional[str],
@@ -1996,7 +2030,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             set_owner(ctx, tree, rid)
             return result, None
         # The tests that the fix check runs for the file, by name or import, are in the write scope.
-        g = dict(g, tests_dir=tests_dir, tests=[t.relative_to(tree).as_posix() for t in related_tests(
+        g = dict(g, tree=tree, tests_dir=tests_dir, tests=[t.relative_to(tree).as_posix() for t in related_tests(
             {"tests_dir": tests_dir, "import_root": audit.get("import_root") or ""}, tree, g["file"], tree / g["test_file"])])
         if info.exists():
             shutil.rmtree(info)
@@ -2007,10 +2041,13 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             for rp in b["repros"]:
                 name = f"{b['id']}_claim_{rp['k']}.py"
                 shutil.copy(rp["path"], info / name)
-                repros.append({"k": rp["k"], "file": name, "result_now": rp["result_now"], "result_flags": rp.get("result_flags")})
+                # `path`: the file that review ran. A result can hold the path of the repro, so the check runs that
+                # file while it is the same as the copy.
+                repros.append({"k": rp["k"], "file": name, "path": rp["path"], "result_now": rp["result_now"],
+                               "result_flags": rp.get("result_flags")})
             spec_bugs.append({"id": b["id"], "repros": repros})
         write_json(info / "spec.json", {"file": g["file"], "test_file": g["test_file"], "python": python,
-                                        "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit, g["file"], g["tests"], tests_dir),
+                                        "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit, g["file"], g["tests"], tests_dir, tree),
                                         "import_root": audit.get("import_root") or "", "tests_dir": tests_dir,
                                         "src": str(ctx.src), "paths": audit["paths"]})
         (info / "check.py").write_text(check_script(info), encoding="utf-8")
@@ -2260,8 +2297,11 @@ def cmd_waive(ctx: Context, bug: str, reason: str, by: Optional[str]) -> Dict[st
         raise UsageError("a waiver needs a reason")
     waivers = read_json(ctx.out / "waivers.json", {})
     # The id of a bug comes from finding ids, not from the claims: `review --redo` can put another bug under it.
-    keys = next(b.get("claim_keys") for b in confirmed if b["id"] == bug)
-    waivers[bug] = {"reason": reason.strip(), "by": by, "time": now(), "claim_keys": keys}
+    sets = [b.get("claim_keys") for b in confirmed if b["id"] == bug]
+    waivers[bug] = {"reason": reason.strip(), "by": by, "time": now(), "claim_keys": sets[0]}
+    # Two bugs of a review.json of an older hpflow can share one id: the waiver of the id holds the keys of each.
+    if len(sets) > 1 and all(k is not None for k in sets):
+        waivers[bug]["claim_key_sets"] = sets
     write_json(ctx.out / "waivers.json", waivers)
     return {"command": "waive", "ok": True, "bug": bug, "waivers": len(waivers)}
 
@@ -2319,7 +2359,7 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_parti
         row = {"id": b["id"], "file": b["file"], "function": b["function"], "what_goes_wrong": b.get("what_goes_wrong"),
                "severity": b.get("severity")}
         if waived(waivers, b):
-            row.update(state="waived", reason=waivers[b["id"]]["reason"])
+            row.update(state="waived", reason=(waiver_of(waivers, b) or {}).get("reason"))
         elif tree is not None:
             same, unknown = [], []
             for rp in b["repros"]:
@@ -2335,9 +2375,12 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_parti
                 reason = None
                 # The tree runs in the slot, the path where each stored result was recorded, so a result is compared
                 # as plain text.
+                # A module that only the audited source has (the commit removed or renamed it) is a failed import:
+                # the repro did not reach the code.
                 with slot.held(ctx.out, tree) as here:
                     got = run_snippet(here, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
-                                      import_root=import_root)
+                                      import_root=import_root,
+                                      also=[ctx.out / slot.SNAPSHOT / import_root] if has_snapshot else ())
                 state = repro_state(got, rp["result_now"], rp.get("result_flags"))
                 if state == "new" and got.get("ok") and not has_snapshot:
                     # An audit folder with no snapshot has only the new commit, so there the second run is the
