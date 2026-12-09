@@ -184,19 +184,24 @@ def codex_command(exe: str, model: Optional[str], payload: Dict[str, Any], judge
                   session: Optional[str], lean_home: bool) -> List[str]:
     """`codex exec` and `codex exec resume` as `build_codex_exec_command` and `build_codex_resume_command` build them."""
     sandbox = "read-only" if judge else "workspace-write"
+    # `--add-dir` is an option of `exec`, so it comes before `resume`. A resumed session without it cannot write the
+    # folder (probed with codex-cli 0.160.0).
+    dirs = [a for d in payload.get("add_dirs") or [] for a in ("--add-dir", str(d))]
     if session:
         # `exec resume` takes no `--sandbox` and no `-C`: the sandbox is a `-c` value, the folder is the cwd.
-        cmd = [exe, "exec", "resume", session, "--json", "-c", 'approval_policy="never"', "-c", f'sandbox_mode="{sandbox}"',
+        cmd = [exe, "exec", *dirs, "resume", session, "--json", "-c", 'approval_policy="never"', "-c", f'sandbox_mode="{sandbox}"',
                "--skip-git-repo-check"]
     else:
-        cmd = [exe, "exec", "--json", "-c", 'approval_policy="never"', "--sandbox", sandbox, "--skip-git-repo-check",
-               "-C", str(folder)]
+        cmd = [exe, "exec", *dirs, "--json", "-c", 'approval_policy="never"', "--sandbox", sandbox,
+               "--skip-git-repo-check", "-C", str(folder)]
     if model:
         cmd += ["-m", model]
     cmd += [str(a) for a in payload.get("extra_args") or []]
     if payload.get("effort"):
         cmd += ["-c", f"model_reasoning_effort={payload['effort']}"]
-    return cmd + (CODEX_LEAN if lean_home and not session else []) + STDIN_PROMPT
+    # A resumed session in the lean home gets the same flags: `exec resume` takes `--disable` (codex-cli 0.160.0),
+    # and the lean config.toml does not turn the features off.
+    return cmd + (CODEX_LEAN if lean_home else []) + STDIN_PROMPT
 
 
 def template_command(template: str, model: Optional[str], folder: Path, prompt_file: Path) -> List[str]:

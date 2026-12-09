@@ -223,6 +223,8 @@ class DirectRunnerTest(DirectCase):
         self.assertTrue(thread.startswith("thread-"))
         self.assertIn('sandbox_mode="workspace-write"', second["argv"])
         self.assertNotIn("--sandbox", second["argv"])
+        # A resumed worker in the lean home forks no subagents and keeps no memories either.
+        self.assertEqual(second["argv"][-6:-2], ["--disable", "memories", "--disable", "multi_agent"])
         # The lean home: no MCP servers of the user, the builtin skills, and a refreshed login goes back to the user.
         self.assertNotIn("mcp_servers", (home / "config.toml").read_text())
         self.assertIn('model = "gpt-6.1-sol"', (home / "config.toml").read_text())

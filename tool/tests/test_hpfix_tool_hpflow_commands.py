@@ -326,7 +326,7 @@ class FixGraphTestCommandTest(unittest.TestCase):
     def task(self, py: str) -> str:
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
-            ctx = type("C", (), {"lean": False, "effort": adapters.DEFAULT_EFFORT, "src": tmp})()
+            ctx = type("C", (), {"lean": False, "effort": adapters.DEFAULT_EFFORT, "src": tmp, "out": tmp, "home": tmp / "home"})()
             audit = {"python": py, "test_cmd": "{python} -m pytest {tests}", "repo": str(tmp), "paths": ["src"]}
             g = {"bugs": [], "slug": "s", "file": "src/a.py", "test_file": "tests/test_a.py"}
             graph = commands.fix_graph(ctx, audit, g, "base", tmp / "info", adapters.DEFAULT_ADAPTER, None, "m", "j", "r")
@@ -632,8 +632,9 @@ class InitSnapshotFailureTest(unittest.TestCase):
             with self.assertRaises(commands.StepError):
                 init(out, repo, redo=True)
             git(repo, "config", "--remove-section", "filter.boom")
+            # The failed rewrite wrote beside the snapshot and changed nothing, so the intact snapshot stays.
             r = init(out, repo)
-            self.assertEqual((r["snapshot"], snapshot(out)), ("written", ["README.md", "pkg/__init__.py"]))
+            self.assertEqual((r["snapshot"], snapshot(out)), ("kept", ["README.md", "pkg/__init__.py"]))
 
     def test_a_second_init_of_a_good_snapshot_keeps_it(self):
         with tempfile.TemporaryDirectory() as t:
@@ -739,6 +740,15 @@ class GateRefTest(GateCase):
         self.commit({"m.py": "import os\n\n\ndef f():\n    return os.urandom(8).hex()\n"})
         self.assertEqual(self.gate("HEAD"), ["fail", ["open"]])
 
+    def test_a_commit_that_removes_the_module_does_not_close_a_bug_whose_repro_catches_the_import(self):
+        caught = self.out / "caught.py"
+        caught.write_text("def run():\n    try:\n        import m\n    except ImportError as e:\n        return repr(e)\n"
+                          "    return repr(m.f())\n")
+        self.put("confirmed.json", [self.bug("b1", caught)])
+        (self.repo / "m.py").unlink()
+        self.commit({"n.py": "def f():\n    return 1\n"})
+        self.assertEqual(self.gate("HEAD"), ["fail", ["open"]])
+
     def test_a_module_that_does_not_compile_leaves_the_bug_open(self):
         self.put("confirmed.json", [self.bug("b1", self.snippet)])
         self.commit({"m.py": "<<<<<<< HEAD\ndef f():\n    return 2\n"})
@@ -819,6 +829,14 @@ class FixRecordsTest(GateCase):
         self.put("fix.json", {"runs": ["xb"]})
         s = commands.cmd_status(commands.Context(self.out, None))
         self.assertEqual((s["grades"]["3"], [x for x in s["not_done"] if x.startswith("fix:")]), (2, []))
+
+    def test_status_does_not_ask_for_a_fix_of_a_waived_bug(self):
+        self.put("imports.json", {"runs": [], "findings": [{"id": "f1", "grade": 1}]})
+        self.put("verify.json", {"runs": [], "claims": [{"id": "f1", "grade": 2}]})
+        self.put("confirmed.json", [{"id": "A", "claim_keys": ["k"], "repros": [{"finding": "f1"}]}])
+        self.put("waivers.json", {"A": {"reason": "by design", "claim_keys": ["k"]}})
+        s = commands.cmd_status(commands.Context(self.out, None))
+        self.assertEqual([x for x in s["not_done"] if x.startswith("fix:")], [])
 
     def test_fix_keeps_the_runs_of_another_file_and_replaces_those_of_its_file(self):
         with tempfile.TemporaryDirectory() as t:
@@ -1013,6 +1031,132 @@ class FixReuseTest(unittest.TestCase):
             out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
             run_fix(out, MarkRunner())
             self.assertEqual(run_fix(out, MarkRunner())["reused"], 1)
+
+
+class FixWaiverTest(unittest.TestCase):
+    def test_a_waived_bug_is_left_out_of_a_new_fix_run(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            run_fix(out, MarkRunner("FAIL"))
+            commands.cmd_waive(commands.Context(out, None), "B", "by design", None)
+            r = run_fix(out, MarkRunner())
+            row = r["worktrees"][0]
+            self.assertEqual((r["reused"], row["bugs"], (Path(row["worktree"]) / "pkg" / "FIXED.txt").read_text()),
+                             (0, ["A"], "A"))
+            gate = commands.cmd_gate(commands.Context(out, None), None, 60)
+            self.assertEqual({b["id"]: b["state"] for b in gate["bugs"]}, {"A": "closed", "B": "waived"})
+
+    def test_an_accepted_fix_of_the_whole_file_stays_after_a_waiver(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            run_fix(out, MarkRunner())
+            commands.cmd_waive(commands.Context(out, None), "B", "by design", None)
+            r = run_fix(out, MarkRunner())
+            self.assertEqual((r["reused"], r["worktrees"][0]["bugs"]), (1, ["A", "B"]))
+
+    def test_an_accepted_fix_of_each_bug_that_needs_one_stays_after_one_more_waiver(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            bugs = json.loads((out / "confirmed.json").read_text())
+            bugs.append(dict(bugs[1], id="C", repros=[dict(bugs[1]["repros"][0], finding="C")]))
+            (out / "confirmed.json").write_text(json.dumps(bugs))
+            commands.cmd_waive(commands.Context(out, None), "C", "by design", None)
+            self.assertEqual(run_fix(out, MarkRunner())["worktrees"][0]["bugs"], ["A", "B"])
+            commands.cmd_waive(commands.Context(out, None), "B", "by design", None)
+            r = run_fix(out, MarkRunner("FAIL"))
+            self.assertEqual((r["reused"], r["worktrees"][0]["bugs"]), (1, ["A", "B"]))
+            gate = commands.cmd_gate(commands.Context(out, None), None, 60)
+            self.assertEqual(gate["bugs"][0]["state"], "closed")
+
+    def test_a_waiver_holds_when_the_claims_come_in_another_order(self):
+        b = {"id": "A", "claim_keys": ["k1", "k2"]}
+        self.assertTrue(commands.waived({"A": {"claim_keys": ["k2", "k1"]}}, b))
+        self.assertFalse(commands.waived({"A": {"claim_keys": ["k1"]}}, b))
+
+    def test_a_waiver_and_a_new_base_give_a_new_run(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            run_fix(out, MarkRunner())
+            commands.cmd_waive(commands.Context(out, None), "B", "by design", None)
+            repo = Path(t).resolve() / "repo"
+            (repo / "later.txt").write_text("x\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "b")
+            r = commands.cmd_fix(commands.Context(out, MarkRunner()), head(repo), None, None, None, None)
+            self.assertEqual((r["worker_runs"], r["worktrees"][0]["bugs"]), (1, ["A"]))
+
+    def test_a_test_beside_the_module_of_a_file_path_is_in_the_write_scope(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            repo = Path(t).resolve() / "repo"
+            (repo / "pkg" / "test_mod.py").write_text("import pkg.mod\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "b")
+            audit = json.loads((out / "audit.json").read_text())
+            audit.update(commit=head(repo), paths=["pkg/mod.py"])
+            (out / "audit.json").write_text(json.dumps(audit))
+            run_fix(out, MarkRunner())
+            spec = json.loads((out / "fixinfo" / "pkg-mod" / "spec.json").read_text())
+            self.assertIn("pkg/test_mod.py", spec["scope"])
+
+    def test_the_new_test_goes_into_the_tests_folder_in_the_spelling_of_the_commit(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            repo = Path(t).resolve() / "repo"
+            (repo / "Tests").mkdir()
+            (repo / "Tests" / "test_mod.py").write_text("import pkg.mod\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "b")
+            audit = json.loads((out / "audit.json").read_text())
+            audit.update(commit=head(repo))
+            (out / "audit.json").write_text(json.dumps(audit))
+            run_fix(out, MarkRunner())
+            spec = json.loads((out / "fixinfo" / "pkg-mod" / "spec.json").read_text())
+            self.assertEqual((spec["test_file"], spec["tests_dir"]), ("Tests/test_hpfix_pkg_mod.py", "Tests"))
+            self.assertIn("Tests/**", spec["scope"])
+
+    def test_the_target_of_a_related_test_link_is_in_the_write_scope(self):
+        if os.name == "nt":
+            self.skipTest("a link needs a privilege on Windows")
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            repo = Path(t).resolve() / "repo"
+            (repo / "qa").mkdir()
+            (repo / "qa" / "mod_checks.py").write_text("import pkg.mod\n")
+            (repo / "pkg" / "test_mod.py").symlink_to("../qa/mod_checks.py")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "b")
+            audit = json.loads((out / "audit.json").read_text())
+            audit.update(commit=head(repo))
+            (out / "audit.json").write_text(json.dumps(audit))
+            run_fix(out, MarkRunner())
+            spec = json.loads((out / "fixinfo" / "pkg-mod" / "spec.json").read_text())
+            self.assertIn("qa/mod_checks.py", spec["scope"])
+
+    def test_the_real_folder_of_a_linked_test_folder_is_in_the_write_scope(self):
+        if os.name == "nt":
+            self.skipTest("a link needs a privilege on Windows")
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            repo = Path(t).resolve() / "repo"
+            (repo / "shared_tests").mkdir()
+            (repo / "shared_tests" / "test_mod.py").write_text("import pkg.mod\n")
+            (repo / "pkg" / "tests").symlink_to("../shared_tests")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "b")
+            audit = json.loads((out / "audit.json").read_text())
+            audit.update(commit=head(repo))
+            (out / "audit.json").write_text(json.dumps(audit))
+            run_fix(out, MarkRunner())
+            spec = json.loads((out / "fixinfo" / "pkg-mod" / "spec.json").read_text())
+            self.assertIn("shared_tests/test_mod.py", spec["scope"])
+
+    def test_only_fixes_a_waived_bug(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            commands.cmd_waive(commands.Context(out, None), "B", "by design", None)
+            r = run_fix(out, MarkRunner(), ["B"])
+            self.assertEqual(r["worktrees"][0]["bugs"], ["B"])
 
 
 class FixSlugOnlyTest(unittest.TestCase):
@@ -1497,19 +1641,21 @@ class CommitTreeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             repo = make_repo(Path(t), {"m.py": "x = 1\n"})
             ctx = commands.Context(Path(t) / "out", None)
-            real = commands.git
+            from hpflow import common
+            real = common.git
 
             def interrupted(where, *args, **kw):
-                if args[0] == "checkout-index":
+                if "checkout-index" in args:
                     raise KeyboardInterrupt
                 return real(where, *args, **kw)
 
-            commands.git = interrupted
+            # `write_commit` is in hpflow.common, and it calls git there.
+            common.git = interrupted
             try:
                 with self.assertRaises(KeyboardInterrupt):
                     commands.commit_tree(ctx, repo, head(repo), ["m.py"], "gate")
             finally:
-                commands.git = real
+                common.git = real
             tree = commands.commit_tree(ctx, repo, head(repo), ["m.py"], "gate")
             self.assertEqual(sorted(p.name for p in tree.iterdir()), ["m.py"])
 
@@ -2849,10 +2995,11 @@ class FixcheckRootNameTest(unittest.TestCase):
             return [p for p in fixcheck.check(info, tree)["problems"] if p.startswith("bug b1")]
 
     def test_a_result_with_the_root_folder_name_on_unfixed_code_is_no_fix(self):
+        # The worktree runs at the path of the snapshot, so the name of the root folder is the same.
         code = "from pathlib import Path\n\n\ndef label():\n    return Path(__file__).parents[1].name\n"
         problems = self.check(code, code)
         self.assertEqual(len(problems), 1)
-        self.assertIn("on a copy of the code under audit", problems[0])
+        self.assertIn("still gives the old result", problems[0])
 
     def test_a_fix_that_changes_a_steady_result_is_accepted(self):
         self.assertEqual(self.check("def label():\n    return 1\n", "def label():\n    return 2\n"), [])
@@ -2887,80 +3034,6 @@ class DecoratorAtLineTest(unittest.TestCase):
         self.assertEqual(self.spans("def f():\n    pass\n"), [("f", 1, 2)])
 
 
-class EscapedSnapshotPathTest(unittest.TestCase):
-    """Bug 13268478799846683113: a snapshot path that repr() escapes was written in its raw form when the path of
-    the other tree has no such character."""
-
-    def folders(self, tmp: str) -> tuple:
-        base = Path(tmp).resolve()
-        src, tree = base / "my\xa0audit" / "src", base / "copy" / "src"
-        src.mkdir(parents=True)
-        tree.mkdir(parents=True)
-        return base, src, tree
-
-    def test_a_steady_repro_with_a_path_in_a_repr_is_steady(self):
-        from hpflow.common import run_snippet
-        with tempfile.TemporaryDirectory() as tmp:
-            base, src, tree = self.folders(tmp)
-            snippet = base / "snippet.py"
-            snippet.write_text("import os\ndef run():\n    return repr([os.getcwd()])\n", encoding="utf-8")
-            ctx = SimpleNamespace(src=src, home=base / "home")
-            first = run_snippet(src, snippet, ctx.home, sys.executable)
-            self.assertIn("\\xa0", first["result"])
-            self.assertIsNone(commands.unsteady(ctx, tree, snippet, sys.executable, 60, "", first))
-
-    def test_each_literal_gets_the_form_of_the_snapshot_path(self):
-        from hpflow.common import snapshot_result
-        with tempfile.TemporaryDirectory() as tmp:
-            _, src, tree = self.folders(tmp)
-            for make in (lambda p: repr([str(p / "m.py")]), lambda p: repr({"k": (str(p / "m.py"), 1)}),
-                         lambda p: repr(os.fsencode(str(p / "m.py"))), lambda p: repr(str(p / "m.py")),
-                         lambda p: repr([p / "m.py"]), lambda p: repr(FileNotFoundError(2, "gone", str(p / "m.py"))),
-                         lambda p: str(FileNotFoundError(2, "gone", str(p / "m.py"))),
-                         lambda p: repr(ValueError("bad: " + str(p / "m.py"))),
-                         lambda p: repr({"k": [frozenset([str(p / "m.py")])]}),
-                         lambda p: repr(["it's", str(p / "m.py"), 'say "hi"', b"x" + os.fsencode(str(p))])):
-                self.assertEqual(snapshot_result(make(tree), tree, src, make(src)), make(src), make(tree))
-
-    def test_a_steady_repro_with_a_path_object_in_a_list_is_steady(self):
-        from hpflow.common import run_snippet
-        with tempfile.TemporaryDirectory() as tmp:
-            base, src, tree = self.folders(tmp)
-            snippet = base / "snippet.py"
-            ctx = SimpleNamespace(src=src, home=base / "home")
-            for body in ("repr([pathlib.Path(os.getcwd())])", "\"cannot open '%s'\" % os.getcwd()"):
-                snippet.write_text(f"import os, pathlib\ndef run():\n    return {body}\n", encoding="utf-8")
-                first = run_snippet(src, snippet, ctx.home, sys.executable)
-                self.assertIsNone(commands.unsteady(ctx, tree, snippet, sys.executable, 60, "", first), body)
-
-    def test_near_inputs_keep_their_old_result(self):
-        from hpflow.common import snapshot_result
-        with tempfile.TemporaryDirectory() as tmp:
-            _, src, tree = self.folders(tmp)
-            # With no stored result, each text gets the plain mapping, as before.
-            for line in ("%s", 'File "%s", line 1', "it's in %s", "cannot open '%s'", "rock 'n roll: %s"):
-                self.assertEqual(snapshot_result(line % (tree / "m.py"), tree, src), line % (src / "m.py"), line)
-            for result in ("1", "['a', 'b']", "{'b', 'a', 'c'}", "x = ['a']", "None"):
-                self.assertEqual(snapshot_result(result, tree, src), result)
-
-    def test_a_path_that_a_message_quotes_keeps_its_raw_form(self):
-        from hpflow.common import snapshot_result
-        with tempfile.TemporaryDirectory() as tmp:
-            _, src, tree = self.folders(tmp)
-            # A message can put its own quotes around a path, as a traceback does: the raw path stays.
-            for line in ("%s", 'File "%s", line 1', "it's in %s", "cannot open '%s'", "rock 'n roll: %s",
-                         "bad: '%s' and %r" % ("%s", "x")):
-                old, new = line % (tree / "m.py"), line % (src / "m.py")
-                self.assertEqual(snapshot_result(old, tree, src, new), new, line)
-            for result in ("1", "['a', 'b']", "{'b', 'a', 'c'}", "x = ['a']", "None"):
-                self.assertEqual(snapshot_result(result, tree, src, "2"), result)
-            # Another result stays another result, in the form of the plain mapping. On Windows, repr() doubles each
-            # backslash of the path, so the plain mapping is the reference here, not a replace of the raw path.
-            old, other = repr([str(tree / "m.py")]), repr([str(src / "n.py")])
-            got = snapshot_result(old, tree, src, other)
-            self.assertEqual(got, snapshot_result(old, tree, src))
-            self.assertNotEqual(got, other)
-            self.assertNotIn("copy", got)
 
 
 class ReproRunnerMarkerTest(unittest.TestCase):
@@ -3049,7 +3122,7 @@ class FixcheckRaisedOnSnapshotTest(unittest.TestCase):
         code = "def label():\n    raise ValueError('gone')\n"
         problems = self.check(code, code)
         self.assertEqual(len(problems), 1)
-        self.assertIn("on a copy of the code under audit", problems[0])
+        self.assertIn("on the code under audit", problems[0])
 
     def test_an_error_on_the_fixed_code_only_is_accepted(self):
         self.assertEqual(self.check("def label():\n    return 1\n", "def label():\n    raise ValueError('bad')\n"), [])

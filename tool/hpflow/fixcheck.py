@@ -11,20 +11,22 @@ from __future__ import annotations
 
 import ast
 import json
-import shutil
+import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional, Sequence
 
-from .common import (UsageError, copy_tree, git_status, path_forms, project_python, repro_state, run_group, run_snippet,
-                     shell_quote, snapshot_result)
+from . import slot
+from .common import (UsageError, decode_source, disk_spelling, git_status, project_python, repro_state, run_group, run_snippet,
+                     shell_quote)
 
 MAX_RELATED_BYTES = 400_000
 # The number of related test files in one test command.
 RELATED_PART = 12
 # Files that a test run leaves. They are not a change of the worker.
+# The top-level modules of the standard library. Python 3.9 has no list of them, so there each import counts.
+STDLIB = frozenset(getattr(sys, "stdlib_module_names", ()))
 CACHE_PARTS = ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
 
 
@@ -66,24 +68,152 @@ def module_name(file: str) -> str:
     return path.parent.name if path.stem == "__init__" else path.stem
 
 
-def imports_module(source: str, stem: str) -> bool:
+def imports_module(source: str, stem: str, package: Sequence[str] = (), module: Sequence[str] = (),
+                   stdlib: Collection[str] = (), exact: Collection[Sequence[str]] = ()) -> bool:
     """True when a test file imports the module `stem` in any form: `import mod`, `import pkg.mod`,
-    `from pkg.mod import f`, `from mod import f`, `from pkg import a, mod`, with or without `as`.
+    `from pkg.mod import f`, `from mod import f`, `from pkg import a, mod`, with or without `as`, and a relative
+    import (`from .. import f` in `pkg/tests`) that names it. `package`: the folders of the test file, from the root
+    of the tree, which a relative import starts from.
+
+    `module`: the path of the module from the root of the tree (`("pkg", "mod")` for `pkg/mod.py`). With it, a
+    relative import counts only when it names that module or a name in it. A folder of the test tree that only
+    has the name of the stem (`from .helpers import x` in `tests/core`) is not the module `app/core.py`.
+
+    `stdlib`: top-level names of the standard library that the tree does not have. An absolute import below one of
+    them (`import os.path`) is not the module `pkg/path.py`.
+
+    `exact`: the dotted paths of the module (from the root of the tree, from the import root). When given, an absolute
+    import counts only when it names one of them: `from pkg.b import mod` is not `pkg/a/mod.py`.
 
     The Python parser reads the imports, so the form of the line does not matter. A file that does not parse
-    has no import that Python can run, so it is not related."""
+    has no import that Python can run, so it is not related. A file too deep for the parser is not related either."""
     try:
         tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
+    module = list(module)
+    exact = [list(e) for e in exact if e]
+
+    def names(parts: List[str]) -> bool:
+        return any(parts[:len(e)] == e for e in exact)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            if any(stem in alias.name.split(".") for alias in node.names):
+            if exact:
+                if any(names(alias.name.split(".")) for alias in node.names):
+                    return True
+                continue
+            if any(stem in alias.name.split(".") and alias.name.split(".")[0] not in stdlib for alias in node.names):
                 return True
         elif isinstance(node, ast.ImportFrom):
-            if stem in (node.module or "").split(".") or any(alias.name == stem for alias in node.names):
+            if node.level == 0 and node.module == "__future__":
+                # A feature of the compiler, not a module.
+                continue
+            name = (node.module or "").split(".")
+            if not node.level and name[0] in stdlib:
+                continue
+            if node.level and node.level - 1 <= len(package):
+                name = [p for p in (*package[:len(package) - node.level + 1], *name) if p]
+                if module:
+                    if any(c[:len(module)] == module for c in (name, *([*name, a.name] for a in node.names))):
+                        return True
+                    continue
+            if exact and not node.level:
+                if names(name) or any(names([*name, a.name]) for a in node.names):
+                    return True
+                continue
+            if stem in name or any(alias.name == stem for alias in node.names):
                 return True
     return False
+
+
+def test_name(stem: str) -> str:
+    """The name of a test file without the `test_` prefix or the `_test` suffix that each test file has. So a
+    module named `test` does not match each test file."""
+    # A file can have both (`test_foo_test.py`).
+    if stem.startswith("test_"):
+        stem = stem[len("test_"):]
+    if stem.endswith("_test"):
+        stem = stem[:-len("_test")]
+    return stem
+
+
+def is_test_name(path: str) -> bool:
+    """True for a file that is a test by its name (`common.is_test_file` without its folder rule)."""
+    name = Path(path).name
+    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+
+
+def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) -> List[Path]:
+    """The test files of the worktree `tree` that test the module `file`: by name, or because they import it."""
+    stem = module_name(file)
+    # The stem must be a whole `_`-delimited part of the test name. An underscore at an end of the stem is
+    # already a delimiter, so `_utils` still matches `test_utils`.
+    part = ("" if stem.startswith("_") else "_") + stem + ("" if stem.endswith("_") else "_")
+    # A package can hold its own tests folder (`pkg/tests`), so the test folders (`tests`, `test`, `testing`, as
+    # in common.is_test_file) in each folder above the changed file are searched too. The root has no `tests`
+    # folder of its own: its tests folder is `tests_dir`.
+    dirs = [(tree / (spec.get("tests_dir") or "tests"), True)]
+    dirs += [(tree / d / name, True) for d in Path(file).parents for name in ("tests", "test", "testing")
+             if d != Path(".") or name != "tests"]
+    # A test can sit beside its module (`pkg/test_mod.py`), so each folder above the changed file is searched
+    # too. Not its subfolders: they are searched as tests folders, or they hold other modules.
+    dirs += [(tree / d, False) for d in Path(file).parents]
+    # A test of another subpackage (`pkg/sub/tests`) can import the module too, so the folder of the top package is
+    # searched as a whole. Not the root: it holds each other folder of the repository (a venv also).
+    # Only an import counts there: a test of the same name in another subpackage tests the module of that package.
+    top = Path(file).parts[:1] if len(Path(file).parts) > 1 else ()
+    dirs += [(tree / top[0], True)] if top else []
+    by_import = {tree / top[0]} if top else set()
+    # The root `tests` folder when `tests_dir` is another one (`pkg/tests`): a test there can import the module. Only
+    # an import counts there, not the name: a test of the same name can test the module of another package.
+    root_tests = tree / "tests"
+    dirs += [(root_tests, True)] if root_tests != dirs[0][0] else []
+    # The spelling on disk: git and the write scope give `Tests/...` for a folder `Tests`.
+    dirs = [(tree / disk_spelling(tree, d.relative_to(tree)), deep) for d, deep in dirs]
+    root_tests = tree / disk_spelling(tree, "tests")
+    by_import = {tree / disk_spelling(tree, d.relative_to(tree)) for d in by_import}
+    parts = Path(file).with_suffix("").parts
+    module = parts[:-1] if parts[-1:] == ("__init__",) else parts
+    # A name of the standard library that the tree also has at its import root can be the module of the tree.
+    root = spec.get("import_root") or ""
+    base = tree / root
+    stdlib = {n for n in STDLIB if not (base / n).exists() and not (base / f"{n}.py").exists()}
+    # The changed module itself is a module of the tree, also when the change deleted or renamed it.
+    rel = Path(file).relative_to(root) if root and Path(file).is_relative_to(root) else Path(file)
+    stdlib.discard(rel.parts[0][:-3] if rel.parts[0].endswith(".py") else rel.parts[0])
+    # A module in a folder that is no package (`scripts/statistics.py`) is imported by its own name, with its folder
+    # on sys.path: that name is the module of the tree too.
+    # The top package of the file: the folders above it that are packages. For `scripts/email/sender.py` it is
+    # `email`, for `scripts/statistics/__init__.py` `statistics`. Its name is a module of the tree.
+    top, holder = Path(file).stem, Path(file).parent
+    if Path(file).name == "__init__.py":
+        # The package of the file, also when the change deleted it.
+        top, holder = holder.name, holder.parent
+    while holder != Path(".") and (tree / holder / "__init__.py").exists():
+        top, holder = holder.name, holder.parent
+    if top != "__init__":
+        stdlib.discard(top)
+    # The dotted paths of the module, for the folders where only an exact import counts.
+    exact = [tuple(module), tuple(rel.with_suffix("").parts[:-1] if rel.name == "__init__.py" else rel.with_suffix("").parts)]
+    seen = set()
+    found: List[Path] = []
+    for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):
+        find = tests_dir.rglob if deep else tests_dir.glob
+        by_name = (tests_dir != root_tests or root_tests == dirs[0][0]) and (tests_dir, deep) not in [
+            (d, True) for d in by_import]
+        # A file named *_test.py is a test file too (see common.is_test_file).
+        for t in sorted(set(find("test_*.py")) | set(find("*_test.py"))):
+            # A link whose target is missing is no test file.
+            if t == test_file or t in seen or not t.is_file():
+                continue
+            seen.add(t)
+            # As Python decodes it: a PEP 263 line can name another encoding.
+            text = decode_source(t.read_bytes())
+            strict = exact if (tests_dir, deep) in [(d, True) for d in by_import] else ()
+            if stem and ((by_name and part in f"_{test_name(t.stem)}_")
+                         or imports_module(text, stem, t.relative_to(tree).parent.parts, module, stdlib, strict)):
+                found.append(t)
+    return found
 
 
 def test_command(spec: Dict[str, Any], tests: List[str]) -> str:
@@ -95,6 +225,27 @@ def run_tests(spec: Dict[str, Any], tree: Path, tests: List[str], timeout: int) 
     if code is None:
         return subprocess.CompletedProcess(tests, 124, out, err + f"\nthe tests did not end in {timeout} seconds")
     return subprocess.CompletedProcess(tests, code, out, err)
+
+
+def drop_caches(here: Path, snap: Optional[Path]) -> None:
+    """Remove from the slot `here` each cache folder (`CACHE_PARTS`) and bytecode file that the snapshot `snap` does
+    not have. A test run of the fix worker leaves them in the worktree, and the code under test can list its own
+    folder: an entry that only the worktree has must not make an unchanged repro give a new result."""
+    for root, dirs, files in os.walk(here):
+        rel = Path(root).relative_to(here)
+        for name in [d for d in dirs if d in CACHE_PARTS]:
+            if snap is None or not os.path.lexists(snap / rel / name):
+                dirs.remove(name)
+                slot.remove(Path(root) / name)
+        for name in files:
+            # lexists: a link of the snapshot is its entry also when its target is missing.
+            if name.endswith(".pyc") and (snap is None or not os.path.lexists(snap / rel / name)):
+                (Path(root) / name).unlink()
+    # A folder that held only such entries, and that the snapshot does not have, goes too.
+    for root, dirs, files in os.walk(here, topdown=False):
+        rel = Path(root).relative_to(here)
+        if root != str(here) and not os.listdir(root) and (snap is None or not os.path.lexists(snap / rel)):
+            os.rmdir(root)
 
 
 def check(info: Path, tree: Path) -> Dict[str, Any]:
@@ -113,63 +264,81 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
     elif stray:
         problems.append("the change touches files outside the write scope (" + ", ".join(spec["scope"]) + "): "
                         + ", ".join(stray[:20]) + ". Put these files back as they were, or delete the new ones")
-    # `result_now` was recorded with the home of the audit (`<audit>/home`, next to the snapshot `<audit>/src`),
-    # so a repro that reads the home folder gives the same result only with that home.
-    home = Path(spec["src"]).parent / "home" if spec.get("src") else info / "home"
+    # `result_now` was recorded in the slot of the audit folder (`<audit>/src`, see `slot.held`) with the home of the
+    # audit (`<audit>/home`). `src` of spec.json is the snapshot of the audit folder (`<audit>/snapshot`, or
+    # `<audit>/src` from hpflow 0.7 or older), so the audit folder is its parent.
+    out = Path(spec["src"]).resolve().parent if spec.get("src") else None
+    home = out / slot.HOME if out else info / "home"
+    # The check writes the slot. A process that cannot (no write access to the audit folder) cannot run a repro at
+    # the path where its result was recorded, so no repro shows the fix.
+    no_slot = None
+    try:
+        snap = slot.snapshot(out) if out else None
+    except (OSError, UsageError) as e:
+        snap, no_slot = None, f"{type(e).__name__}: {e}"
     # The snapshot holds only the audit paths, as the gate tree does. So the repros run on those paths of the
     # worktree, with its changed and new files: a file of the commit outside them must not give a new result on
     # unchanged code. A spec.json of an older hpflow has no `paths`: there the audit paths are the scope less the
     # paths that the snapshot does not hold (`tests/**`), and less a folder whose snapshot holds only the entries
     # below it (`tests` for `tests/data`), as the scope adds `tests/**` to each audit. A spec.json with no scope has
-    # the top folders of the snapshot. The copy has the name of the worktree.
-    where = tree
-    if spec.get("src") and Path(spec["src"]).is_dir():
-        src = Path(spec["src"])
+    # the top folders of the snapshot. With no snapshot, the whole worktree runs.
+    paths: Optional[List[str]] = None
+    if snap is not None and snap.is_dir():
         paths = [e[:-3] if e.endswith("/**") else e for e in spec.get("scope") or []]
         paths = [p for p in paths if not any(q.startswith(p + "/") for q in paths) or any(
-            not any(f"{f.relative_to(src).as_posix()}/".startswith(q + "/") for q in paths if q.startswith(p + "/"))
-            for f in (src / p).rglob("*") if f.is_file())]
-        paths = spec.get("paths") or paths or [p.name for p in src.iterdir()]
-        holder = tempfile.TemporaryDirectory(prefix="hpflow-fixcheck-")
-        where = Path(holder.name) / tree.name
-        where.mkdir()
-        for p in paths:
-            if (src / p).exists() and (tree / p).exists():
-                (where / p).parent.mkdir(parents=True, exist_ok=True)
-                if (tree / p).is_dir():
-                    copy_tree(tree / p, where / p)
-                else:
-                    shutil.copy2(tree / p, where / p)
+            not any(f"{f.relative_to(snap).as_posix()}/".startswith(q + "/") for q in paths if q.startswith(p + "/"))
+            for f in (snap / p).rglob("*") if f.is_file())]
+        paths = spec.get("paths") or paths or [p.name for p in snap.iterdir()]
+        # A link is a path of the snapshot also when its target is not there.
+        paths = [p for p in paths if os.path.lexists(snap / p)]
+    import_root = spec.get("import_root") or ""
     for b in spec["bugs"]:
         for r in b["repros"]:
-            got = run_snippet(where, info / r["file"], home, python, import_root=spec.get("import_root") or "")
-            if got.get("ok") and isinstance(got.get("result"), str):
-                # As in the release gate: a path of the tree of the run in a result is the same path of the snapshot.
-                if spec.get("src"):
-                    got = dict(got, result=snapshot_result(got["result"], where, Path(spec["src"]), r["result_now"]))
-                elif any(form in got["result"] for form in path_forms(tree)):
-                    # With no snapshot path the result cannot be compared, so it does not show that the bug is closed.
-                    problems.append(f"bug {b['id']}: the repro {r['file']} returns a path of the worktree and "
-                                    "spec.json has no snapshot path (src) to compare it with")
-                    continue
-            state = repro_state(got, r["result_now"], r.get("result_flags"))
-            # A raised error is checked too: an error of the environment also comes on the unchanged snapshot.
-            if state == "new" and spec.get("src") and Path(spec["src"]).is_dir():
-                # As in the release gate: the snapshot must still give the stored result from a copy named as this
-                # worktree, as a result can hold a part of the path (the name of the root folder) that is not mapped.
-                with tempfile.TemporaryDirectory(prefix="hpflow-fixcheck-") as tmp:
-                    base = Path(tmp) / tree.name
-                    copy_tree(Path(spec["src"]), base)
-                    again = run_snippet(base, info / r["file"], home, python, import_root=spec.get("import_root") or "")
-                    before = (snapshot_result(again["result"], base, Path(spec["src"]), r["result_now"])
-                              if again.get("ok") and isinstance(again.get("result"), str) else None)
+            if out is None:
+                # With no audit folder the repro cannot run at the path where its result was recorded, so a result
+                # that holds a path cannot be compared.
+                problems.append(f"bug {b['id']}: spec.json has no snapshot path (src), so the repro {r['file']} "
+                                "cannot run at the path of the audit")
+                continue
+            if no_slot:
+                problems.append(f"bug {b['id']}: the repro {r['file']} cannot run in the slot {out / slot.SLOT} "
+                                f"({no_slot[:200]})")
+                continue
+            # The file that review ran, while it is the same as the copy: a result can hold the path of the repro.
+            repro = info / r["file"]
+            try:
+                if r.get("path") and Path(r["path"]).read_bytes() == repro.read_bytes():
+                    repro = Path(r["path"])
+            except OSError:
+                pass
+            # A module that only the snapshot has (the fix removed or renamed it) is a failed import, as in the gate.
+            also = [snap / import_root] if snap is not None and snap.is_dir() else []
+            try:
+                # The worktree runs in the slot. Other fix checks wait for the lock of the slot in turn.
+                with slot.held(out, tree, paths) as here:
+                    drop_caches(here, snap)
+                    got = run_snippet(here, repro, home, python, import_root=import_root, also=also)
+                state = repro_state(got, r["result_now"], r.get("result_flags"))
+                again = None
+                # A raised error is checked too: an error of the environment also comes on the unchanged snapshot.
+                if state == "new" and snap is not None and snap.is_dir():
+                    # As in the release gate: a result that changes from run to run is new on each run, so the
+                    # snapshot must still give the stored result.
+                    with slot.held(out) as here:
+                        again = run_snippet(here, repro, home, python, import_root=import_root)
+            except (OSError, UsageError) as e:
+                problems.append(f"bug {b['id']}: the repro {r['file']} cannot run in the slot {out / slot.SLOT} "
+                                f"({type(e).__name__}: {str(e)[:200]})")
+                continue
+            if again is not None:
+                before = again.get("result") if again.get("ok") and isinstance(again.get("result"), str) else None
                 if before != r["result_now"]:
                     if before is None:
                         # The run gave no result text: the error is what it gave.
                         before = again.get("error") if not again.get("ok") else repr(again.get("result"))
-                    problems.append(f"bug {b['id']}: the repro {r['file']} gives {str(before)[:150]!r} on a copy of the "
-                                    f"code under audit, not {r['result_now'][:150]!r}, so its new result does not show "
-                                    "a fix. Make the result independent of the folder that holds the code")
+                    problems.append(f"bug {b['id']}: the repro {r['file']} gives {str(before)[:150]!r} on the code "
+                                    f"under audit, not {r['result_now'][:150]!r}, so its new result does not show "
+                                    "a fix. Make the result steady from run to run")
                     continue
             if state == "same":
                 problems.append(f"bug {b['id']}: the repro {r['file']} still gives the old result {r['result_now']!r}")
@@ -180,8 +349,6 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                        else f"run() returned {got.get('result')!r}" + (f" after {got['not_bound']}" if got.get("not_bound") else ""))
                 problems.append(f"bug {b['id']}: the repro {r['file']} does not run after the change "
                                 f"({why}). Keep the names that the repro uses")
-    if where != tree:
-        holder.cleanup()
     test_file = tree / spec["test_file"]
     if not test_file.exists():
         problems.append(f"the test file {spec['test_file']} does not exist")
@@ -189,34 +356,23 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
         p = run_tests(spec, tree, [spec["test_file"]], 900)
         if p.returncode != 0:
             problems.append("the new test file fails:\n" + (p.stdout + p.stderr)[-1500:])
-        stem = module_name(spec["file"])
-        # The stem must be a whole `_`-delimited part of the test name. An underscore at an end of the stem is
-        # already a delimiter, so `_utils` still matches `test_utils`.
-        part = ("" if stem.startswith("_") else "_") + stem + ("" if stem.endswith("_") else "_")
-        # A package can hold its own tests folder (`pkg/tests`), so the test folders (`tests`, `test`, `testing`, as
-        # in common.is_test_file) in each folder above the changed file are searched too. The root has no `tests`
-        # folder of its own: its tests folder is `tests_dir`.
-        dirs = [(tree / (spec.get("tests_dir") or "tests"), True)]
-        dirs += [(tree / d / name, True) for d in Path(spec["file"]).parents for name in ("tests", "test", "testing")
-                 if d != Path(".") or name != "tests"]
-        # A test can sit beside its module (`pkg/test_mod.py`), so each folder above the changed file is searched
-        # too. Not its subfolders: they are searched as tests folders, or they hold other modules.
-        dirs += [(tree / d, False) for d in Path(spec["file"]).parents]
-        seen = set()
         related: Dict[Path, List[str]] = {}
-        for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):
-            find = tests_dir.rglob if deep else tests_dir.glob
-            # A file named *_test.py is a test file too (see common.is_test_file).
-            for t in sorted(set(find("test_*.py")) | set(find("*_test.py"))):
-                if t == test_file or t in seen:
+        # The worker can change more source files than the one of the bug, so the tests of each changed module run.
+        # A deleted or renamed module is in the list too (git status gives the old path): a test that still imports
+        # it must run.
+        # Only a test by its name is left out: a module below a folder named `testing` or `test` can be a product
+        # module, and a helper of a tests folder has tests that import it too.
+        changed = [f for f in changed_files(tree) or [] if f.endswith(".py") and not is_test_name(f)]
+        for file in dict.fromkeys([spec["file"], *changed]):
+            for t in related_tests(spec, tree, file, test_file):
+                if t.stat().st_size > MAX_RELATED_BYTES:
+                    # A very large test file can run for a long time. The CI of the repository runs it.
+                    skipped.append(t.relative_to(tree).as_posix())
                     continue
-                seen.add(t)
-                if stem and (part in f"_{t.stem}_" or imports_module(t.read_text(encoding="utf-8-sig", errors="replace"), stem)):
-                    if t.stat().st_size > MAX_RELATED_BYTES:
-                        # A very large test file can run for a long time. The CI of the repository runs it.
-                        skipped.append(t.relative_to(tree).as_posix())
-                        continue
-                    related.setdefault(t.parent, []).append(t.relative_to(tree).as_posix())
+                files = related.setdefault(t.parent, [])
+                if t.relative_to(tree).as_posix() not in files:
+                    files.append(t.relative_to(tree).as_posix())
+        skipped = list(dict.fromkeys(skipped))
         # Each related test file runs. The parts keep a command line below the limit of the Windows shell.
         # Each folder has commands of its own: pytest stops when two folders hold test files of one name.
         batches = [files[i:i + RELATED_PART] for files in related.values() for i in range(0, len(files), RELATED_PART)]

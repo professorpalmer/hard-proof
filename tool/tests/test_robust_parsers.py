@@ -330,9 +330,14 @@ class ReproResultTest(unittest.TestCase):
             (tree / "pkg" / "mod.py").write_text("def plus(a, b):\n    return a + b\n")
             (tree / "tests" / "test_new.py").write_text("import unittest\n\n\nclass T(unittest.TestCase):\n    def test_t(self):\n        pass\n")
             (info / "claim_1.py").write_text("from pkg.mod import add\n\n\ndef run():\n    return add(1, 2)\n")
+            # The snapshot of the audit gives the stored result "4".
+            snap = Path(tmp) / "audit" / "src"
+            (snap / "pkg").mkdir(parents=True)
+            (snap / "pkg" / "__init__.py").write_text("")
+            (snap / "pkg" / "mod.py").write_text("def add(a, b):\n    return 4\n")
             (info / "spec.json").write_text(json.dumps({
                 "file": "pkg/mod.py", "test_file": "tests/test_new.py", "python": sys.executable,
-                "test_cmd": "{python} -m unittest {tests}",
+                "test_cmd": "{python} -m unittest {tests}", "src": str(snap),
                 "bugs": [{"id": "b1", "repros": [{"k": 1, "file": "claim_1.py", "result_now": "4"}]}]}))
             result = fixcheck.check(info, tree)
             self.assertEqual(result["verdict"], "reject")

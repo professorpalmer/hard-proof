@@ -35,7 +35,7 @@ REVIEW_ARM = {"plain": "You have no shell in this task. Read the code.\n\n",
 REVIEW_CHECK = "python3 -c \"import json;d=json.load(open('findings.json'));assert isinstance(d,list) and len(d)<=5\""
 
 # The rule for a repro of the change review. Such a repro can go through an entry point of the product.
-CHANGE_RUN_FILE = ("a file `finding_<n>.py` that defines `run()` with no arguments. `run()` shows the wrong result and returns a short string (use `repr`). The folder `{root}` is the first entry of `sys.path`, so `import {top}` works, and the current folder is the root of the source. `run()` can call the function, a caller of it, or a command of the product (start it with `subprocess` and `sys.executable`, and give the child `PYTHONPATH=sys.path[0]`, so that the same `run()` works on each copy of the source). Build all state inside a `tempfile.TemporaryDirectory()`: set `HOME` and each path variable of the product to a place in it. No network. `run()` can start a child process and wait some seconds for it. It must end each process that it started before it returns, it must return in less than {seconds} seconds, and it must give the same string each time on the same source. Write the string so that it changes when the fault is fixed, for example `'child alive after the stop: True'`. If the result is an exception, catch it and return its class name.")
+CHANGE_RUN_FILE = ("a file `finding_<n>.py` that defines `run()` with no arguments. `run()` shows the wrong result and returns a short string (use `repr`). The folder `{root}` is the first entry of `sys.path`, so `import {top}` works, and the current folder is the root of the source. `run()` can call the function, a caller of it, or a command of the product (start it with `subprocess` and `sys.executable`, and give the child `PYTHONPATH=sys.path[0]`, so that the same `run()` works on each copy of the source). Build all state inside a `tempfile.TemporaryDirectory()`: set `HOME` and each path variable of the product to a place in it. No network. `run()` can start a child process and wait some seconds for it. It must end each process that it started before it returns, it must return in less than {seconds} seconds, and it must give the same string each time on the same source. Write the string so that it changes when the fault is fixed, for example `'child alive after the stop: True'`. When `run()` starts a command, put in the string what the command did, not only its exit status: on the source before the change, a command that cannot import the code ends with an exit status too. If the result is an exception, catch it and return its class name.")
 
 CHANGE_HEAD = "The folder `project/` has the Python source of a tool after a change. The folder `base/` has the same source before the change. The file `change.diff` is the change (it can be large: read it in parts)."
 
@@ -154,7 +154,7 @@ The bugs:
 For bug `<id>` and claim `<k>`, the file `{info}/<id>_claim_<k>.py` defines `run()`, which shows the wrong result on this source (the listed "result now"). Read these files with `cat`.
 
 Your work:
-1. Read the function, its callers and its tests. Make sure that you understand each bug. If you find that one is not a bug (the behavior is by design), do not change the code for it: say so in your report with the evidence.
+1. Read the function, its callers and its tests. Make sure that you understand each bug. If you find that one is not a bug (the behavior is by design), do not change the code for it: say so in your report with the evidence, and end with `VERDICT: PARTIAL - <id> is by design`. The check below fails for that bug while its repro gives the listed result, and the owner of the code decides with `hpf waive`.
 2. Fix each bug with the smallest change that corrects it. Do not change behavior that the bugs do not need. Do not refactor. Keep each existing test green: if an existing test asserts the wrong behavior, name it in your report and correct that one assertion.
 3. Write regression tests in the new file `{test_file}`: for each bug at least one test that fails on the old code and passes on the fixed code, and one test for a near input that must keep its old result.
 4. Run `{test_run}` and the existing test files that cover this module.
@@ -163,14 +163,14 @@ Rules of this repository: {rules} No emojis. Comments and docstrings in short pl
 
 The check after your work: `{check}` (each repro must give a new result, the new tests and the related tests must pass). Run it yourself.
 
-Report: for each bug, the cause in one sentence and the change in one sentence. End with `VERDICT: PASS` when each bug is fixed or shown to be by design, else `VERDICT: PARTIAL - <what is open>`."""
+Report: for each bug, the cause in one sentence and the change in one sentence. End with `VERDICT: PASS` when each bug is fixed, else `VERDICT: PARTIAL - <what is open>`."""
 
 JUDGE = """Review the uncommitted change in this git worktree of `{repo}` (`git diff` and the new file `{test_file}`). The change must fix these confirmed bugs in `{file}`:
 
 {bugs}
 
 Rubric. Give FAIL when one item fails, and list each problem as `path:line - what`:
-1. Each bug is fixed at its cause, or the report shows with evidence that it is by design. A fix that only hides the repro input is a failure.
+1. Each bug is fixed at its cause. A fix that only hides the repro input is a failure.
 2. The change is minimal: no refactor, no unrelated edit, no new dependency.
 3. No behavior changes for inputs that the bugs do not cover. Check the callers of the function.
 4. Each new test asserts the correct behavior and fails on the old code (read the test and the old code, or run it against `git stash`-free means: `git show HEAD:{file}`).

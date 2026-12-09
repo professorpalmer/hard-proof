@@ -125,7 +125,7 @@ class ImportTest(ImportCase):
 
     def test_an_entry_that_the_ladder_cannot_take_is_skipped_with_a_reason(self):
         self.init()
-        (self.out / "src" / "pkg" / "twice.py").write_text("def f():\n    return 1\n\n\ndef f():\n    return 2\n\n\nclass C:\n    def m(self):\n        return 3\n")
+        (self.out / "snapshot" / "pkg" / "twice.py").write_text("def f():\n    return 1\n\n\ndef f():\n    return 2\n\n\nclass C:\n    def m(self):\n        return 3\n")
         entries = [
             {"file": "pkg/mod.py", "function": "nope", "claim": "x"},
             {"file": "pkg/mod.py", "line": 4, "claim": "x"},
@@ -172,7 +172,7 @@ class ImportTest(ImportCase):
 
     def test_the_line_decides_between_functions_with_one_name(self):
         self.init()
-        (self.out / "src" / "pkg" / "names.py").write_text(
+        (self.out / "snapshot" / "pkg" / "names.py").write_text(
             "def m():\n    return 1\n\n\nclass C:\n    def m(self):\n        return 2\n\n\nclass D:\n    def m(self):\n        return 3\n\n\ndef other():\n    return 4\n")
         cases = [({"function": "m", "line": 7}, "C.m"), ({"function": "m", "line": 2}, "m"), ({"function": "m"}, "m"),
                  ({"function": "m", "line": 16}, "m"), ({"function": "C.m", "line": 2}, "C.m"), ({"function": "nope", "line": 11}, "D.m"),
@@ -186,7 +186,7 @@ class ImportTest(ImportCase):
         self.assertEqual(placed, {f"real: case {k}": want for k, (_, want) in enumerate(cases)})
         self.assertEqual({s["index"]: s["reason"] for s in r["skipped"]}, {7: "line 9 is in no function", 8: "no function nope in the file"})
         # Two methods have the short name and no function has the exact name: the name alone does not decide.
-        (self.out / "src" / "pkg" / "two.py").write_text("class C:\n    def m(self):\n        return 2\n\n\nclass D:\n    def m(self):\n        return 3\n")
+        (self.out / "snapshot" / "pkg" / "two.py").write_text("class C:\n    def m(self):\n        return 2\n\n\nclass D:\n    def m(self):\n        return 3\n")
         code, r = self.hpf("import", "--findings", self.write([{"file": "pkg/two.py", "function": "m", "claim": "x"},
                                                              {"file": "pkg/two.py", "function": "m", "line": 5, "claim": "x"}]))
         self.assertEqual([s["reason"] for s in r["skipped"]],
