@@ -359,7 +359,7 @@ class SandboxTest(unittest.TestCase):
         for session in (None, "s1"):
             cmd = direct.codex_command("codex", None, worker, False, Path("/w"), session, False)
             first = cmd.index("--add-dir")
-            self.assertEqual(cmd[first:first + 4], ["--add-dir", "/a/out/src", "--add-dir", "/a/out/slot"])
+            self.assertEqual(cmd[first:first + 4], ["--add-dir", str(roots[0]), "--add-dir", str(roots[1])])
             if session:
                 self.assertLess(first, cmd.index("resume"))
 
@@ -1524,7 +1524,9 @@ class RoundThirteenTest(Folder):
         self.assertEqual(common.disk_spelling(tree, "tests/x.py").as_posix(),
                          "Tests/x.py" if (tree / "tests").exists() else "tests/x.py")
         got = fixcheck.related_tests({}, tree, "pkg/__init__.py", tree / "Tests" / "test_new.py")
-        self.assertEqual([t.relative_to(tree).as_posix() for t in got], ["Tests/test_pkg.py"])
+        # On a file system that keeps case (Linux), `Tests` is another folder than `tests`.
+        self.assertEqual([t.relative_to(tree).as_posix() for t in got],
+                         ["Tests/test_pkg.py"] if (tree / "tests").exists() else [])
 
 
 class RoundFourteenTest(Folder):

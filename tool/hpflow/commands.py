@@ -202,10 +202,11 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
         # The decision reads the folder while this run holds the lock again, so a run that works in it now keeps it.
         if ctx.out.is_dir():
             with slot.file_lock(ctx.out / slot.INIT_LOCK, wait=False) as got:
-                only_locks = {p.relative_to(ctx.out).as_posix() for p in ctx.out.rglob("*")} <= {
+                drop = got and {p.relative_to(ctx.out).as_posix() for p in ctx.out.rglob("*")} <= {
                     slot.STATE, slot.INIT_LOCK, slot.LOCK}
-                if got and only_locks:
-                    shutil.rmtree(ctx.out, ignore_errors=True)
+            # After the lock is free: Windows does not remove a file that is open.
+            if drop:
+                shutil.rmtree(ctx.out, ignore_errors=True)
         raise
 
 
