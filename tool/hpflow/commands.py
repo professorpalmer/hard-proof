@@ -200,7 +200,7 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
             return init_locked(ctx, repo, ref, paths, python, test_cmd, import_root)
     except BaseException:
         # A failed `init` of a new folder leaves no folder that holds only the lock.
-        if new_folder and {p.relative_to(ctx.out).as_posix() for p in ctx.out.rglob("*")} <= {slot.STATE, slot.INIT_LOCK}:
+        if new_folder and {p.relative_to(ctx.out).as_posix() for p in ctx.out.rglob("*")} <= {slot.STATE, slot.INIT_LOCK, slot.LOCK}:
             shutil.rmtree(ctx.out, ignore_errors=True)
         raise
 
@@ -1995,6 +1995,9 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
                                   "slug": g["slug"], "file": g["file"], "branch": branch,
                                   "tree": str(tree), "base": base_commit, "bugs": [b["id"] for b in g["bugs"]],
                                   "claim_keys": {b["id"]: b.get("claim_keys") for b in g["bugs"]},
+                                  # Two bugs of an older review.json can share one id: the keys of each.
+                                  "claim_key_sets": {i: [b.get("claim_keys") for b in g["bugs"] if b["id"] == i]
+                                                     for i in {b["id"] for b in g["bugs"]}},
                                   "test_file": g["test_file"]}
         with ctx.lock:
             code, ahead = git(repo, "rev-list", "--count", f"{base_commit}..refs/heads/{branch}")
@@ -2030,8 +2033,15 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             set_owner(ctx, tree, rid)
             return result, None
         # The tests that the fix check runs for the file, by name or import, are in the write scope.
-        g = dict(g, tree=tree, tests_dir=tests_dir, tests=[t.relative_to(tree).as_posix() for t in related_tests(
-            {"tests_dir": tests_dir, "import_root": audit.get("import_root") or ""}, tree, g["file"], tree / g["test_file"])])
+        tests = []
+        for t in related_tests({"tests_dir": tests_dir, "import_root": audit.get("import_root") or ""}, tree, g["file"],
+                               tree / g["test_file"]):
+            tests.append(t.relative_to(tree).as_posix())
+            # A test that is a link: an edit through it changes its target, which must be in the scope too.
+            target = Path(os.path.realpath(t))
+            if t.is_symlink() and target.is_relative_to(Path(os.path.realpath(tree))):
+                tests.append(target.relative_to(Path(os.path.realpath(tree))).as_posix())
+        g = dict(g, tree=tree, tests_dir=tests_dir, tests=list(dict.fromkeys(tests)))
         if info.exists():
             shutil.rmtree(info)
         info.mkdir(parents=True)
@@ -2103,7 +2113,10 @@ def fix_matches(out: Path, r: Dict[str, Any], b: Dict[str, Any]) -> bool:
     of this hpflow stores the claim keys of its bugs. An older record has none: it counts when the info folder of its
     run still lists the bug with the repro files that the bug has now, byte for byte."""
     made = r.get("claim_keys")
+    sets = (r.get("claim_key_sets") or {}).get(b["id"]) if isinstance(r.get("claim_key_sets"), dict) else None
     # A `fix` on a confirmed.json of an older `verify` stored None for the bug: it counts as a record with no keys.
+    if sets and all(k is not None for k in sets):
+        return any(sorted(k) == sorted(b.get("claim_keys") or []) for k in sets)
     if isinstance(made, dict) and made.get(b["id"]) is not None:
         return sorted(made[b["id"]]) == sorted(b.get("claim_keys") or [])
     if b.get("claim_keys") is None:
@@ -2111,19 +2124,26 @@ def fix_matches(out: Path, r: Dict[str, Any], b: Dict[str, Any]) -> bool:
     spec = read_json(out / "fixinfo" / str(r.get("slug")) / "spec.json")
     if not isinstance(spec, dict) or spec.get("file") != r.get("file"):
         return False
-    entries = {x.get("id"): x for x in spec.get("bugs") or [] if isinstance(x, dict)}
+    # Each entry of an id: two bugs of an older review.json can share one.
+    entries: Dict[Any, List[Dict[str, Any]]] = {}
+    for x in spec.get("bugs") or []:
+        if isinstance(x, dict):
+            entries.setdefault(x.get("id"), []).append(x)
     # The folder of another run of this worktree (other bugs with --only) says nothing about this record.
     if set(entries) != set(r.get("bugs") or []) or b["id"] not in entries:
         return False
     # Only the repro files: a result can change between runs (set order, an address), as `claim_key` says, and the
     # claim number changes when another finding of the group sorts first.
     try:
-        ran = sorted((out / "fixinfo" / str(r.get("slug")) / str(rp.get("file"))).read_bytes()
-                     for rp in entries[b["id"]].get("repros") or [] if isinstance(rp, dict))
         now_ = sorted(Path(rp["path"]).read_bytes() for rp in b.get("repros") or [])
+        for entry in entries[b["id"]]:
+            ran = sorted((out / "fixinfo" / str(r.get("slug")) / str(rp.get("file"))).read_bytes()
+                         for rp in entry.get("repros") or [] if isinstance(rp, dict))
+            if ran == now_:
+                return True
     except (OSError, KeyError, TypeError):
         return False
-    return ran == now_
+    return False
 
 
 def accepted_fixes(fix_recs: List[Dict[str, Any]], confirmed: List[Dict[str, Any]], out: Path) -> set:
@@ -2298,6 +2318,15 @@ def cmd_waive(ctx: Context, bug: str, reason: str, by: Optional[str]) -> Dict[st
     waivers = read_json(ctx.out / "waivers.json", {})
     # The id of a bug comes from finding ids, not from the claims: `review --redo` can put another bug under it.
     sets = [b.get("claim_keys") for b in confirmed if b["id"] == bug]
+    earlier = waivers.get(bug)
+    if isinstance(earlier, dict) and earlier.get("claim_keys") is not None and sorted(earlier["claim_keys"]) not in [
+            sorted(k) for k in sets if k is not None]:
+        # A waiver of other claims under this id (`review --redo` gave the id to other claims) keeps its own entry:
+        # `waiver_of` finds it by its keys.
+        n = 2
+        while f"{bug}~{n}" in waivers:
+            n += 1
+        waivers[f"{bug}~{n}"] = earlier
     waivers[bug] = {"reason": reason.strip(), "by": by, "time": now(), "claim_keys": sets[0]}
     # Two bugs of a review.json of an older hpflow can share one id: the waiver of the id holds the keys of each.
     if len(sets) > 1 and all(k is not None for k in sets):

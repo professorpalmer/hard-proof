@@ -167,6 +167,9 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     # The top package of the file: the folders above it that are packages. For `scripts/email/sender.py` it is
     # `email`, for `scripts/statistics/__init__.py` `statistics`. Its name is a module of the tree.
     top, holder = Path(file).stem, Path(file).parent
+    if Path(file).name == "__init__.py":
+        # The package of the file, also when the change deleted it.
+        top, holder = holder.name, holder.parent
     while holder != Path(".") and (tree / holder / "__init__.py").exists():
         top, holder = holder.name, holder.parent
     if top != "__init__":

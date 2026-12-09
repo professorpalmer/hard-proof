@@ -136,7 +136,7 @@ def find_python(python: Optional[str], root: Path) -> str:
     if python is None:
         venv = venv_python(root)
         link = root / ".venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
-        if venv is None and link.is_symlink():
+        if venv is None and any(p.is_symlink() and not p.exists() for p in (root / ".venv", link.parent, link)):
             # A link whose target is gone (its base Python was removed): the Python of hpflow often cannot import the
             # dependencies of the project, so it is no silent stand-in.
             raise UsageError(f"the Python of the venv of the repository, {link}, does not run: give --python")
@@ -489,7 +489,7 @@ if sys.path and sys.path[0] == "":
     del sys.path[0]
 # The modules of the interpreter start. The runner then imports more (json loads `token`, for example).
 started = set(sys.modules)
-import dis, os, re, json, threading, traceback
+import dis, inspect, os, re, json, threading, traceback
 root, path, result_file = sys.argv[1:4]
 # Other import roots (the new source, for a run on the source before a change): a module that only they have is a
 # module of the code too.
@@ -567,14 +567,22 @@ def missing_module(e, tb):
 # passes its own arguments on (`fn(*args, **kwargs)`, as a decorator does), the call of the snippet does not fit
 # either. An explicit call in the code of the tree is an error of the code. Each other case counts as not bound.
 def call_does_not_fit(tb):
+    # A frame of the tree that takes `*args` or `**kwargs`, between the snippet and the failed call (a decorator).
+    forwards = False
     while tb.tb_next is not None:
         tb = tb.tb_next
+        if in_tree(tb.tb_frame.f_code.co_filename) and tb.tb_frame.f_code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS):
+            forwards = True
     code = tb.tb_frame.f_code
     if code.co_filename == path or not in_tree(code.co_filename) or not 0 <= tb.tb_lasti < len(code.co_code):
         return True
     name = dis.opname[code.co_code[tb.tb_lasti]]
-    return not (name.startswith(("CALL", "PRECALL")) and name != "CALL_FUNCTION_EX"
-                and not name.startswith("CALL_INTRINSIC"))
+    if name == "CALL_FUNCTION_EX":
+        # A star call passes on the arguments of the snippet (`fn(*args, **kwargs)`, as a decorator does, also through
+        # a helper) only when a frame of the tree on the way takes such arguments. Else it is a call of the code with
+        # its own values.
+        return forwards
+    return not (name.startswith(("CALL", "PRECALL")) and not name.startswith("CALL_INTRINSIC"))
 def in_snippet(frame, event, arg):
     if event == "exception":
         if (not not_bound and isinstance(arg[1], TypeError) and BINDING.search(text_of(arg[1]))
@@ -595,8 +603,15 @@ MISSING_ATTRIBUTE = re.compile(r"^module '([^']+)' has no attribute '")
 def missing_attribute(e, tb):
     if not isinstance(e, AttributeError) or tb.tb_next is not None:
         return None
-    m = MISSING_ATTRIBUTE.match(text_of(e))
-    module = sys.modules.get(m.group(1)) if m else None
+    # From Python 3.10 the error holds the object: a module, a class or an instance of a class of the tree (a method
+    # that a commit renamed). Python 3.9 gives only the text, which names a module.
+    obj = getattr(e, "obj", None)
+    if obj is not None and not isinstance(obj, type(sys)):
+        cls = obj if isinstance(obj, type) else type(obj)
+        module = sys.modules.get(getattr(cls, "__module__", None) or "")
+    else:
+        m = MISSING_ATTRIBUTE.match(text_of(e))
+        module = obj if obj is not None else (sys.modules.get(m.group(1)) if m else None)
     where = getattr(module, "__file__", None)
     return where if in_tree(where) else None
 def trace(frame, event, arg):
@@ -646,7 +661,9 @@ except BaseException as e:
             tb = tb.tb_next
         if tb is None:
             result["not_imported"] = path
-if result["ok"] and not_imported:
+# A failed import that the repro caught is kept also when the run ended with another error: the repro did not reach
+# the code.
+if not_imported and not result.get("not_imported"):
     result["not_imported"] = not_imported[0]
 if not_bound:
     result["not_bound"] = not_bound[0]

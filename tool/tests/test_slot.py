@@ -1659,6 +1659,88 @@ class RoundFourteenTest(Folder):
         self.assertTrue(any("still gives the old result" in p for p in got["problems"]), got)
 
 
+class RoundFifteenTest(Folder):
+    def test_a_fix_record_of_two_bugs_with_one_id_matches_each(self):
+        r = {"claim_keys": {"A": ["k2"]}, "claim_key_sets": {"A": [["k1"], ["k2"]]}}
+        self.assertEqual([commands.fix_matches(self.out, r, {"id": "A", "claim_keys": k}) for k in (["k1"], ["k2"], ["k3"])],
+                         [True, True, False])
+
+    def test_an_older_fix_record_of_two_bugs_with_one_id_matches_each_by_its_repro_files(self):
+        info = self.out / "fixinfo" / "s"
+        info.mkdir(parents=True)
+        (info / "a1.py").write_text("one", encoding="utf-8")
+        (info / "a2.py").write_text("two", encoding="utf-8")
+        common.write_json(info / "spec.json", {"file": "pkg/m.py", "bugs": [{"id": "A", "repros": [{"file": "a1.py"}]},
+                                                                           {"id": "A", "repros": [{"file": "a2.py"}]}]})
+        r = {"slug": "s", "file": "pkg/m.py", "bugs": ["A"]}
+        got = []
+        for text in ("one", "two"):
+            repro = self.base / f"{text}.py"
+            repro.write_text(text, encoding="utf-8")
+            got.append(commands.fix_matches(self.out, r, {"id": "A", "claim_keys": ["k"], "repros": [{"path": str(repro)}]}))
+        self.assertEqual(got, [True, True])
+
+    def test_a_failed_snapshot_write_of_a_new_folder_leaves_no_folder(self):
+        repo = tree_with(self.base / "repo", "X = 1\n")
+        git_repo(repo)
+        out = self.base / "never"
+        with mock.patch.object(commands, "write_commit", return_value=(1, "the filter failed")):
+            with self.assertRaises(commands.StepError):
+                commands.cmd_init(commands.Context(out, None), str(repo), "HEAD", None, None, None)
+        self.assertFalse(out.exists())
+
+    def test_a_new_waiver_under_an_id_keeps_the_waiver_of_other_claims(self):
+        common.write_json(self.out / "confirmed.json", [{"id": "A", "claim_keys": ["k1"]}])
+        commands.cmd_waive(commands.Context(self.out, None), "A", "first", None)
+        common.write_json(self.out / "confirmed.json", [{"id": "A", "claim_keys": ["k2"]}, {"id": "B", "claim_keys": ["k1"]}])
+        commands.cmd_waive(commands.Context(self.out, None), "A", "second", None)
+        waivers = json.loads((self.out / "waivers.json").read_text())
+        self.assertEqual((commands.waiver_of(waivers, {"id": "B", "claim_keys": ["k1"]}) or {}).get("reason"), "first")
+        self.assertEqual((commands.waiver_of(waivers, {"id": "A", "claim_keys": ["k2"]}) or {}).get("reason"), "second")
+
+    @unittest.skipIf(sys.version_info < (3, 10), "Python 3.9 gives no object with an AttributeError")
+    def test_a_caught_read_of_a_method_that_a_class_of_the_tree_does_not_have_did_not_reach_the_code(self):
+        tree = tree_with(self.base / "cls", "class C:\n    def new_name(self):\n        return 1\n")
+        repro = self.base / "r.py"
+        repro.write_text("from pkg import C\n\n\ndef run():\n    try:\n        return C().old_name()\n"
+                         "    except AttributeError as e:\n        return repr(e)\n", encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertEqual(common.repro_state(got, "'old'", []), "unknown", got)
+
+    def test_a_caught_failed_import_and_then_another_error_did_not_reach_the_code(self):
+        tree = tree_with(self.base / "imp", "raise RuntimeError('broken')\n")
+        repro = self.base / "r.py"
+        repro.write_text("def run():\n    try:\n        import pkg\n    except RuntimeError:\n        pass\n"
+                         "    raise ValueError('after')\n", encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertEqual((got.get("error"), common.repro_state(got, "'old'", [])), ("ValueError", "unknown"), got)
+
+    def test_a_wrong_star_call_of_the_code_is_an_error_of_the_code(self):
+        tree = tree_with(self.base / "star", "def pair(a, b):\n    return a, b\n\n\ndef parse(line):\n"
+                                             "    return pair(*line.split('='))\n")
+        repro = self.base / "r.py"
+        repro.write_text("from pkg import parse\n\n\ndef run():\n    return parse('a=b=c')\n", encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertEqual((got.get("error"), common.repro_state(got, "'old'", [])), ("TypeError", "new"), got)
+
+    @unittest.skipIf(WINDOWS, "a link needs a privilege on Windows")
+    def test_a_venv_folder_link_whose_target_is_gone_is_a_usage_error(self):
+        root = self.base / "proj"
+        root.mkdir()
+        (root / ".venv").symlink_to(self.base / "gone-venv")
+        with self.assertRaises(UsageError):
+            common.find_python(None, root)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "Python 3.9 has no list of the standard library modules")
+    def test_a_test_of_a_deleted_package_with_a_standard_library_name_is_related(self):
+        tree = self.base / "wt"
+        (tree / "scripts").mkdir(parents=True)
+        (tree / "tests").mkdir()
+        (tree / "tests" / "test_stats.py").write_text("import statistics\n", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "scripts/statistics/__init__.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_stats.py"])
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

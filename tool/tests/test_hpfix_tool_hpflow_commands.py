@@ -1107,6 +1107,24 @@ class FixWaiverTest(unittest.TestCase):
             self.assertEqual((spec["test_file"], spec["tests_dir"]), ("Tests/test_hpfix_pkg_mod.py", "Tests"))
             self.assertIn("Tests/**", spec["scope"])
 
+    def test_the_target_of_a_related_test_link_is_in_the_write_scope(self):
+        if os.name == "nt":
+            self.skipTest("a link needs a privilege on Windows")
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            repo = Path(t).resolve() / "repo"
+            (repo / "qa").mkdir()
+            (repo / "qa" / "mod_checks.py").write_text("import pkg.mod\n")
+            (repo / "pkg" / "test_mod.py").symlink_to("../qa/mod_checks.py")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "b")
+            audit = json.loads((out / "audit.json").read_text())
+            audit.update(commit=head(repo))
+            (out / "audit.json").write_text(json.dumps(audit))
+            run_fix(out, MarkRunner())
+            spec = json.loads((out / "fixinfo" / "pkg-mod" / "spec.json").read_text())
+            self.assertIn("qa/mod_checks.py", spec["scope"])
+
     def test_only_fixes_a_waived_bug(self):
         with tempfile.TemporaryDirectory() as t:
             out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
