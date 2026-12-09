@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Collection, Dict, List, Optional, Sequence
 
 from . import slot
-from .common import (UsageError, decode_source, git_status, project_python, repro_state, run_group, run_snippet,
+from .common import (UsageError, decode_source, disk_spelling, git_status, project_python, repro_state, run_group, run_snippet,
                      shell_quote)
 
 MAX_RELATED_BYTES = 400_000
@@ -150,6 +150,9 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     # an import counts there, not the name: a test of the same name can test the module of another package.
     root_tests = tree / "tests"
     dirs += [(root_tests, True)] if root_tests != dirs[0][0] else []
+    # The spelling on disk: git and the write scope give `Tests/...` for a folder `Tests`.
+    dirs = [(tree / disk_spelling(tree, d.relative_to(tree)), deep) for d, deep in dirs]
+    root_tests = tree / disk_spelling(tree, "tests")
     parts = Path(file).with_suffix("").parts
     module = parts[:-1] if parts[-1:] == ("__init__",) else parts
     # A name of the standard library that the tree also has at its import root can be the module of the tree.
@@ -161,7 +164,9 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     stdlib.discard(rel.parts[0][:-3] if rel.parts[0].endswith(".py") else rel.parts[0])
     # A module in a folder that is no package (`scripts/statistics.py`) is imported by its own name, with its folder
     # on sys.path: that name is the module of the tree too.
-    if not (tree / Path(file).parent / "__init__.py").exists():
+    # For a package (`scripts/statistics/__init__.py`) the folder above the package counts.
+    holder = Path(file).parent.parent if Path(file).name == "__init__.py" else Path(file).parent
+    if not (tree / holder / "__init__.py").exists():
         stdlib.discard(stem)
     seen = set()
     found: List[Path] = []

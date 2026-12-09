@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1477,6 +1478,53 @@ class RoundTwelveTest(Folder):
         with mock.patch.object(slot, "write_commit", side_effect=partial):
             snap = slot.snapshot(self.out)
         self.assertFalse((snap / "pkg" / "a.py").exists())
+
+
+class RoundThirteenTest(Folder):
+    def test_a_long_path_gets_a_short_slug(self):
+        file = "pkg/" + "/".join(["a_very_long_folder_name_of_the_package"] * 8) + "/mod.py"
+        slug = commands.slug_of(file)
+        self.assertLessEqual(len(slug), commands.SLUG_MAX + 9)
+        self.assertNotEqual(slug, commands.slug_of(file.replace("mod.py", "other.py")))
+        self.assertEqual(commands.slug_of("pkg/mod.py"), "pkg-mod")
+
+    def test_a_helper_that_the_top_level_of_a_failing_module_calls_is_a_part_of_its_import(self):
+        tree = tree_with(self.base / "load", "def _load():\n    return missing\n\n\nX = _load()\n")
+        repro = self.base / "r.py"
+        repro.write_text("def run():\n    from pkg import X\n    return X\n", encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertEqual((got.get("error"), bool(got.get("not_imported")), got.get("in_code")), ("NameError", True, None))
+
+    def test_an_encoding_text_below_the_second_line_of_a_file_with_cr_line_ends_does_not_count(self):
+        data = "# a\rx = 1\rs = 'coding: latin-1'\ry = 'é'\r".encode("utf-8")
+        self.assertEqual(common.decode_source(data), "# a\rx = 1\rs = 'coding: latin-1'\ry = 'é'\r")
+        self.assertEqual(common.decode_source(b"# -*- coding: latin-1 -*-\nn\xe9 = 1\n"), "# -*- coding: latin-1 -*-\nné = 1\n")
+
+    @unittest.skipIf(WINDOWS, "a shell script is no program on Windows")
+    def test_a_python_that_prints_at_its_start_is_python_3(self):
+        prog = self.base / "py"
+        prog.write_text(f'#!/bin/sh\necho "a line of a .pth file"\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+        prog.chmod(0o755)
+        self.assertEqual(common.find_python(str(prog), self.base), str(prog))
+
+    @unittest.skipIf(sys.version_info < (3, 10), "Python 3.9 has no list of the standard library modules")
+    def test_a_package_with_a_standard_library_name_in_a_folder_that_is_no_package(self):
+        tree = self.base / "wt"
+        (tree / "scripts" / "statistics").mkdir(parents=True)
+        (tree / "scripts" / "statistics" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+        (tree / "tests").mkdir()
+        (tree / "tests" / "test_stats.py").write_text("import statistics\n", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "scripts/statistics/__init__.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_stats.py"])
+
+    def test_a_test_folder_is_found_in_its_spelling_on_disk(self):
+        tree = tree_with(self.base / "wt", "")
+        (tree / "Tests").mkdir()
+        (tree / "Tests" / "test_pkg.py").write_text("import pkg\n", encoding="utf-8")
+        self.assertEqual(common.disk_spelling(tree, "tests/x.py").as_posix(),
+                         "Tests/x.py" if (tree / "tests").exists() else "tests/x.py")
+        got = fixcheck.related_tests({}, tree, "pkg/__init__.py", tree / "Tests" / "test_new.py")
+        self.assertEqual([t.relative_to(tree).as_posix() for t in got], ["Tests/test_pkg.py"])
 
 
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,

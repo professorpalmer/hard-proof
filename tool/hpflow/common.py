@@ -144,9 +144,11 @@ def find_python(python: Optional[str], root: Path) -> str:
         path = found if os.path.isabs(found) else os.path.join(os.getcwd(), found)
     try:
         # Bytes: the output of a program that is not Python need not decode.
-        p = subprocess.run([path, "-I", "-c", "import sys; print(sys.version_info[0])"], capture_output=True,
-                           timeout=60)
-        major = p.stdout.strip().decode("ascii", "replace") if p.returncode == 0 else ""
+        # The answer has a mark: a Python can print at its start (a .pth file), and only the marked line counts.
+        p = subprocess.run([path, "-I", "-c", "import sys; print('hpflow-major', sys.version_info[0])"],
+                           capture_output=True, timeout=60)
+        marked = [ln for ln in p.stdout.splitlines() if ln.startswith(b"hpflow-major ")] if p.returncode == 0 else []
+        major = marked[-1][len(b"hpflow-major "):].strip().decode("ascii", "replace") if marked else ""
     except (OSError, subprocess.SubprocessError):
         major = ""
     if major != "3":
@@ -603,10 +605,13 @@ except BaseException as e:
         result["before_run"] = True
     # A failed import below a function of the tree (a lazy import in the code under test) is not a failed import of
     # the repro: the repro reached the code.
+    # Only a frame of the tree before the first module frame of the tree: a function that the top level of the failing
+    # module calls (`X = _load()`) is a part of its import.
     tb = e.__traceback__
     while tb is not None:
-        if in_tree(tb.tb_frame.f_code.co_filename) and tb.tb_frame.f_code.co_name != "<module>":
-            result["in_code"] = True
+        if in_tree(tb.tb_frame.f_code.co_filename):
+            if tb.tb_frame.f_code.co_name != "<module>":
+                result["in_code"] = True
             break
         tb = tb.tb_next
     name = failed_import(e, e.__traceback__)
@@ -712,11 +717,28 @@ def decode_source(data: bytes) -> str:
     """The text of Python source bytes, decoded as Python decodes a file: with the encoding of a PEP 263 line or of
     a byte order mark, else UTF-8. The line ends stay as they are, so the line numbers are those of git."""
     try:
-        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+        # Lines as Python splits them: tokenize splits only at LF, so a file with CR line ends would be one line, and
+        # an encoding text far below the first two lines would count.
+        lines = iter(data.splitlines(True))
+        encoding, _ = tokenize.detect_encoding(lambda: next(lines, b""))
         return data.decode(encoding, errors="replace")
     except (SyntaxError, LookupError, ValueError):
         # No encoding line, or one that names no codec or a codec that does not decode (`undefined`).
         return data.decode("utf-8", errors="replace")
+
+
+def disk_spelling(root: Path, rel: Union[str, Path]) -> Path:
+    """`rel` below `root` in the spelling of the entries on disk. On a file system that ignores case, `tests` finds a
+    folder `Tests`, and git and the write scope use the spelling on disk. A part that does not exist stays."""
+    out = Path()
+    for part in Path(rel).parts:
+        try:
+            names = os.listdir(root / out) if (root / out / part).exists() else []
+        except OSError:
+            names = []
+        same = [n for n in names if n == part] or [n for n in names if n.lower() == part.lower()]
+        out /= same[0] if len(same) == 1 or (same and same[0] == part) else part
+    return out
 
 
 def run_flags(got: Dict[str, Any]) -> List[str]:

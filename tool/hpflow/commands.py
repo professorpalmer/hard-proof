@@ -1685,6 +1685,10 @@ def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, A
 
 # ---------------------------------------------------------------- fix
 
+# The longest plain slug. The test file adds `test_hpfix_` and `_<n>.py`, the branch a part of a digest.
+SLUG_MAX = 100
+
+
 def slug_of(file: str, unique: bool = False) -> str:
     """The name of the worktree, branch and test file of a file. With `unique`, a part of the digest of the path
     keeps apart the files whose plain slugs are the same (pkg/a_b.py and pkg/a/b.py give pkg-a-b)."""
@@ -1692,8 +1696,10 @@ def slug_of(file: str, unique: bool = False) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", stem.lower()).strip("-")
     # A path that is not a module path (pkg/a-b.py) cannot be imported, and its slug would take the name of one.
     # A path with no letter and no digit (_.py) has no plain slug. A slug is a folder name, so it is never empty.
-    if unique or not slug or not re.fullmatch(r"[A-Za-z0-9_]+(/[A-Za-z0-9_]+)*\.py", file):
-        return f"{slug or 'file'}-{digest('slug', file)[-8:]}"
+    # A slug is a part of a file name, which has a limit (255 bytes on most file systems): a long one is cut and
+    # gets a part of the digest, as two long paths can begin with the same text.
+    if unique or not slug or len(slug) > SLUG_MAX or not re.fullmatch(r"[A-Za-z0-9_]+(/[A-Za-z0-9_]+)*\.py", file):
+        return f"{slug[:SLUG_MAX].rstrip('-') or 'file'}-{digest('slug', file)[-8:]}"
     return slug
 
 
@@ -1738,13 +1744,13 @@ def fix_key(adapter: str, model: str, judge_model: str, rules: str) -> List[str]
 
 
 def fix_scope(ctx: Context, audit: Dict[str, Any], file: Optional[str] = None,
-              tests: Sequence[str] = ()) -> List[str]:
+              tests: Sequence[str] = (), tests_dir: str = "tests") -> List[str]:
     """The paths that a fix worker can change: the audit paths and the tests. With `file`, also the test folders
     (`tests`, `test`, `testing`) in each folder above it, as the fix check runs the tests there
     (`fixcheck.related_tests`) and the brief tells the worker to correct a test that asserts the wrong behavior.
     `tests`: the paths of the tests that the fix check runs for `file`, also one beside it (`pkg/test_mod.py`)."""
     files = [f"{p}/**" if (ctx.src / p).is_dir() else p for p in audit["paths"]]
-    extra = ["tests/**"]
+    extra = ["tests/**", f"{tests_dir}/**"]
     for d in Path(file).parents if file else ():
         extra += [(Path(d) / name).as_posix() + "/**" for name in ("tests", "test", "testing")]
     extra += list(tests)
@@ -1773,7 +1779,7 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
                                writable=(ctx.out / slot.SLOT, ctx.out / slot.STATE, ctx.home))
     judge_payload = adapters.payload(adapter, judge=True, shell=True, lean=ctx.lean, commands=commands, effort=ctx.effort,
                                      agent_cmd=template)
-    files = fix_scope(ctx, audit, g["file"], g.get("tests") or ())
+    files = fix_scope(ctx, audit, g["file"], g.get("tests") or (), g.get("tests_dir") or "tests")
     # The bugs are a part of the id: two runs for one file with other bugs (`--only`) must not share a graph file.
     fid = digest("fixflow", g["slug"], base, *adapter_key(adapter, template, ctx.effort),
                  *fix_key(adapter, model, judge_model, rules), *sorted(b["id"] for b in g["bugs"]))
@@ -1883,7 +1889,13 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
     ctx.home.mkdir(parents=True, exist_ok=True)
     groups: Dict[str, Dict[str, Any]] = {}
     # The new test file goes into the tests folder of the audit paths (for example `tool/tests`), else `tests`.
-    tests_dir = next((p for p in audit["paths"] if Path(p).name == "tests"), "tests")
+    tests_dir = next((p for p in audit["paths"] if Path(p).name == "tests"), None)
+    if tests_dir is None:
+        # The spelling of the commit: a folder `Tests` on a file system that ignores case is that folder, and git and
+        # the write scope give its paths as `Tests/...`.
+        code, top = git(repo, "ls-tree", "--name-only", "-z", base_commit)
+        names = [n for n in top.split("\0") if n.lower() == "tests"] if code == 0 else []
+        tests_dir = "tests" if "tests" in names or len(names) != 1 else names[0]
 
     def test_file_of(file: str) -> str:
         s = slug_of(file, unique=len(plain[slug_of(file)]) > 1)
@@ -1984,7 +1996,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             set_owner(ctx, tree, rid)
             return result, None
         # The tests that the fix check runs for the file, by name or import, are in the write scope.
-        g = dict(g, tests=[t.relative_to(tree).as_posix() for t in related_tests(
+        g = dict(g, tests_dir=tests_dir, tests=[t.relative_to(tree).as_posix() for t in related_tests(
             {"tests_dir": tests_dir, "import_root": audit.get("import_root") or ""}, tree, g["file"], tree / g["test_file"])])
         if info.exists():
             shutil.rmtree(info)
@@ -1998,7 +2010,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
                 repros.append({"k": rp["k"], "file": name, "result_now": rp["result_now"], "result_flags": rp.get("result_flags")})
             spec_bugs.append({"id": b["id"], "repros": repros})
         write_json(info / "spec.json", {"file": g["file"], "test_file": g["test_file"], "python": python,
-                                        "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit, g["file"], g["tests"]),
+                                        "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit, g["file"], g["tests"], tests_dir),
                                         "import_root": audit.get("import_root") or "", "tests_dir": tests_dir,
                                         "src": str(ctx.src), "paths": audit["paths"]})
         (info / "check.py").write_text(check_script(info), encoding="utf-8")

@@ -1082,6 +1082,22 @@ class FixWaiverTest(unittest.TestCase):
             spec = json.loads((out / "fixinfo" / "pkg-mod" / "spec.json").read_text())
             self.assertIn("pkg/test_mod.py", spec["scope"])
 
+    def test_the_new_test_goes_into_the_tests_folder_in_the_spelling_of_the_commit(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            repo = Path(t).resolve() / "repo"
+            (repo / "Tests").mkdir()
+            (repo / "Tests" / "test_mod.py").write_text("import pkg.mod\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "b")
+            audit = json.loads((out / "audit.json").read_text())
+            audit.update(commit=head(repo))
+            (out / "audit.json").write_text(json.dumps(audit))
+            run_fix(out, MarkRunner())
+            spec = json.loads((out / "fixinfo" / "pkg-mod" / "spec.json").read_text())
+            self.assertEqual((spec["test_file"], spec["tests_dir"]), ("Tests/test_hpfix_pkg_mod.py", "Tests"))
+            self.assertIn("Tests/**", spec["scope"])
+
     def test_only_fixes_a_waived_bug(self):
         with tempfile.TemporaryDirectory() as t:
             out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
