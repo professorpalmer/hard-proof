@@ -2296,7 +2296,9 @@ def cmd_status(ctx: Context) -> Dict[str, Any]:
         if unanswered:
             open_items.append(f"verify: {len(unanswered)} findings have no verdict from a verifier that ran (run `verify` again)")
     if confirmed:
-        unfixed = [b["id"] for b in confirmed if b["id"] not in fixed]
+        # A waived bug needs no fix: `fix` skips it and `gate` shows it as waived.
+        waivers = read_json(ctx.out / "waivers.json", {})
+        unfixed = [b["id"] for b in confirmed if b["id"] not in fixed and not waived(waivers, b)]
         if unfixed:
             open_items.append(f"fix: {len(unfixed)} confirmed bugs have no accepted fix with a PASS judge")
     report = {"command": "status", "ok": True, "repo": audit["repo"], "commit": audit["commit"],

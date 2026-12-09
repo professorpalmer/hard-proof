@@ -1771,6 +1771,23 @@ class RoundSixteenTest(Folder):
         self.assertEqual([t.relative_to(tree).as_posix() for t in got], ["pkg/c/test_use.py"])
 
 
+class RoundSeventeenTest(Folder):
+    def test_a_repro_that_calls_run_at_its_top_level_reached_the_code(self):
+        tree = tree_with(self.base / "t", "def f():\n    raise ValueError('bad')\n")
+        repro = self.base / "r.py"
+        repro.write_text("from pkg import f\n\n\ndef run():\n    return f()\n\n\nrun()\n", encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertEqual((got.get("error"), got.get("before_run"), common.repro_state(got, "'old'", [])),
+                         ("ValueError", None, "new"), got)
+        # An error before run() is still before it.
+        repro.write_text("raise ValueError('top')\n\n\ndef run():\n    return 1\n", encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertTrue(got.get("before_run"), got)
+
+    def test_a_test_file_with_the_prefix_and_the_suffix_does_not_match_a_module_named_test(self):
+        self.assertEqual(fixcheck.test_name("test_foo_test"), "foo")
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

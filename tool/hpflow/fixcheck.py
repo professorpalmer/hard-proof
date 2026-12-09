@@ -129,10 +129,11 @@ def imports_module(source: str, stem: str, package: Sequence[str] = (), module: 
 def test_name(stem: str) -> str:
     """The name of a test file without the `test_` prefix or the `_test` suffix that each test file has. So a
     module named `test` does not match each test file."""
+    # A file can have both (`test_foo_test.py`).
     if stem.startswith("test_"):
-        return stem[len("test_"):]
+        stem = stem[len("test_"):]
     if stem.endswith("_test"):
-        return stem[:-len("_test")]
+        stem = stem[:-len("_test")]
     return stem
 
 

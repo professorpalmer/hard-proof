@@ -830,6 +830,14 @@ class FixRecordsTest(GateCase):
         s = commands.cmd_status(commands.Context(self.out, None))
         self.assertEqual((s["grades"]["3"], [x for x in s["not_done"] if x.startswith("fix:")]), (2, []))
 
+    def test_status_does_not_ask_for_a_fix_of_a_waived_bug(self):
+        self.put("imports.json", {"runs": [], "findings": [{"id": "f1", "grade": 1}]})
+        self.put("verify.json", {"runs": [], "claims": [{"id": "f1", "grade": 2}]})
+        self.put("confirmed.json", [{"id": "A", "claim_keys": ["k"], "repros": [{"finding": "f1"}]}])
+        self.put("waivers.json", {"A": {"reason": "by design", "claim_keys": ["k"]}})
+        s = commands.cmd_status(commands.Context(self.out, None))
+        self.assertEqual([x for x in s["not_done"] if x.startswith("fix:")], [])
+
     def test_fix_keeps_the_runs_of_another_file_and_replaces_those_of_its_file(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

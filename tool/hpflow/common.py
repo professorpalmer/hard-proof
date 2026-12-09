@@ -615,7 +615,12 @@ def missing_attribute(e, tb):
     where = getattr(module, "__file__", None)
     return where if in_tree(where) else None
 def trace(frame, event, arg):
-    return in_snippet if frame.f_code.co_filename == path else None
+    if frame.f_code.co_filename != path:
+        return None
+    # A repro can call run() at its own top level: run() ran then too.
+    if event == "call" and frame.f_code.co_name == "run" and frame.f_back is not None and frame.f_back.f_code.co_filename == path:
+        called.append(True)
+    return in_snippet
 try:
     # Python runs a file with a byte order mark, so the runner reads it the same way.
     code = compile(open(path, encoding="utf-8-sig").read(), path, "exec")
