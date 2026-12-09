@@ -35,9 +35,10 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 import time
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from .common import WINDOWS, UsageError, copy_tree, read_json, write_commit, write_json
 
@@ -160,6 +161,12 @@ def clean(out: Path) -> bool:
         return False
 
 
+# The mode of a new folder: 0o777 less the umask. The umask is read once, at import, as a read changes it for a moment.
+_UMASK = os.umask(0)
+os.umask(_UMASK)
+FOLDER_MODE = 0o777 & ~_UMASK
+
+
 def _open_up(path: Path) -> None:
     """Give the owner the permissions to list and change each folder below `path`, and `path` itself. A repro can
     take them, and then the entries cannot be removed. A link is not followed. A permission that cannot be given
@@ -216,13 +223,15 @@ def remove(path: Path) -> None:
 
 
 def _empty(path: Path) -> None:
-    """Make `path` an empty folder. A folder that is there stays, and only its entries are removed."""
+    """Make `path` an empty folder with the mode of a new folder. A folder that is there stays, and only its entries
+    are removed: a repro can change its mode, and the next run must not read that mode."""
     if os.path.lexists(path) and (path.is_symlink() or not path.is_dir()):
         remove(path)
     path.mkdir(parents=True, exist_ok=True)
     _open_up(path)
     for child in list(path.iterdir()):
         remove(child)
+    os.chmod(path, FOLDER_MODE)
 
 
 def _copy(tree: Path, dest: Path, paths: Optional[List[str]]) -> None:
@@ -256,6 +265,18 @@ def _fill(out: Path, tree: Path, paths: Optional[List[str]], value: str) -> None
     mark(out, value, stamp(out / SLOT) if value == HOLDS_SNAPSHOT else None)
 
 
+def new_part(out: Path, stem: str) -> Tuple[Path, Path]:
+    """A new folder `<out>/<stem>-<unique>` and the path of its own git index. A git that a stopped earlier run left
+    can still write in the folder of that run, so each run writes in a folder that no other run had. The folders of
+    earlier runs go first."""
+    for old in out.glob(f"{stem}-*"):
+        remove(old)
+    part = Path(tempfile.mkdtemp(prefix=f"{stem}-", dir=out))
+    # mkdtemp gives the mode 0o700: the folder gets the mode of a new folder, as before.
+    os.chmod(part, FOLDER_MODE)
+    return part, out / f"{part.name}.index"
+
+
 def _write_snapshot(out: Path) -> None:
     """Make `<out>/snapshot` when it is not there. Hold the lock.
 
@@ -268,8 +289,8 @@ def _write_snapshot(out: Path) -> None:
     snap = out / SNAPSHOT
     if snap.is_dir():
         return
-    part = out / (SNAPSHOT + ".part")
-    remove(part)
+    remove(out / (SNAPSHOT + ".part"))
+    part, index = new_part(out, SNAPSHOT + ".part")
     legacy = not (out / MARK).exists()
     audit = read_json(out / "audit.json")
     known = (isinstance(audit, dict) and bool(audit.get("repo")) and bool(audit.get("commit"))
@@ -282,20 +303,27 @@ def _write_snapshot(out: Path) -> None:
     else:
         had = _record(out).get("snapshot") is True
     detail = "audit.json names no commit"
-    if known and had and (legacy or not copyable):
-        part.mkdir(parents=True)
-        code, detail = write_commit(Path(audit["repo"]), audit["commit"], audit["paths"], part, out / "snapshot.index")
-        if code == 0:
+    try:
+        if known and had and (legacy or not copyable):
+            code, detail = write_commit(Path(audit["repo"]), audit["commit"], audit["paths"], part, index)
+            if code == 0:
+                part.rename(snap)
+                return
+        if copyable:
+            # A repro can take the permissions of a folder in the slot, and a copy cannot read it then.
+            _open_up(out / SLOT)
+            _copy(out / SLOT, part, None)
             part.rename(snap)
             return
-        remove(part)
+    finally:
+        index.unlink(missing_ok=True)
+        if part.exists():
+            remove(part)
     if not copyable:
         if known and had:
             what = "is an audit folder of hpflow 0.7 or older with a partial slot" if legacy else "has lost its snapshot"
             raise UsageError(f"{out} {what}, and git cannot write the audited commit: {detail[-300:]}")
         return
-    _copy(out / SLOT, part, None)
-    part.rename(snap)
 
 
 def settle(out: Path) -> None:

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Collection, Dict, List, Optional, Sequence
 
 from . import slot
-from .common import (UsageError, git_status, is_test_file, project_python, repro_state, run_group, run_snippet,
+from .common import (UsageError, git_status, project_python, repro_state, run_group, run_snippet,
                      shell_quote)
 
 MAX_RELATED_BYTES = 400_000
@@ -121,6 +121,12 @@ def test_name(stem: str) -> str:
     return stem
 
 
+def is_test_name(path: str) -> bool:
+    """True for a file that is a test by its name (`common.is_test_file` without its folder rule)."""
+    name = Path(path).name
+    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+
+
 def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) -> List[Path]:
     """The test files of the worktree `tree` that test the module `file`: by name, or because they import it."""
     stem = module_name(file)
@@ -160,7 +166,8 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
         by_name = tests_dir != root_tests or root_tests == dirs[0][0]
         # A file named *_test.py is a test file too (see common.is_test_file).
         for t in sorted(set(find("test_*.py")) | set(find("*_test.py"))):
-            if t == test_file or t in seen:
+            # A link whose target is missing is no test file.
+            if t == test_file or t in seen or not t.is_file():
                 continue
             seen.add(t)
             text = t.read_text(encoding="utf-8-sig", errors="replace")
@@ -195,6 +202,11 @@ def drop_caches(here: Path, snap: Optional[Path]) -> None:
             # lexists: a link of the snapshot is its entry also when its target is missing.
             if name.endswith(".pyc") and (snap is None or not os.path.lexists(snap / rel / name)):
                 (Path(root) / name).unlink()
+    # A folder that held only such entries, and that the snapshot does not have, goes too.
+    for root, dirs, files in os.walk(here, topdown=False):
+        rel = Path(root).relative_to(here)
+        if root != str(here) and not os.listdir(root) and (snap is None or not os.path.lexists(snap / rel)):
+            os.rmdir(root)
 
 
 def check(info: Path, tree: Path) -> Dict[str, Any]:
@@ -300,7 +312,9 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
         # The worker can change more source files than the one of the bug, so the tests of each changed module run.
         # A deleted or renamed module is in the list too (git status gives the old path): a test that still imports
         # it must run.
-        changed = [f for f in changed_files(tree) or [] if f.endswith(".py") and not is_test_file(f)]
+        # Only a test by its name is left out: a module below a folder named `testing` or `test` can be a product
+        # module, and a helper of a tests folder has tests that import it too.
+        changed = [f for f in changed_files(tree) or [] if f.endswith(".py") and not is_test_name(f)]
         for file in dict.fromkeys([spec["file"], *changed]):
             for t in related_tests(spec, tree, file, test_file):
                 if t.stat().st_size > MAX_RELATED_BYTES:

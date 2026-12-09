@@ -1037,6 +1037,25 @@ class FixWaiverTest(unittest.TestCase):
             r = run_fix(out, MarkRunner())
             self.assertEqual((r["reused"], r["worktrees"][0]["bugs"]), (1, ["A", "B"]))
 
+    def test_an_accepted_fix_of_each_bug_that_needs_one_stays_after_one_more_waiver(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])
+            bugs = json.loads((out / "confirmed.json").read_text())
+            bugs.append(dict(bugs[1], id="C", repros=[dict(bugs[1]["repros"][0], finding="C")]))
+            (out / "confirmed.json").write_text(json.dumps(bugs))
+            commands.cmd_waive(commands.Context(out, None), "C", "by design", None)
+            self.assertEqual(run_fix(out, MarkRunner())["worktrees"][0]["bugs"], ["A", "B"])
+            commands.cmd_waive(commands.Context(out, None), "B", "by design", None)
+            r = run_fix(out, MarkRunner("FAIL"))
+            self.assertEqual((r["reused"], r["worktrees"][0]["bugs"]), (1, ["A", "B"]))
+            gate = commands.cmd_gate(commands.Context(out, None), None, 60)
+            self.assertEqual(gate["bugs"][0]["state"], "closed")
+
+    def test_a_waiver_holds_when_the_claims_come_in_another_order(self):
+        b = {"id": "A", "claim_keys": ["k1", "k2"]}
+        self.assertTrue(commands.waived({"A": {"claim_keys": ["k2", "k1"]}}, b))
+        self.assertFalse(commands.waived({"A": {"claim_keys": ["k1"]}}, b))
+
     def test_only_fixes_a_waived_bug(self):
         with tempfile.TemporaryDirectory() as t:
             out = fix_folder(Path(t).resolve(), ["pkg/mod.py"])

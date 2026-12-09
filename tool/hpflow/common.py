@@ -138,7 +138,8 @@ def find_python(python: Optional[str], root: Path) -> str:
         found = shutil.which(python)
         if not found:
             raise UsageError(f"--python {python}: no such program")
-        path = os.path.abspath(found)
+        # Not abspath: it removes `..` by the text, and `link/..` is the parent of the target of the link.
+        path = found if os.path.isabs(found) else os.path.join(os.getcwd(), found)
     try:
         p = subprocess.run([path, "-I", "-c", "import sys; print(sys.version_info[0])"], capture_output=True,
                            text=True, timeout=60)
@@ -472,6 +473,8 @@ import sys
 # removed before any other import, as a module of the tree must not replace a module of the runner.
 if sys.path and sys.path[0] == "":
     del sys.path[0]
+# The modules of the interpreter start. The runner then imports more (json loads `token`, for example).
+started = set(sys.modules)
 import dis, os, re, json, threading, traceback
 root, path, result_file = sys.argv[1:4]
 # The snippet and the code under test see the command line of `python <snippet>`, not the arguments of the runner:
@@ -482,6 +485,12 @@ sys.argv = [path]
 if hasattr(sys, "orig_argv"):
     sys.orig_argv = [sys.orig_argv[0], path]
 sys.path.insert(0, root)
+# A module that only the runner imported, and that the tree also has at its import root, must come from the tree
+# for the snippet, as in `python <snippet>`. The runner keeps its own references.
+for name in [n for n in sys.modules if n.split(".")[0] not in started]:
+    top = name.split(".")[0]
+    if os.path.isdir(os.path.join(root, top)) or os.path.isfile(os.path.join(root, top + ".py")):
+        del sys.modules[name]
 sys.dont_write_bytecode = True
 # `python <snippet>` gives the file its path in `__file__`. `__name__` stays the one of exec: a `__main__` guard of
 # the repro does not run, as before.

@@ -1299,6 +1299,127 @@ class RoundTenTest(Folder):
         self.assertEqual([t.name for t in got], ["test_api.py"])
 
 
+class RoundElevenTest(Folder):
+    def test_the_fix_scope_has_the_test_folders_above_the_file(self):
+        ctx = commands.Context(self.out, None)
+        audit = {"paths": ["pkg"]}
+        scope = commands.fix_scope(ctx, audit, "pkg/sub/mod.py")
+        for entry in ("pkg/**", "tests/**", "test/**", "testing/**", "pkg/sub/tests/**"):
+            self.assertIn(entry, scope)
+        self.assertEqual(commands.fix_scope(ctx, audit), ["pkg/**", "tests/**"])
+
+    def test_a_regression_whose_call_no_longer_fits_is_kept(self):
+        ctx = commands.Context(self.out, None)
+        row = {"grade": 1, "result": "'TypeError'", "run_result": {"ok": True, "result": "'TypeError'", "not_bound": True}}
+        before = {"ok": True, "result": "'TypeError'"}
+        with mock.patch.object(commands, "repro_grade", return_value=dict(row)), \
+                mock.patch.object(commands, "run_snippet", return_value=before):
+            got = commands.change_grade(ctx, self.other, self.base / "r.py", "regression", sys.executable, 60, "")
+        self.assertEqual(got["grade"], 1, got)
+        row["run_result"].pop("not_bound")
+        with mock.patch.object(commands, "repro_grade", return_value=dict(row)), \
+                mock.patch.object(commands, "run_snippet", return_value=before):
+            got = commands.change_grade(ctx, self.other, self.base / "r.py", "regression", sys.executable, 60, "")
+        self.assertEqual(got["grade"], 0, got)
+
+    def test_each_init_writes_its_snapshot_in_a_folder_of_its_own(self):
+        repo = tree_with(self.base / "repo", "X = 1\n")
+        git_repo(repo)
+        ctx = commands.Context(self.base / "out2", None)
+        seen = []
+        real = commands.write_commit
+
+        def write(root, commit, paths, dest, index):
+            seen.append(dest)
+            return real(root, commit, paths, dest, index)
+        with mock.patch.object(commands, "write_commit", side_effect=write):
+            commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
+            ctx.redo = True
+            commands.cmd_init(ctx, str(repo), "HEAD", None, None, None)
+        self.assertNotEqual(seen[0], seen[1])
+        self.assertEqual(self.text(ctx.src), "X = 1\n")
+        self.assertEqual([p.name for p in ctx.out.glob("snapshot.new*")], [])
+
+    @unittest.skipIf(WINDOWS, "a mode does not take the rights on Windows")
+    def test_a_slot_folder_with_no_rights_is_copied_into_a_lost_snapshot_of_0_7(self):
+        (self.out / slot.MARK).unlink(missing_ok=True)
+        slot.remove(self.out / slot.SNAPSHOT)
+        shut = self.out / slot.SLOT / "pkg" / "shut"
+        shut.mkdir()
+        (shut / "x.py").write_text("Y = 1\n", encoding="utf-8")
+        shut.chmod(0)
+        try:
+            common.write_json(self.out / "audit.json", {"repo": str(self.base / "no-repo"), "commit": "0" * 40, "paths": ["pkg"]})
+            snap = slot.snapshot(self.out)
+            self.assertEqual((snap / "pkg" / "shut" / "x.py").read_text(), "Y = 1\n")
+        finally:
+            if shut.exists():
+                shut.chmod(0o755)
+
+    @unittest.skipIf(WINDOWS, "a mode does not take the rights on Windows")
+    def test_each_hold_gives_the_slot_and_the_home_the_mode_of_a_new_folder(self):
+        home = self.out / slot.HOME
+        repro = self.base / "r.py"
+        repro.write_text(textwrap.dedent("""
+            import os, stat
+
+
+            def run():
+                home = os.environ["HOME"]
+                got = (oct(stat.S_IMODE(os.stat(home).st_mode)), oct(stat.S_IMODE(os.stat(".").st_mode)))
+                os.chmod(home, 0o700)
+                os.chmod(".", 0o700)
+                return got
+        """), encoding="utf-8")
+        results = []
+        for _ in range(2):
+            with slot.held(self.out) as here:
+                results.append(run_snippet(here, repro, home, sys.executable).get("result"))
+        self.assertEqual(results[0], results[1])
+
+    def test_a_folder_that_held_only_bytecode_goes(self):
+        here = tree_with(self.base / "slot", "")
+        snap = tree_with(self.base / "snap", "")
+        (here / "pkg" / "old" / "__pycache__").mkdir(parents=True)
+        (here / "pkg" / "old" / "__pycache__" / "m.pyc").write_bytes(b"x")
+        (here / "pkg" / "kept").mkdir()
+        (snap / "pkg" / "kept").mkdir()
+        fixcheck.drop_caches(here, snap)
+        self.assertEqual(sorted(p.name for p in (here / "pkg").iterdir()), ["__init__.py", "kept"])
+
+    @unittest.skipIf(WINDOWS, "a link needs a privilege on Windows")
+    def test_a_dangling_test_link_is_no_error(self):
+        tree = tree_with(self.base / "wt", "")
+        (tree / "tests").mkdir()
+        (tree / "tests" / "test_gone.py").symlink_to(tree / "missing.py")
+        (tree / "tests" / "test_pkg.py").write_text("import pkg\n", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "pkg/__init__.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.name for t in got], ["test_pkg.py"])
+
+    def test_a_product_module_below_a_testing_folder_is_a_changed_module(self):
+        self.assertFalse(fixcheck.is_test_name("pkg/testing/helpers.py"))
+        self.assertTrue(fixcheck.is_test_name("pkg/tests/test_x.py"))
+        self.assertTrue(fixcheck.is_test_name("conftest.py"))
+
+    def test_a_module_of_the_tree_with_the_name_of_one_that_the_runner_loads_is_the_module_of_the_tree(self):
+        tree = self.base / "tok"
+        tree.mkdir()
+        (tree / "token.py").write_text("def make_token():\n    return 'tree'\n", encoding="utf-8")
+        repro = self.base / "r.py"
+        repro.write_text("from token import make_token\n\n\ndef run():\n    return make_token()\n", encoding="utf-8")
+        got = run_snippet(tree, repro, self.base / "home", sys.executable)
+        self.assertEqual(got.get("result"), "tree", got)
+
+    @unittest.skipIf(WINDOWS, "a link needs a privilege on Windows")
+    def test_a_python_path_with_dots_after_a_link_is_kept_as_given(self):
+        real = self.base / "real" / "bin"
+        real.mkdir(parents=True)
+        os.symlink(sys.executable, self.base / "real" / "py")
+        (self.base / "link").symlink_to(real)
+        given = str(self.base / "link" / ".." / "py")
+        self.assertEqual(common.find_python(given, self.base), given)
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

@@ -249,7 +249,8 @@ class InitPythonTest(FlowCase):
         with mock.patch.dict(os.environ, {"PATH": folder + os.pathsep + os.environ.get("PATH", "")}):
             code, r = self.hpf("init", "--repo", str(self.repo), "--ref", "HEAD", "--python", name)
         self.assertEqual(code, 0, r)
-        self.assertEqual(r["audit"]["python"], os.path.join(os.path.abspath(folder), name))
+        # Absolute, with no other change: a `..` of the path stays (see common.find_python).
+        self.assertEqual(r["audit"]["python"], os.path.join(os.getcwd(), folder, name))
 
     def test_a_python_that_does_not_exist_is_a_usage_error(self):
         code, r = self.hpf("init", "--repo", str(self.repo), "--ref", "HEAD",

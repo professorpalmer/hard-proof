@@ -277,14 +277,18 @@ def cmd_init(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], pyth
         incomplete.write_text("", encoding="utf-8")
         # The lock of the slot: a repro must not run in the slot while the snapshot changes.
         snap = ctx.out / slot.SNAPSHOT
-        new, gone = ctx.out / (slot.SNAPSHOT + ".new"), ctx.out / (slot.SNAPSHOT + ".old")
+        gone = ctx.out / (slot.SNAPSHOT + ".old")
         with slot.file_lock(ctx.out / slot.LOCK):
             # The new snapshot is written beside the old one, and takes its place only when it is complete. Two
             # renames swap them, so `snapshot` is never partial: a stop between them leaves no snapshot, which a hold
             # writes again from the commit of the old audit.json.
-            slot.remove(new)
-            new.mkdir(parents=True)
-            code, detail = write_commit(root, commit, paths, new, ctx.out / "src.index")
+            # The name of hpflow 0.8.0 before this rule.
+            slot.remove(ctx.out / (slot.SNAPSHOT + ".new"))
+            new, index = slot.new_part(ctx.out, slot.SNAPSHOT + ".new")
+            try:
+                code, detail = write_commit(root, commit, paths, new, index)
+            finally:
+                index.unlink(missing_ok=True)
             if code != 0:
                 slot.remove(new)
                 # Nothing changed yet: the old snapshot and audit.json still name one commit.
@@ -1152,7 +1156,10 @@ def change_grade(ctx: Context, base: Path, snippet: Path, kind: Any, python: str
         # function that the base does not have yet.
         missing = before["result"] in [q + n + q for n in MISSING for q in ("", "'", '"')]
         reached = not before.get("not_bound") and not before.get("not_imported") and not missing
-        if kind == "regression" and reached and row["result_base"] == row["result"]:
+        # A flag of the run on the new source that the base run does not have (a call that no longer fits) is a
+        # change of behavior, also when the caught class name is the same text.
+        new_flags = set(run_flags(row.get("run_result") or {})) - set(run_flags(before))
+        if kind == "regression" and reached and not new_flags and row["result_base"] == row["result"]:
             return dict(row, grade=0, reason="the finding says regression, and the repro gives the same result on the source before the change")
     else:
         row["base_error"] = f"{before.get('error')}: {before.get('message')}"
@@ -1739,11 +1746,17 @@ def fix_key(adapter: str, model: str, judge_model: str, rules: str) -> List[str]
     return [] if default else [model, judge_model, digest("rules", rules)]
 
 
-def fix_scope(ctx: Context, audit: Dict[str, Any]) -> List[str]:
-    """The paths that a fix worker can change: the audit paths and the tests."""
+def fix_scope(ctx: Context, audit: Dict[str, Any], file: Optional[str] = None) -> List[str]:
+    """The paths that a fix worker can change: the audit paths and the tests. With `file`, also the test folders
+    (`tests`, `test`, `testing`) in each folder above it, as the fix check runs the tests there
+    (`fixcheck.related_tests`) and the brief tells the worker to correct a test that asserts the wrong behavior."""
     files = [f"{p}/**" if (ctx.src / p).is_dir() else p for p in audit["paths"]]
-    if "tests/**" not in files:
-        files.append("tests/**")
+    extra = ["tests/**"]
+    for d in Path(file).parents if file else ():
+        extra += [(Path(d) / name).as_posix() + "/**" for name in ("tests", "test", "testing")]
+    for entry in extra:
+        if entry not in files:
+            files.append(entry)
     return files
 
 
@@ -1766,7 +1779,7 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
                                writable=(ctx.out / slot.SLOT, ctx.out / slot.STATE, ctx.home))
     judge_payload = adapters.payload(adapter, judge=True, shell=True, lean=ctx.lean, commands=commands, effort=ctx.effort,
                                      agent_cmd=template)
-    files = fix_scope(ctx, audit)
+    files = fix_scope(ctx, audit, g["file"])
     # The bugs are a part of the id: two runs for one file with other bugs (`--only`) must not share a graph file.
     fid = digest("fixflow", g["slug"], base, *adapter_key(adapter, template, ctx.effort),
                  *fix_key(adapter, model, judge_model, rules), *sorted(b["id"] for b in g["bugs"]))
@@ -1838,7 +1851,9 @@ def waived(waivers: Dict[str, Any], b: Dict[str, Any]) -> bool:
     """True when the owner waived the bug `b` for its claims. A waiver of a bug with other claims is not a decision
     about this one. A waiver of 0.7.0 has no keys."""
     waiver = waivers.get(b["id"])
-    return bool(waiver) and (waiver.get("claim_keys") is None or waiver["claim_keys"] == b.get("claim_keys"))
+    # The order of the keys is not a part of the claims: `review --redo` can number two claims the other way round.
+    return bool(waiver) and (waiver.get("claim_keys") is None
+                             or sorted(waiver["claim_keys"]) == sorted(b.get("claim_keys") or []))
 
 
 def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model: Optional[str], judge_model: Optional[str],
@@ -1910,10 +1925,13 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         # must be fixed, waiver or not.
         keep = [b for b in g["bugs"] if not waived(waivers, b) or (only and b["id"] in only)]
         if len(keep) < len(g["bugs"]):
+            # The accepted fix that holds the worktree stays when it covers each bug that still needs a fix: a later
+            # waiver of one of its other bugs does not undo it.
             with ctx.lock:
                 owners = fix_owners(ctx.out)
-            r = ctx.stored(run_id(g))
-            if (r and tree.exists() and owns_tree(r, owners) and all(fix_matches(ctx.out, r, b) for b in g["bugs"])
+            r = ctx.stored(owners[str(tree)]) if owners.get(str(tree)) else None
+            if (r and tree.exists() and owns_tree(r, owners) and {b["id"] for b in keep} <= set(r.get("bugs") or [])
+                    and all(fix_matches(ctx.out, r, b) for b in keep)
                     and (r.get("check") or {}).get("verdict") == "accept" and r.get("judge") == "PASS"):
                 return r, False
             g = dict(g, bugs=keep)
@@ -1980,7 +1998,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
                 repros.append({"k": rp["k"], "file": name, "result_now": rp["result_now"], "result_flags": rp.get("result_flags")})
             spec_bugs.append({"id": b["id"], "repros": repros})
         write_json(info / "spec.json", {"file": g["file"], "test_file": g["test_file"], "python": python,
-                                        "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit),
+                                        "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit, g["file"]),
                                         "import_root": audit.get("import_root") or "", "tests_dir": tests_dir,
                                         "src": str(ctx.src), "paths": audit["paths"]})
         (info / "check.py").write_text(check_script(info), encoding="utf-8")
@@ -2038,7 +2056,7 @@ def fix_matches(out: Path, r: Dict[str, Any], b: Dict[str, Any]) -> bool:
     made = r.get("claim_keys")
     # A `fix` on a confirmed.json of an older `verify` stored None for the bug: it counts as a record with no keys.
     if isinstance(made, dict) and made.get(b["id"]) is not None:
-        return made.get(b["id"]) == b.get("claim_keys")
+        return sorted(made[b["id"]]) == sorted(b.get("claim_keys") or [])
     if b.get("claim_keys") is None:
         return True
     spec = read_json(out / "fixinfo" / str(r.get("slug")) / "spec.json")
