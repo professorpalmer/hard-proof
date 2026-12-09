@@ -69,7 +69,7 @@ def module_name(file: str) -> str:
 
 
 def imports_module(source: str, stem: str, package: Sequence[str] = (), module: Sequence[str] = (),
-                   stdlib: Collection[str] = ()) -> bool:
+                   stdlib: Collection[str] = (), exact: Collection[Sequence[str]] = ()) -> bool:
     """True when a test file imports the module `stem` in any form: `import mod`, `import pkg.mod`,
     `from pkg.mod import f`, `from mod import f`, `from pkg import a, mod`, with or without `as`, and a relative
     import (`from .. import f` in `pkg/tests`) that names it. `package`: the folders of the test file, from the root
@@ -82,6 +82,9 @@ def imports_module(source: str, stem: str, package: Sequence[str] = (), module: 
     `stdlib`: top-level names of the standard library that the tree does not have. An absolute import below one of
     them (`import os.path`) is not the module `pkg/path.py`.
 
+    `exact`: the dotted paths of the module (from the root of the tree, from the import root). When given, an absolute
+    import counts only when it names one of them: `from pkg.b import mod` is not `pkg/a/mod.py`.
+
     The Python parser reads the imports, so the form of the line does not matter. A file that does not parse
     has no import that Python can run, so it is not related. A file too deep for the parser is not related either."""
     try:
@@ -89,8 +92,16 @@ def imports_module(source: str, stem: str, package: Sequence[str] = (), module: 
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
     module = list(module)
+    exact = [list(e) for e in exact if e]
+
+    def names(parts: List[str]) -> bool:
+        return any(parts[:len(e)] == e for e in exact)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
+            if exact:
+                if any(names(alias.name.split(".")) for alias in node.names):
+                    return True
+                continue
             if any(stem in alias.name.split(".") and alias.name.split(".")[0] not in stdlib for alias in node.names):
                 return True
         elif isinstance(node, ast.ImportFrom):
@@ -106,6 +117,10 @@ def imports_module(source: str, stem: str, package: Sequence[str] = (), module: 
                     if any(c[:len(module)] == module for c in (name, *([*name, a.name] for a in node.names))):
                         return True
                     continue
+            if exact and not node.level:
+                if names(name) or any(names([*name, a.name]) for a in node.names):
+                    return True
+                continue
             if stem in name or any(alias.name == stem for alias in node.names):
                 return True
     return False
@@ -144,8 +159,10 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     dirs += [(tree / d, False) for d in Path(file).parents]
     # A test of another subpackage (`pkg/sub/tests`) can import the module too, so the folder of the top package is
     # searched as a whole. Not the root: it holds each other folder of the repository (a venv also).
+    # Only an import counts there: a test of the same name in another subpackage tests the module of that package.
     top = Path(file).parts[:1] if len(Path(file).parts) > 1 else ()
     dirs += [(tree / top[0], True)] if top else []
+    by_import = {tree / top[0]} if top else set()
     # The root `tests` folder when `tests_dir` is another one (`pkg/tests`): a test there can import the module. Only
     # an import counts there, not the name: a test of the same name can test the module of another package.
     root_tests = tree / "tests"
@@ -153,6 +170,7 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     # The spelling on disk: git and the write scope give `Tests/...` for a folder `Tests`.
     dirs = [(tree / disk_spelling(tree, d.relative_to(tree)), deep) for d, deep in dirs]
     root_tests = tree / disk_spelling(tree, "tests")
+    by_import = {tree / disk_spelling(tree, d.relative_to(tree)) for d in by_import}
     parts = Path(file).with_suffix("").parts
     module = parts[:-1] if parts[-1:] == ("__init__",) else parts
     # A name of the standard library that the tree also has at its import root can be the module of the tree.
@@ -174,11 +192,14 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
         top, holder = holder.name, holder.parent
     if top != "__init__":
         stdlib.discard(top)
+    # The dotted paths of the module, for the folders where only an exact import counts.
+    exact = [tuple(module), tuple(rel.with_suffix("").parts[:-1] if rel.name == "__init__.py" else rel.with_suffix("").parts)]
     seen = set()
     found: List[Path] = []
     for tests_dir, deep in ((d, deep) for d, deep in dirs if d.is_dir()):
         find = tests_dir.rglob if deep else tests_dir.glob
-        by_name = tests_dir != root_tests or root_tests == dirs[0][0]
+        by_name = (tests_dir != root_tests or root_tests == dirs[0][0]) and (tests_dir, deep) not in [
+            (d, True) for d in by_import]
         # A file named *_test.py is a test file too (see common.is_test_file).
         for t in sorted(set(find("test_*.py")) | set(find("*_test.py"))):
             # A link whose target is missing is no test file.
@@ -187,8 +208,9 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
             seen.add(t)
             # As Python decodes it: a PEP 263 line can name another encoding.
             text = decode_source(t.read_bytes())
+            strict = exact if (tests_dir, deep) in [(d, True) for d in by_import] else ()
             if stem and ((by_name and part in f"_{test_name(t.stem)}_")
-                         or imports_module(text, stem, t.relative_to(tree).parent.parts, module, stdlib)):
+                         or imports_module(text, stem, t.relative_to(tree).parent.parts, module, stdlib, strict)):
                 found.append(t)
     return found
 

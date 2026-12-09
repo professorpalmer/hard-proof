@@ -2037,10 +2037,15 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         for t in related_tests({"tests_dir": tests_dir, "import_root": audit.get("import_root") or ""}, tree, g["file"],
                                tree / g["test_file"]):
             tests.append(t.relative_to(tree).as_posix())
-            # A test that is a link: an edit through it changes its target, which must be in the scope too.
+            # A test that is a link, or that is in a folder that is a link: git gives an edit through it at the real
+            # path, which must be in the scope too. With a linked folder, the whole real folder.
+            real_tree = Path(os.path.realpath(tree))
             target = Path(os.path.realpath(t))
-            if t.is_symlink() and target.is_relative_to(Path(os.path.realpath(tree))):
-                tests.append(target.relative_to(Path(os.path.realpath(tree))).as_posix())
+            if target != real_tree / t.relative_to(tree) and target.is_relative_to(real_tree):
+                tests.append(target.relative_to(real_tree).as_posix())
+                folder = Path(os.path.realpath(t.parent))
+                if folder != real_tree / t.parent.relative_to(tree) and folder.is_relative_to(real_tree) and folder != real_tree:
+                    tests.append(folder.relative_to(real_tree).as_posix() + "/**")
         g = dict(g, tree=tree, tests_dir=tests_dir, tests=list(dict.fromkeys(tests)))
         if info.exists():
             shutil.rmtree(info)
@@ -2319,8 +2324,10 @@ def cmd_waive(ctx: Context, bug: str, reason: str, by: Optional[str]) -> Dict[st
     # The id of a bug comes from finding ids, not from the claims: `review --redo` can put another bug under it.
     sets = [b.get("claim_keys") for b in confirmed if b["id"] == bug]
     earlier = waivers.get(bug)
-    if isinstance(earlier, dict) and earlier.get("claim_keys") is not None and sorted(earlier["claim_keys"]) not in [
-            sorted(k) for k in sets if k is not None]:
+    now_sets = [sorted(k) for k in sets if k is not None]
+    earlier_sets = (earlier.get("claim_key_sets") or ([earlier["claim_keys"]] if earlier.get("claim_keys") is not None
+                                                      else [])) if isinstance(earlier, dict) else []
+    if any(sorted(k) not in now_sets for k in earlier_sets):
         # A waiver of other claims under this id (`review --redo` gave the id to other claims) keeps its own entry:
         # `waiver_of` finds it by its keys.
         n = 2

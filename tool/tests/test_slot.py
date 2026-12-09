@@ -1741,6 +1741,36 @@ class RoundFifteenTest(Folder):
         self.assertEqual([t.name for t in got], ["test_stats.py"])
 
 
+class RoundSixteenTest(Folder):
+    @unittest.skipIf(WINDOWS or os.geteuid() == 0, "a mode does not stop a read on Windows or of root")
+    def test_an_unreadable_file_of_an_old_slot_is_still_copied_into_the_snapshot(self):
+        locked = self.out / "src" / "pkg" / "data.txt"
+        locked.write_text("d", encoding="utf-8")
+        locked.chmod(0)
+        snap = slot.snapshot(self.out)
+        self.assertEqual((snap / "pkg" / "data.txt").read_text(encoding="utf-8"), "d")
+
+    def test_a_second_waiver_of_a_once_shared_id_keeps_the_waiver_of_the_other_bug(self):
+        common.write_json(self.out / "confirmed.json", [{"id": "A", "claim_keys": ["k1"]}, {"id": "A", "claim_keys": ["k2"]}])
+        commands.cmd_waive(commands.Context(self.out, None), "A", "first", None)
+        common.write_json(self.out / "confirmed.json", [{"id": "A", "claim_keys": ["k1"]}, {"id": "B", "claim_keys": ["k2"]}])
+        commands.cmd_waive(commands.Context(self.out, None), "A", "second", None)
+        waivers = json.loads((self.out / "waivers.json").read_text())
+        self.assertEqual((commands.waiver_of(waivers, {"id": "B", "claim_keys": ["k2"]}) or {}).get("reason"), "first")
+        self.assertEqual((commands.waiver_of(waivers, {"id": "A", "claim_keys": ["k1"]}) or {}).get("reason"), "second")
+
+    def test_a_test_of_the_same_name_in_another_subpackage_is_related_only_by_an_import(self):
+        tree = self.base / "wt"
+        for sub in ("a", "b"):
+            (tree / "pkg" / sub / "tests").mkdir(parents=True)
+            (tree / "pkg" / sub / "mod.py").write_text("X = 1\n", encoding="utf-8")
+        (tree / "pkg" / "b" / "tests" / "test_mod.py").write_text("from pkg.b import mod\n", encoding="utf-8")
+        (tree / "pkg" / "c").mkdir()
+        (tree / "pkg" / "c" / "test_use.py").write_text("from pkg.a import mod\n", encoding="utf-8")
+        got = fixcheck.related_tests({}, tree, "pkg/a/mod.py", tree / "tests" / "test_new.py")
+        self.assertEqual([t.relative_to(tree).as_posix() for t in got], ["pkg/c/test_use.py"])
+
+
 # A function whose result holds the path of its module in the forms that the path mapping of hpflow 0.7 read,
 # and in one that it could not read: two stray apostrophes around the path.
 PATHS = textwrap.dedent('''

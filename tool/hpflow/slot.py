@@ -185,10 +185,11 @@ os.umask(_UMASK)
 FOLDER_MODE = 0o777 & ~_UMASK
 
 
-def _open_up(path: Path) -> None:
+def _open_up(path: Path, files: bool = False) -> None:
     """Give the owner the permissions to list and change each folder below `path`, and `path` itself. A repro can
     take them, and then the entries cannot be removed. A link is not followed. A permission that cannot be given
-    makes the removal fail later, with its own error."""
+    makes the removal fail later, with its own error. `files`: also give the owner the read permission of each
+    file, for a copy."""
     def own(entry: str) -> None:
         try:
             if not os.path.islink(entry) and not os.access(entry, os.R_OK | os.W_OK | os.X_OK):
@@ -197,9 +198,16 @@ def _open_up(path: Path) -> None:
             # A path longer than PATH_MAX, or a mode that cannot change: the removal decides if the tree can go.
             pass
     own(str(path))
-    for top, dirs, _ in os.walk(path):
+    for top, dirs, names in os.walk(path):
         for name in dirs:
             own(os.path.join(top, name))
+        for name in names if files else ():
+            entry = os.path.join(top, name)
+            try:
+                if not os.path.islink(entry) and not os.access(entry, os.R_OK):
+                    os.chmod(entry, os.stat(entry).st_mode | stat.S_IRUSR)
+            except OSError:
+                pass
 
 
 def _read_only(func: Callable[..., Any], path: str, exc: Any) -> None:
@@ -333,8 +341,11 @@ def _write_snapshot(out: Path) -> None:
             os.chmod(part, FOLDER_MODE)
         if copyable:
             # A repro can take the permissions of a folder in the slot, and a copy cannot read it then.
-            _open_up(out / SLOT)
-            _copy(out / SLOT, part, None)
+            _open_up(out / SLOT, files=True)
+            try:
+                _copy(out / SLOT, part, None)
+            except (OSError, shutil.Error) as e:
+                raise UsageError(f"the copy of the slot {out / SLOT} into a snapshot failed: {str(e)[-300:]}") from e
             part.rename(snap)
             return
     finally:
