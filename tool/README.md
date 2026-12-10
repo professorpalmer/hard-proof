@@ -290,7 +290,9 @@ cannot import its code counts as no answer. To repair an audit folder, run
 For the shell of a worker, `hpflow` writes the folder `bin` in the audit
 folder. It holds two small scripts, `python3` and `python`, that start the
 Python of the project. This folder is first on the `PATH` of each worker. So
-the briefs and the allow lists keep the name `python3`. When the Python of
+the briefs and the allow lists keep the name `python3`. A repro runs with the
+system folders (`/usr/bin`, `/bin`, or `System32` on Windows) first on its
+`PATH`, then the `PATH` of `hpflow`, so a repro finds the tools that `hpflow` finds. When the Python of
 the project is the Python of `hpflow`, there is no such folder, and a worker
 gets the `python3` of the machine. On Windows the scripts are `python3.cmd`
 and `python.cmd`. We tested their text, but we did not run a worker on
@@ -616,7 +618,9 @@ exit code is 0 on success, 1 on a failed step, and 2 on a usage error.
 
 All state is in the audit folder, as JSON files. A command can run again: it
 does not repeat a worker run that has a stored result. `--redo` makes the
-runs again. A stored run with a launch error runs again.
+runs again. A stored run with a launch error runs again. `review
+--redo-function FILE:NAME` runs again only the review runs that hold that
+function, and keeps the other stored runs.
 
 - `init --repo PATH --ref REF [--paths ...] [--python PATH] [--test-cmd "..."]`:
   write `audit.json` and the snapshot `snapshot/` (the files of the paths at the
@@ -644,7 +648,7 @@ runs again. A stored run with a launch error runs again.
   reviewed, and `gate` fails until it is (see `gate`). An option that takes
   a list (`--function`, `--file`, `--paths`, `--only`, `--models`,
   `--findings`) keeps the values of each time that it is given.
-- `review [--adapter NAME] [--model sonnet] [--shell | --no-shell] [--passes 1] [--repro-timeout 60] [--group file|function] [--group-size 6]`:
+- `review [--adapter NAME] [--model sonnet] [--shell | --no-shell] [--passes 1] [--repro-timeout 60] [--group file|function] [--group-size 6] [--redo-function FILE:NAME ...]`:
   one reviewer run for the changed functions of each file (at most
   `--group-size` functions in one run), and for each pass. `--group function`
   gives one run for each function. Each finding has a repro file
