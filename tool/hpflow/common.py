@@ -53,14 +53,19 @@ def shell_python(command: str) -> str:
 def snippet_env(home: Path) -> Dict[str, str]:
     """The small environment of a repro. A Python child on Windows needs SYSTEMROOT, and finds the home in
     USERPROFILE. A fixed hash seed gives the repr of a set of strings one text on each run, so a result of
-    unchanged code compares equal."""
+    unchanged code compares equal.
+
+    PATH is the PATH of hpflow after the system folders. Code under audit can start a tool such as `rg`, and a repro
+    that finds no tool shows a fallback, not the claim. The old and the new commit run with the same PATH."""
     env = {"HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0"}
     if WINDOWS:
         root = os.environ.get("SYSTEMROOT", r"C:\Windows")
-        env.update(SYSTEMROOT=root, PATH=os.pathsep.join([os.path.join(root, "System32"), root]),
-                   USERPROFILE=str(home), PYTHONUTF8="1")
+        env.update(SYSTEMROOT=root, USERPROFILE=str(home), PYTHONUTF8="1")
+        system = [os.path.join(root, "System32"), root]
     else:
-        env["PATH"] = "/usr/bin:/bin"
+        system = ["/usr/bin", "/bin"]
+    folders = system + [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and d not in system]
+    env["PATH"] = os.pathsep.join(folders)
     return env
 
 

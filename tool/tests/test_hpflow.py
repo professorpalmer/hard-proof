@@ -705,6 +705,22 @@ class AdapterTest(FlowCase):
         # A short Claude name in a later command of a codex audit folder is an error too.
         self.assertEqual(self.hpf("verify", "--redo")[0], 2)
 
+    def test_redo_function_reviews_only_the_named_target_again(self):
+        self.review_ready()
+        code, r = self.hpf("review", "--repro-timeout", "2")
+        self.assertEqual(code, 0, r)
+        first = r["worker_runs"]
+        targets = json.loads((self.out / "targets.json").read_text())["targets"]
+        t = targets[0]
+        code, r = self.hpf("review", "--repro-timeout", "2", "--redo-function", f"{t['file']}:{t['function']}")
+        self.assertEqual((code, r["worker_runs"], r["reused"]), (0, 1, first - 1), r)
+        self.assertIn(f"`{t['function']}`", json.dumps(self.runner.calls[-1]["graph"]))
+        # A name that is no target is a usage error, and no worker runs.
+        calls = len(self.runner.calls)
+        self.assertEqual(self.hpf("review", "--redo-function", f"{t['file']}:no_such_function")[0], 2)
+        self.assertEqual(self.hpf("review", "--redo-function", "no_colon")[0], 2)
+        self.assertEqual(len(self.runner.calls), calls)
+
     def test_stored_results_of_two_adapters_do_not_mix(self):
         self.review_ready()
         code, r = self.hpf("review", "--repro-timeout", "2")

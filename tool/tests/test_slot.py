@@ -881,6 +881,24 @@ class RoundSixTest(Folder):
         got = run_snippet(self.other, repro, self.base / "home", sys.executable)
         self.assertEqual(got.get("result"), direct.stdout.strip(), got)
 
+    def test_a_repro_finds_the_tools_on_the_path_of_hpflow(self):
+        # Code under audit can start a tool (such as `rg`). With no tool on PATH, a repro shows the fallback.
+        tool_dir = self.base / "tools"
+        tool_dir.mkdir()
+        env = common.snippet_env(self.base / "home")
+        folders = env["PATH"].split(os.pathsep)
+        self.assertTrue(all(f in folders for f in os.environ.get("PATH", "").split(os.pathsep) if f), env["PATH"])
+        old = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(tool_dir) + os.pathsep + old
+        try:
+            folders = common.snippet_env(self.base / "home")["PATH"].split(os.pathsep)
+        finally:
+            os.environ["PATH"] = old
+        self.assertIn(str(tool_dir), folders)
+        # The system folders come first, so a tool of the system is the one that runs.
+        system = ["/usr/bin", "/bin"] if os.name != "nt" else folders[:2]
+        self.assertEqual(folders[:len(system)], system)
+
     def test_a_killed_init_of_hpflow_0_7_with_no_slot_is_written_again(self):
         repo = tree_with(self.base / "repo", "X = 'commit'\n")
         commit = git_repo(repo)

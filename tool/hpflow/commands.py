@@ -796,8 +796,26 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
     return {"run_result": got, "grade": 0, "reason": reason}
 
 
+def redo_set(targets: List[Dict[str, Any]], specs: Optional[List[str]]) -> set:
+    """The (file, function) pairs of `--redo-function FILE:NAME`. A usage error when a pair is not a target."""
+    known = {(t["file"], t["function"]) for t in targets}
+    out = set()
+    for spec in specs or []:
+        if ":" not in spec:
+            raise UsageError(f"--redo-function needs FILE:NAME, not {spec!r}")
+        file, name = spec.rsplit(":", 1)
+        file = file.replace("\\", "/")
+        pair = (file[2:] if file.startswith("./") else file, name)
+        if pair not in known:
+            raise UsageError(f"--redo-function {spec}: no target with this file and name in targets.json")
+        out.add(pair)
+    return out
+
+
 def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, repro_timeout: float, group: str = "function",
-               group_size: int = 6, short_prompt: bool = False) -> Dict[str, Any]:
+               group_size: int = 6, short_prompt: bool = False, redo_functions: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Review each target, or take its stored review. `redo_functions` names targets whose review runs again: a
+    repro that does not run on a fixed commit gets a new one, and `verify` then judges the new claims."""
     audit = ctx.audit()
     import_root = audit.get("import_root") or ""
     # The folder of a worker that is first on the import path of a repro.
@@ -805,6 +823,7 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
     targets = (read_json(ctx.out / "targets.json") or {}).get("targets")
     if targets is None:
         raise UsageError("no targets.json: run `targets` first")
+    redo = redo_set(targets, redo_functions)
     python = ctx.python()
     adapter, template = ctx.check_adapter()
     mid = adapters.model_id(adapter, adapters.model_or_default(adapter, model, "sonnet", "--model"))
@@ -828,7 +847,8 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
         rids = [digest("review", audit["commit"], t["id"], p, *k, mid, arm) if single
                 else digest("review", audit["commit"], "file", *[x["id"] for x in ts], p, *k, mid, arm) for k in keys]
         rid = rids[0]
-        for r in map(ctx.stored, rids):
+        fresh = any((x["file"], x["function"]) in redo for x in ts)
+        for r in ([] if fresh else map(ctx.stored, rids)):
             if r:
                 return r, False
         folder = ctx.out / "runs" / rid

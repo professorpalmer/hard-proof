@@ -108,6 +108,12 @@ def positive_int(text: str) -> int:
     return n
 
 
+def add_redo_function(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--redo-function", nargs="+", action="extend", metavar="FILE:NAME", dest="redo_functions",
+                   help="review these targets again, also when a review is stored: a repro that does not run on a fixed "
+                        "commit gets a new one; then run `verify`")
+
+
 def add_review(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model", help=f"the reviewer model (default sonnet on claude-code): {MODEL_HELP}")
     p.add_argument("--shell", dest="shell", action="store_true", default=True)
@@ -195,7 +201,7 @@ def add_gate(p: argparse.ArgumentParser) -> None:
 def build_parser() -> Parser:
     parser = Parser(prog="hpflow", description="Take Python functions up the evidence ladder with agent workers.")
     sub = parser.add_subparsers(dest="command", parser_class=Parser)
-    for name, adders in (("init", [add_init]), ("targets", [add_targets]), ("review", [add_adapter, add_review]),
+    for name, adders in (("init", [add_init]), ("targets", [add_targets]), ("review", [add_adapter, add_review, add_redo_function]),
                          ("change", [add_adapter, add_change]),
                          ("import", [add_adapter, add_import]),
                          ("verify", [add_adapter, add_verify, add_verify_group]),
@@ -228,7 +234,7 @@ def run_command(args: argparse.Namespace, ctx: c.Context) -> Dict[str, Any]:
         if args.passes < 1:
             raise UsageError("--passes must be 1 or more")
         return c.cmd_review(ctx, args.model, args.shell, args.passes, args.repro_timeout, args.group, args.group_size,
-                                        args.short_prompt)
+                            args.short_prompt, args.redo_functions)
     if cmd == "change":
         return c.cmd_change(ctx, args.changed, args.model, args.repro_timeout, args.passes, args.max_promises)
     if cmd == "import":
