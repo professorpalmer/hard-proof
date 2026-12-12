@@ -21,7 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import adapters, briefs, outside, slot
+from . import adapters, briefs, ledger, mutation, outside, slot
+from .mutation import function_source, source_hash
 from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree,
                      decode_source, digest, disk_spelling,
                      find_python, git, git_status, is_test_file, lines_of, project_python, read_json, repro_state,
@@ -1915,8 +1916,55 @@ def waived(waivers: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return waiver_of(waivers, b) is not None
 
 
+def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, Any]], tree: Path) -> List[Dict[str, Any]]:
+    """The ledger rows of an accepted fix: one for each fixed bug, with the hash of the fixed function, the test
+    command, the red evidence and the counts of the mutation check. The time is the end of the fix run, so a second
+    call with the same record gives the same rows."""
+    report = (r.get("check") or {}).get("mutation") or {}
+    red = report.get("red") or {}
+    kills = {k.get("function"): k for k in report.get("functions") or []}
+    command = audit["test_cmd"].format(python="{python}", tests=shell_quote(r["test_file"]))
+    try:
+        text = (tree / r["file"]).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return []
+    rows = []
+    for b in bugs:
+        spec = f"{b['file']}:{b['function']}"
+        k = kills.get(spec) or {}
+        first = k.get("first_kill") or {}
+        rows.append({
+            "id": f"{audit['commit'][:12]}-{b['id']}", "bug": b["id"], "function": spec,
+            "source_hash": source_hash(function_source(text, b["function"])),
+            "test_file": r["test_file"], "test_command": command,
+            "red": {"command": command, "exit_code": red.get("exit_code"), "output_digest": red.get("output_digest"),
+                    "on": f"the code of {r['base'][:12]} before the fix"},
+            "mutation": {key: k.get(key) for key in ("seed", "limit", "sites", "mutants", "killed", "survived", "invalid",
+                                                     "timeouts", "score", "score_without_timeouts", "survivors")},
+            "first_killed_mutant": {"mutant": first.get("mutant"), "command": command, "exit_code": first.get("exit_code"),
+                                    "output_digest": first.get("output_digest")} if first else None,
+            "status": "holds", "checked_at": r.get("finished"), "commit": r["base"],
+            "note": "the fix is not committed by hpflow: `commit` is its base"})
+    return rows
+
+
+def mutation_numbers(check: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The numbers of the red run and of the mutation check for the report of `fix`."""
+    report = check.get("mutation")
+    if not report:
+        return None
+    red = report.get("red") or {}
+    return {"red_exit_code": red.get("exit_code"),
+            "functions": [{key: k.get(key) for key in ("function", "seed", "mutants", "killed", "survived", "invalid",
+                                                       "timeouts", "score", "score_without_timeouts", "survivors")}
+                          for k in report.get("functions") or []]}
+
+
 def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model: Optional[str], judge_model: Optional[str],
-            rules: Optional[str]) -> Dict[str, Any]:
+            rules: Optional[str], mutants: int = mutation.DEFAULT_LIMIT, seed: int = mutation.DEFAULT_SEED,
+            mutant_timeout: float = mutation.DEFAULT_TIMEOUT) -> Dict[str, Any]:
+    """Fix the confirmed bugs. `mutants`: the most mutants of each fixed function for the mutation check of the
+    regression test (0: no red run and no mutation check)."""
     audit = ctx.audit()
     python = ctx.python()
     adapter, template = ctx.check_adapter()
@@ -2085,8 +2133,9 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
                 # file while it is the same as the copy.
                 repros.append({"k": rp["k"], "file": name, "path": rp["path"], "result_now": rp["result_now"],
                                "result_flags": rp.get("result_flags")})
-            spec_bugs.append({"id": b["id"], "repros": repros})
-        write_json(info / "spec.json", {"file": g["file"], "test_file": g["test_file"], "python": python,
+            spec_bugs.append({"id": b["id"], "repros": repros, "function": b.get("function")})
+        strength = {"mutation": {"limit": mutants, "seed": seed, "timeout": mutant_timeout}, "base": base_commit} if mutants else {}
+        write_json(info / "spec.json", {**strength, "file": g["file"], "test_file": g["test_file"], "python": python,
                                         "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit, g["file"], g["tests"], tests_dir, tree),
                                         "import_root": audit.get("import_root") or "", "tests_dir": tests_dir,
                                         "src": str(ctx.src), "paths": audit["paths"]})
@@ -2103,6 +2152,11 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         reviews = [s for s in r.get("steps") or [] if s.get("node") == "review"]
         result["judge"] = reviews[-1].get("verdict") if reviews else None
         result["finished"] = now()
+        if result["check"].get("verdict") == "accept" and result["judge"] == "PASS" and result["check"].get("mutation"):
+            # The ledger goes into the worktree, so it is a part of the fix that the user commits.
+            rows = ledger_rows(audit, result, g["bugs"], tree)
+            ledger.upsert(tree / ledger.LEDGER, rows)
+            result["ledger_rows"] = [x["id"] for x in rows]
         ctx.save(rid, result)
         set_owner(ctx, tree, rid)
         return result, True
@@ -2122,7 +2176,8 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
     rows = [{"slug": r["slug"], "worktree": r["tree"], "branch": r["branch"], "bugs": r["bugs"],
              "flow_status": r.get("status"), "diffstat": r.get("diffstat"), "new_files": r.get("new_files"),
              "check": (r.get("check") or {}).get("verdict"), "check_problems": (r.get("check") or {}).get("problems"),
-             "judge": r.get("judge"), "error": r.get("error")} for r in records]
+             "judge": r.get("judge"), "error": r.get("error"),
+             "test_strength": mutation_numbers(r.get("check") or {}), "ledger_rows": r.get("ledger_rows")} for r in records]
     # As `accepted_fixes`: a fix that the judge did not pass is not accepted.
     ok = all(not r.get("error") and (r.get("check") or {}).get("verdict") == "accept" and r.get("judge") == "PASS"
              for r in records)
@@ -2477,13 +2532,19 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_parti
         rows.append(row)
     open_rows = [r for r in rows if r["state"] == "open"]
     unreviewed = not_reviewed(ctx)
-    ok = not incomplete and not open_rows and (allow_partial or not unreviewed)
+    # The regression ledger of the repository: at the checked commit, else in the work tree of the repository. A row
+    # whose function changed after the last run of its test (stale), or whose test failed (broken), fails the gate.
+    repo_path = Path(audit["repo"])
+    led = ledger.gate_check(ledger.commit_reader(repo_path, commit) if commit else ledger.tree_reader(repo_path))
+    ok = not incomplete and not open_rows and (allow_partial or not unreviewed) and not led["failing"]
     report = {"command": "gate", "ok": ok, "verdict": "pass" if ok else "fail", "audited_commit": audit["commit"],
               "checked_commit": commit, "targets": status["targets"],
               "coverage": {"not_reviewed": len(unreviewed), "allow_partial": allow_partial},
               "not_reviewed": unreviewed, "confirmed_bugs": len(confirmed),
               "closed": sum(1 for r in rows if r["state"] == "closed"), "waived": sum(1 for r in rows if r["state"] == "waived"),
               "open": open_rows, "incomplete": incomplete, "bugs": rows,
+              "ledger": {"counts": led["counts"], "failing": led["failing"],
+                         "fix": "run `hpf ledger run --stale` in the repository, then commit the ledger" if led["failing"] else None},
               "note": "A pass says that each bug that two verifier agents confirmed is closed or waived. It is not a proof that the code has no bug."}
     if "outside_claims" in status:
         report["outside_claims"] = status["outside_claims"]

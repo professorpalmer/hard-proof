@@ -992,7 +992,8 @@ def fix_folder(root: Path, files: list) -> Path:
 
 
 def run_fix(out: Path, runner, only=None, rules=None) -> dict:
-    return commands.cmd_fix(commands.Context(out, runner), None, only, None, None, rules)
+    # The fake worker writes an empty test file, so the red run and the mutation check are off (hpflow 0.9).
+    return commands.cmd_fix(commands.Context(out, runner), None, only, None, None, rules, mutants=0)
 
 
 class FixReuseTest(unittest.TestCase):
@@ -1082,7 +1083,7 @@ class FixWaiverTest(unittest.TestCase):
             (repo / "later.txt").write_text("x\n")
             git(repo, "add", "-A")
             git(repo, "commit", "-q", "-m", "b")
-            r = commands.cmd_fix(commands.Context(out, MarkRunner()), head(repo), None, None, None, None)
+            r = commands.cmd_fix(commands.Context(out, MarkRunner()), head(repo), None, None, None, None, mutants=0)
             self.assertEqual((r["worker_runs"], r["worktrees"][0]["bugs"]), (1, ["A"]))
 
     def test_a_test_beside_the_module_of_a_file_path_is_in_the_write_scope(self):
@@ -1422,37 +1423,37 @@ class InterruptedFixTest(LadderCase):
         self.start()
         self.review("claim A")
         commands.cmd_verify(self.ctx, None)
-        commands.cmd_fix(self.ctx, None, None, None, None, None)
+        commands.cmd_fix(self.ctx, None, None, None, None, None, mutants=0)
         self.assertEqual(self.gate()[:2], ("pass", ["closed"]))
 
     def test_an_interrupted_fix_run_leaves_the_bug_open(self):
         self.fixed()
         self.worker.stop = True
         with self.assertRaises(KeyboardInterrupt):
-            commands.cmd_fix(self.ctx, None, None, None, None, "other rules")
+            commands.cmd_fix(self.ctx, None, None, None, None, "other rules", mutants=0)
         self.assertEqual(self.gate()[:2], ("fail", ["open"]))
 
     def test_an_interrupted_fix_run_with_the_same_run_id_leaves_the_bug_open(self):
         self.fixed()
         self.worker.stop, self.ctx.redo = True, True
         with self.assertRaises(KeyboardInterrupt):
-            commands.cmd_fix(self.ctx, None, None, None, None, None)
+            commands.cmd_fix(self.ctx, None, None, None, None, None, mutants=0)
         self.assertEqual(self.gate()[:2], ("fail", ["open"]))
         # The next call without --redo does not reuse the stored record over the unfixed worktree.
         self.worker.stop, self.ctx.redo = False, False
-        r = commands.cmd_fix(self.ctx, None, None, None, None, None)
+        r = commands.cmd_fix(self.ctx, None, None, None, None, None, mutants=0)
         self.assertEqual((r["worker_runs"], r["reused"]), (1, 0))
         self.assertEqual(self.gate()[:2], ("pass", ["closed"]))
 
     def test_a_finished_fix_run_with_the_same_run_id_is_reused(self):
         self.fixed()
-        r = commands.cmd_fix(self.ctx, None, None, None, None, None)
+        r = commands.cmd_fix(self.ctx, None, None, None, None, None, mutants=0)
         self.assertEqual((r["worker_runs"], r["reused"]), (0, 1))
         self.assertEqual(self.gate()[:2], ("pass", ["closed"]))
 
     def test_a_finished_second_fix_run_closes_the_bug(self):
         self.fixed()
-        commands.cmd_fix(self.ctx, None, None, None, None, "other rules")
+        commands.cmd_fix(self.ctx, None, None, None, None, "other rules", mutants=0)
         self.assertEqual(self.gate()[:2], ("pass", ["closed"]))
 
 
@@ -1733,7 +1734,7 @@ class FixKeepsUserCommitTest(unittest.TestCase):
                                           "claim_keys": keys}])
 
     def fix(self) -> dict:
-        return commands.cmd_fix(self.ctx, None, None, None, None, None)
+        return commands.cmd_fix(self.ctx, None, None, None, None, None, mutants=0)
 
     def test_a_committed_fix_stays_on_its_branch(self):
         first = self.fix()["worktrees"][0]

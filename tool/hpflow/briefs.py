@@ -118,6 +118,13 @@ IMPORT_CHECK = ("python3 -c \"import json;c=json.load(open('outside_claims.json'
 # The most outside claims about one function in one worker session.
 IMPORT_PART = 8
 
+# Three rules for the verifier, the fix worker and the judge. An outside test planted 92 bugs, and 7 of them passed
+# for these reasons. The idea comes from DeadInternetStudios/100x-engineer-skill (MIT). The text is ours.
+EDGE_RULES = """Three rules for each check of a function:
+- Try boundary values: zero, a negative value, a fraction, a value past each limit, an empty value, and None.
+- Assert each field and each output that the function changes, not only the one that the claim names.
+- Say how a refusal looks: the function raises, or it returns the input unchanged. A quiet return (None, an empty value, or a default) is not a refusal, and it must not pass as one."""
+
 VERIFY = """The folder `project/` has the current source of the product `{repo}` (Python package, tests and documentation). {head}
 
 `claims.json` lists the claims. For claim `k`, the file `claim_<k>.py` defines `run()`, which calls the function on the input of the claim, and `claims.json` has the result that `run()` gives on the current source (`result_now`). You can run a claim again: `cd project && python3 -c "import sys; sys.path.insert(0, '{imp}'); exec(open('../claim_1.py').read()); print(run())"`.
@@ -130,6 +137,8 @@ Your work: decide for each claim what it is. Read the function, its docstring an
 - `unclear`: the evidence does not decide it. Say what decision the owner must make.
 
 Be strict. A claim is `real` only when you can show the path from normal use of the product to the wrong result. A test in `project/tests` that asserts the current behavior is strong evidence for `intended`, unless the test itself conflicts with the documentation.
+
+""" + EDGE_RULES + """ A claim that the function refuses an input is `real` when the function returns quietly where its contract says that it refuses.
 
 Write one file, `verdicts.json`, in the current folder: a JSON list with one entry for each claim:
 {{"k": 1, "verdict": "real | real_unreachable | intended | unclear", "duplicate_of": null or the k of an earlier claim that states the same fault, "what_goes_wrong": "one sentence, or null", "caller": "path:line of the caller that reaches it, or null", "evidence": [{{"file": "path", "line": 12, "quote": "exact text"}}], "severity": "high | medium | low", "fix_idea": "one or two sentences, or null"}}
@@ -159,6 +168,10 @@ Your work:
 3. Write regression tests in the new file `{test_file}`: for each bug at least one test that fails on the old code and passes on the fixed code, and one test for a near input that must keep its old result.
 4. Run `{test_run}` and the existing test files that cover this module.
 
+""" + EDGE_RULES + """
+
+The check runs your test file on the code before the fix (it must fail there), and on mutants of each fixed function (small edits such as a changed comparison or a deleted statement). The test must kill at least one mutant. The check lists each mutant that survives: a survivor can be an equivalent edit, but often it shows an output that no test asserts.
+
 Rules of this repository: {rules} No emojis. Comments and docstrings in short plain sentences; a comment says why, not what. Edit `{file}` and `{test_file}`. Edit a second source file only when the same fault is in a sibling code path that must change together with it (for example a second caller that builds the same value in the same wrong way), and name each such file in your report. Edit an existing test file only when it asserts the wrong behavior. Do not commit.
 
 The check after your work: `{check}` (each repro must give a new result, the new tests and the related tests must pass). Run it yourself.
@@ -176,5 +189,6 @@ Rubric. Give FAIL when one item fails, and list each problem as `path:line - wha
 4. Each new test asserts the correct behavior and fails on the old code (read the test and the old code, or run it against `git stash`-free means: `git show HEAD:{file}`).
 5. The code follows the rules of the repository: {rules} No emojis.
 6. No existing test was weakened, except an assertion that tested the wrong behavior of one of these bugs.
+7. The new tests follow these rules. """ + EDGE_RULES + """
 
 You can run `{test_run}`. Do not edit files."""

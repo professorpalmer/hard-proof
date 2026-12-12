@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from . import adapters, briefs, outside
+from . import adapters, briefs, ledger, mutation, outside
 from . import commands as c
 from .common import DEFAULT_CONCURRENCY, StepError, UsageError, read_json
 from .direct import DirectRunner, check_template
@@ -183,6 +183,39 @@ def add_fix(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model", dest="fix_model", help=f"the fix model (default opus on claude-code): {MODEL_HELP}")
     p.add_argument("--judge-model", help=f"the judge model (default sonnet on claude-code): {MODEL_HELP}")
     p.add_argument("--rules", help="the rules of the repository for the fix worker and the judge")
+    p.add_argument("--mutants", type=whole_number, default=mutation.DEFAULT_LIMIT,
+                   help="the most mutants of each fixed function for the mutation check of the regression test "
+                        f"(default {mutation.DEFAULT_LIMIT}); 0: no red run on the old code and no mutation check")
+    p.add_argument("--seed", type=whole_number, default=mutation.DEFAULT_SEED,
+                   help=f"the seed of the sample of mutants (default {mutation.DEFAULT_SEED})")
+    p.add_argument("--mutant-timeout", type=positive_seconds, default=mutation.DEFAULT_TIMEOUT,
+                   help=f"the time limit of one test run on a mutant (default {mutation.DEFAULT_TIMEOUT:g} s); a "
+                        "timeout counts as a kill")
+
+
+def build_ledger_parser(sub: Any) -> None:
+    p = sub.add_parser("ledger", help="the regression ledger of a repository")
+    actions = p.add_subparsers(dest="action", parser_class=Parser)
+    for name in ("status", "run"):
+        a = actions.add_parser(name)
+        a.add_argument("--repo", default=".", help="the repository that holds .hpflow/ledger.json (default: here)")
+        if name == "run":
+            a.add_argument("--stale", action="store_true", help="run only the rows that do not hold")
+            a.add_argument("--python", help="the Python of {python} in the test commands (default: .venv of the "
+                                            "repository, else the Python of hpflow)")
+            a.add_argument("--timeout", type=positive_seconds, default=ledger.DEFAULT_TIMEOUT,
+                           help=f"the time limit of one test run (default {ledger.DEFAULT_TIMEOUT:g} s)")
+
+
+def run_ledger(args: argparse.Namespace) -> Dict[str, Any]:
+    repo = Path(args.repo).expanduser().resolve()
+    if not repo.is_dir():
+        raise UsageError(f"the repository {repo} is not a folder")
+    if args.action == "status":
+        return ledger.cmd_status(repo)
+    if args.action == "run":
+        return ledger.cmd_run(repo, args.stale, args.python, args.timeout)
+    raise UsageError("give a ledger action: status or run")
 
 
 def add_waive(p: argparse.ArgumentParser) -> None:
@@ -213,6 +246,7 @@ def build_parser() -> Parser:
         add_common(p)
         for add in adders:
             add(p)
+    build_ledger_parser(sub)
     return parser
 
 
@@ -244,7 +278,8 @@ def run_command(args: argparse.Namespace, ctx: c.Context) -> Dict[str, Any]:
     if cmd == "verify":
         return c.cmd_verify(ctx, args.models, read_group(ctx, getattr(args, "group", None)), args.staged)
     if cmd == "fix":
-        return c.cmd_fix(ctx, args.base, args.only, args.fix_model, args.judge_model, args.rules)
+        return c.cmd_fix(ctx, args.base, args.only, args.fix_model, args.judge_model, args.rules, args.mutants, args.seed,
+                         args.mutant_timeout)
     if cmd == "status":
         return c.cmd_status(ctx)
     if cmd == "waive":
@@ -290,14 +325,21 @@ def run_command(args: argparse.Namespace, ctx: c.Context) -> Dict[str, Any]:
             if not r.get("ok"):
                 break
         return {"command": "audit", "ok": all(s.get("ok") for s in steps) and len(steps) == len(calls), "steps": steps}
-    raise UsageError("give a command: init, targets, review, change, import, verify, fix, audit, status, waive or gate")
+    raise UsageError("give a command: init, targets, review, change, import, verify, fix, audit, status, waive, gate or "
+                     "ledger")
 
 
 def main(argv: Optional[List[str]] = None, runner: Optional[Runner] = None) -> int:
     try:
         args = build_parser().parse_args(argv)
         if not args.command:
-            raise UsageError("give a command: init, targets, review, change, import, verify, fix, audit, status, waive or gate")
+            raise UsageError("give a command: init, targets, review, change, import, verify, fix, audit, status, waive, "
+                             "gate or ledger")
+        if args.command == "ledger":
+            # The ledger belongs to the repository, not to an audit folder.
+            report = run_ledger(args)
+            print(json.dumps(report, indent=1))
+            return 0 if report.get("ok") else 1
         if args.command == "audit" and not (args.changed or args.functions or args.files or args.findings):
             raise UsageError("audit needs --changed, --function, --file or --findings")
         if args.concurrency < 1:
