@@ -215,11 +215,13 @@ def run_test(command: str, root: Path, timeout: float) -> Dict[str, Any]:
 
 
 def _declared(data: bytes) -> str:
-    """The encoding that the source `data` declares (PEP 263), else UTF-8."""
+    """The encoding that the source `data` declares (PEP 263), else UTF-8. A byte order mark gives plain UTF-8,
+    not utf-8-sig: the mark then stays in the text as U+FEFF and comes back on the encode."""
     try:
-        return tokenize.detect_encoding(io.BytesIO(data).readline)[0]
+        name = tokenize.detect_encoding(io.BytesIO(data).readline)[0]
     except SyntaxError:
         return "utf-8"
+    return "utf-8" if name == "utf-8-sig" else name
 
 
 def source_text(data: bytes) -> str:

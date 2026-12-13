@@ -532,8 +532,8 @@ class AuditRound2Test(unittest.TestCase):
         old = fixcheck.old_sources({"base": "HEAD", "test_file": "tests/test_x.py"}, repo)
         self.assertEqual(old["pkg/lat.py"], data.decode("latin-1"))
         self.assertEqual(mutation.source_bytes(old["pkg/lat.py"]), data)
-        bad = b"def f():\n    return '\xff'\n"
-        self.assertEqual(mutation.source_bytes(mutation.source_text(bad)), bad)
+        for raw in (b"def f():\n    return '\xff'\n", b"\xef\xbb\xbfdef f():\n    return 1\n"):
+            self.assertEqual(mutation.source_bytes(mutation.source_text(raw)), raw)
 
     def test_one_bad_byte_does_not_empty_the_ledger(self):
         path = self.root / "ledger.json"
