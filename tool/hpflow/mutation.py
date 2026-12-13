@@ -214,7 +214,33 @@ def run_test(command: str, root: Path, timeout: float) -> Dict[str, Any]:
             "output_digest": output_digest(text, root), "output_tail": scrub(text, root)[-800:]}
 
 
-def red_run(tree: Path, command: str, old_files: Dict[str, Optional[Any]], timeout: float) -> Dict[str, Any]:
+def _declared(data: bytes) -> str:
+    """The encoding that the source `data` declares (PEP 263), else UTF-8."""
+    try:
+        return tokenize.detect_encoding(io.BytesIO(data).readline)[0]
+    except SyntaxError:
+        return "utf-8"
+
+
+def source_text(data: bytes) -> str:
+    """The text of the source file `data` in the encoding that it declares. A byte that does not decode stays as a
+    surrogate escape, so `source_bytes` gives the same bytes back."""
+    try:
+        return data.decode(_declared(data), "surrogateescape")
+    except LookupError:
+        return data.decode("utf-8", "surrogateescape")
+
+
+def source_bytes(text: str) -> bytes:
+    """The bytes of the source `text` in the encoding that it declares: the reverse of `source_text`."""
+    raw = text.encode("utf-8", "surrogateescape")
+    try:
+        return text.encode(_declared(raw), "surrogateescape")
+    except (LookupError, UnicodeEncodeError):
+        return raw
+
+
+def red_run(tree: Path, command: str, old_files: Dict[str, Optional[str]], timeout: float) -> Dict[str, Any]:
     """Run the test on a copy of `tree` with the source files of `old_files` put back as they were before the fix
     (None: the file was not there). The test must fail there: else it does not show the bug."""
     with tempfile.TemporaryDirectory(prefix="hpflow-red-") as tmp:
@@ -227,7 +253,7 @@ def red_run(tree: Path, command: str, old_files: Dict[str, Optional[Any]], timeo
                     path.unlink()
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+                path.write_bytes(source_bytes(text))
         got = run_test(command, root, timeout)
     got["failed"] = got["exit_code"] != 0
     return got

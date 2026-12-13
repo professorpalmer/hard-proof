@@ -394,18 +394,18 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
     return result
 
 
-def old_sources(spec: Dict[str, Any], tree: Path) -> Dict[str, Optional[bytes]]:
-    """The bytes before the fix of each changed source file of the worktree (None: the file was not there). Bytes,
-    not text: a file can declare another encoding (PEP 263). The new test file and the other test files stay as the
-    fix left them."""
+def old_sources(spec: Dict[str, Any], tree: Path) -> Dict[str, Optional[str]]:
+    """The text before the fix of each changed source file of the worktree (None: the file was not there), decoded
+    with the encoding that the file declares (PEP 263). `mutation.source_bytes` gives its bytes back. The new test
+    file and the other test files stay as the fix left them."""
     base = spec.get("base") or "HEAD"
-    old: Dict[str, Optional[bytes]] = {}
+    old: Dict[str, Optional[str]] = {}
     for f in changed_files(tree) or []:
         if not f.endswith(".py") or is_test_name(f) or f == spec["test_file"]:
             continue
         code, text = git(tree, "show", f"{base}:{f}")
         # `git` keeps each byte that is not UTF-8 as a surrogate escape, so this gives the bytes of the file back.
-        old[f] = text.encode("utf-8", "surrogateescape") if code == 0 else None
+        old[f] = mutation.source_text(text.encode("utf-8", "surrogateescape")) if code == 0 else None
     return old
 
 

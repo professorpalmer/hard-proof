@@ -530,7 +530,10 @@ class AuditRound2Test(unittest.TestCase):
         git(repo, "commit", "-q", "-m", "lat")
         (repo / "pkg" / "lat.py").write_bytes(data.replace(b"\xe9", b"\xe8"))
         old = fixcheck.old_sources({"base": "HEAD", "test_file": "tests/test_x.py"}, repo)
-        self.assertEqual(old["pkg/lat.py"], data)
+        self.assertEqual(old["pkg/lat.py"], data.decode("latin-1"))
+        self.assertEqual(mutation.source_bytes(old["pkg/lat.py"]), data)
+        bad = b"def f():\n    return '\xff'\n"
+        self.assertEqual(mutation.source_bytes(mutation.source_text(bad)), bad)
 
     def test_one_bad_byte_does_not_empty_the_ledger(self):
         path = self.root / "ledger.json"
