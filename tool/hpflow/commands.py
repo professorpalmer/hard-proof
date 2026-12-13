@@ -1554,9 +1554,13 @@ def repro_matches(findings: Optional[List[Dict[str, Any]]], b: Dict[str, Any], r
 
 def given_verdicts(r: Dict[str, Any]) -> Dict[int, Dict[str, Any]]:
     """The entry of each claim number in the verdicts of a record. The last entry for a number wins. An entry whose
-    `k` is not a number names no claim."""
-    return {v["k"]: v for v in r.get("verdicts") or [] if isinstance(v, dict)
-            and isinstance(v.get("k"), int) and not isinstance(v.get("k"), bool)}
+    `k` is not a whole number names no claim. `true` is not a number, and `1.0` is claim 1 (VERIFY_CHECK takes it)."""
+    def number(k: Any) -> Optional[int]:
+        if isinstance(k, bool) or not isinstance(k, (int, float)):
+            return None
+        return int(k) if isinstance(k, int) or k.is_integer() else None
+    return {number(v.get("k")): v for v in r.get("verdicts") or []
+            if isinstance(v, dict) and number(v.get("k")) is not None}
 
 
 def unjudged(r: Dict[str, Any], claims: List[Dict[str, Any]]) -> bool:

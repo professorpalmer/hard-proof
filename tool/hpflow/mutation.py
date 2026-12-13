@@ -235,15 +235,18 @@ def source_text(data: bytes) -> str:
 
 def in_the_form_of(raw: bytes, text: str) -> bytes:
     """The bytes of the mutant `text` with the byte order mark and the line ends of the file `raw`. `mutant_files`
-    of Python gives plain line ends and no mark, and a test that reads the bytes of the file must see only the
-    mutated token change."""
-    data = source_bytes(text)
-    if b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"") and b"\r\n" not in data:
-        data = data.replace(b"\n", b"\r\n")
-    bom = b"\xef\xbb\xbf"
-    if raw.startswith(bom) and not data.startswith(bom):
-        data = bom + data
-    return data
+    of Python gives "\\n" line ends and no mark, and a test that reads the bytes of the file must see only the
+    mutated token change. So each line of the mutant gets the end of the same line of `raw` ("\\r\\n", "\\r" or
+    "\\n"). A mutant that has a "\\r" or the mark (a Rust mutant is the original text with one token changed) is in
+    the form of `raw` already."""
+    if "\r" in text or text.startswith("\ufeff"):
+        return source_bytes(text)
+    original = source_text(raw)
+    bom = original.startswith("\ufeff")
+    ends = re.findall(r"\r\n|\r|\n", original)
+    lines = text.split("\n")
+    out = [line + (ends[k] if k < len(ends) else (ends[-1] if ends else "\n")) for k, line in enumerate(lines[:-1])]
+    return source_bytes(("\ufeff" if bom else "") + "".join(out) + lines[-1])
 
 
 def source_bytes(text: str) -> bytes:

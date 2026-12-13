@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hpflow import commands, lang  # noqa: E402
 from hpflow.cli import main  # noqa: E402
+from hpflow.common import shell_quote  # noqa: E402
 
 
 def git(repo: Path, *args: str) -> str:
@@ -225,14 +226,33 @@ class FixAuditFindingsTest(unittest.TestCase):
 
     def test_a_boolean_k_names_no_claim(self):
         self.assertEqual(commands.given_verdicts({"verdicts": [{"k": True, "verdict": "real"}]}), {})
+        got = commands.given_verdicts({"verdicts": [{"k": 1.0, "verdict": "real"}, {"k": 2.5, "verdict": "real"}]})
+        self.assertEqual(got, {1: {"k": 1.0, "verdict": "real"}})
+
+    def test_a_mutant_keeps_lone_cr_and_mixed_line_ends(self):
+        from hpflow import mutation
+        self.assertEqual(mutation.in_the_form_of(b"a = 1\rb = 2\r", "a = 2\nb = 2\n"), b"a = 2\rb = 2\r")
+        self.assertEqual(mutation.in_the_form_of(b"a = 1\r\nb = 2\nc\r", "a = 2\nb = 2\nc\n"),
+                         b"a = 2\r\nb = 2\nc\r")
+        rust_mutant = "fn f() {\r\n    1\r\n}\r\n"
+        self.assertEqual(mutation.in_the_form_of(b"fn f() {\r\n    0\r\n}\r\n", rust_mutant), rust_mutant.encode())
+        with tempfile.TemporaryDirectory() as d:
+            tree = Path(d)
+            (tree / "m.py").write_bytes(b"def f(a):\r    return a + 1\r")
+            (tree / "chk.py").write_text(
+                "import sys\nd = open('m.py', 'rb').read()\nsys.exit(0 if b'\\r' in d and b'\\n' not in d else 1)\n")
+            r = mutation.kill_check(tree, "m.py", "f", shell_quote(sys.executable) + " chk.py", limit=10, seed=1, timeout=30)
+            self.assertEqual((r["mutants"], r["killed"], r["survived"]), (4, 0, 4))
 
     def test_a_mutant_keeps_the_mark_and_the_line_ends(self):
         from hpflow import mutation
-        cmd = ("python3 -c \"d=open('m.py','rb').read();"
-               "raise SystemExit(0 if d.startswith(b'\\xef\\xbb\\xbf') and b'X = 1\\r\\n' in d else 1)\"")
         with tempfile.TemporaryDirectory() as d:
             tree = Path(d)
             (tree / "m.py").write_bytes(b"\xef\xbb\xbfX = 1\r\ndef f(x):\r\n    return x + 1\r\n")
+            # A test that reads the bytes of the file: it passes only while the mark and the CRLF line ends stay.
+            (tree / "chk.py").write_text("import sys\nd = open('m.py', 'rb').read()\n"
+                                         "sys.exit(0 if d.startswith(b'\\xef\\xbb\\xbf') and b'X = 1\\r\\n' in d else 1)\n")
+            cmd = shell_quote(sys.executable) + " chk.py"
             r = mutation.kill_check(tree, "m.py", "f", cmd, limit=10, seed=1, timeout=30)
             self.assertEqual((r["killed"], r["survived"]), (0, 4))
 
