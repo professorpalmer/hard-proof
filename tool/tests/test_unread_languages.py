@@ -160,5 +160,65 @@ class SpecTest(unittest.TestCase):
         self.assertIsNone(commands.split_spec("pkg/m.py:"))
 
 
+class OtherAuditFindingsTest(unittest.TestCase):
+    """Bugs that the self-audit of this change confirmed outside the Rust reader."""
+
+    def test_an_upper_case_suffix_is_its_language(self):
+        self.assertEqual(lang.language_of("src/App.PY"), "python")
+        self.assertEqual(lang.language_of("src/lib.RS"), "rust")
+        self.assertIsNone(lang.unread_language("src/lib.RS"))
+        self.assertEqual(lang.unread_language("a.TS"), "TypeScript")
+
+    def test_a_later_verifier_that_left_a_claim_out_makes_it_mixed(self):
+        from hpflow.common import write_json
+        from hpflow.runner import Runner
+
+        class Verifiers(Runner):
+            n = 0
+
+            def run(self, graph, folder):
+                self.n += 1
+                # The first verifier says `real` for claim 1 and `intended` for claim 2. The second leaves 2 out.
+                v = [{"k": 1, "verdict": "real"}] + ([{"k": 2, "verdict": "intended"}] if self.n == 1 else [])
+                (folder / "verdicts.json").write_text(json.dumps(v))
+                return {"status": "done"}
+
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d).resolve()
+            write_json(out / "audit.json", {"commit": "c0", "repo": str(out / "repo"), "python": sys.executable})
+            (out / "src").mkdir()
+            (out / "r.py").write_text("def run():\n    return '1'\n", encoding="utf-8")
+            findings = [{"id": f"100-{n}", "run": "100", "n": n, "target": "t", "file": "a.py", "function": "f",
+                         "claim": text, "expected": "2", "result": "'1'", "grade": 1, "repro": str(out / "r.py")}
+                        for n, text in enumerate(["claim a", "claim b"], 1)]
+            write_json(out / "review.json", {"group": "function", "findings": findings})
+            commands.cmd_verify(commands.Context(out, Verifiers()), None)
+            v = json.loads((out / "verify.json").read_text())
+            self.assertEqual([(c["k"], c["class"]) for c in v["claims"]], [(1, "confirmed"), (2, "mixed")])
+
+    def test_an_extra_path_that_holds_a_crate_is_one_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "r"
+            (repo / "pkg").mkdir(parents=True)
+            (repo / "tests" / "sub").mkdir(parents=True)
+            (repo / "pkg" / "__init__.py").write_text("")
+            (repo / "tests" / "sub" / "Cargo.toml").write_text("")
+            git(repo, "init", "-q")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "i")
+            r = commands.cmd_init(commands.Context(Path(d) / "out", None), str(repo), "HEAD", None, sys.executable, None)
+            self.assertEqual(r["audit"]["paths"], ["pkg", "tests"])
+
+    def test_the_mutation_check_keeps_a_declared_encoding(self):
+        from hpflow import mutation
+        with tempfile.TemporaryDirectory() as d:
+            tree = Path(d)
+            raw = "# -*- coding: latin-1 -*-\ndef f(x):\n    # caf\xe9\n    return x + 1\n".encode("latin-1")
+            (tree / "m.py").write_bytes(raw)
+            r = mutation.kill_check(tree, "m.py", "f", "true", limit=3)
+            self.assertEqual((r.get("error"), r["mutants"]), (None, 3))
+            self.assertEqual((tree / "m.py").read_bytes(), raw)
+
+
 if __name__ == "__main__":
     unittest.main()

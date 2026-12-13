@@ -269,7 +269,10 @@ def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFA
     A failed run or a timeout kills the mutant. The result has the counts, the seed, each survivor and the first
     killed mutant as red evidence. `score` counts a timeout as a kill. `score_without_timeouts` leaves the timeouts
     out of the two sides of the ratio."""
-    source = (tree / file).read_text(encoding="utf-8")
+    # The encoding that the file declares (PEP 263): a mutant and the restored file keep it, so the bytes of each line
+    # that the mutant does not change stay as they were.
+    raw = (tree / file).read_bytes()
+    source = source_text(raw)
     result: Dict[str, Any] = {"function": f"{file}:{name}", "nth": nth, "seed": seed, "limit": limit, "timeout_seconds": timeout}
     # A Rust mutant is made from tokens, so it can fail to compile: the test command then gives `rust.BUILD_FAILED`,
     # and the mutant is invalid, not killed. Each Rust mutant is a new build, so the limit is lower.
@@ -299,7 +302,7 @@ def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFA
                 invalid += 1
                 invalids.append({"mutant": m["desc"], "why": m["invalid"][:200]})
                 continue
-            target.write_text(m["source"], encoding="utf-8")
+            target.write_bytes(source_bytes(m["source"]))
             got = run_test(command, root, timeout)
             if log:
                 log(f"{m['desc']}: exit {got['exit_code']}")
@@ -315,7 +318,7 @@ def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFA
             timeouts += got["timed_out"]
             if first_kill is None:
                 first_kill = dict(got, mutant=m["desc"])
-        target.write_text(source, encoding="utf-8")
+        target.write_bytes(raw)
     valid = killed + survived
     result.update(sites=n_sites, mutants=len(mutants), killed=killed, survived=survived, invalid=invalid,
                   timeouts=timeouts, survivors=survivors, invalid_mutants=invalids, first_kill=first_kill,

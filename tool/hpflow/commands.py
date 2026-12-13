@@ -270,7 +270,7 @@ def init_locked(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], p
         if not paths:
             raise UsageError("no package folder (a folder with __init__.py at the top level or below --import-root, "
                              "or a folder with a Rust crate) found: give --paths, and --import-root for a layout such as src/")
-        paths += [p for p in EXTRA_PATHS if present(p)]
+        paths += [p for p in EXTRA_PATHS if present(p) and p not in paths]
     # The paths whose changes are targets. The snapshot also needs the files of a cargo build: each crate folder of
     # the workspace and its manifest files. They are not targets unless the paths name them.
     review_paths = list(paths)
@@ -1654,7 +1654,9 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
             # A verdict that is not a text (a list, an object) is no verdict: the claim is mixed and the run failed.
             verdicts = {m: (v or {}).get("verdict") if isinstance((v or {}).get("verdict"), str) else None
                         for m, v in details.items()}
-            cls = verdict_class(verdicts, len(mids), staged)
+            # The shortcut of a staged run is only for a group in which the later verifiers did not run. When they
+            # ran and left a claim out, that claim is mixed: its verification is not complete.
+            cls = verdict_class(verdicts, len(mids), staged and not any(m in mine for m in mids[1:]))
             row = {"id": c["id"], "k": c["k"], "target": c["target"], "file": c["file"], "function": c["function"],
                    "claim": c["claim"], "source": c.get("source") or REVIEW_SOURCE, "result_now": c["result"],
                    "result_flags": run_flags(c.get("run_result") or {}),

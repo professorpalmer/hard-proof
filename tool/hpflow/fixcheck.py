@@ -453,8 +453,7 @@ def rust_crate_tests(spec: Dict[str, Any], tree: Path, files: List[str], problem
     from . import rust
     seen = set()
     for f in dict.fromkeys(files):
-        if not (tree / f).exists():
-            continue
+        # A deleted or renamed file counts too: the crate that held it is found from its folder.
         found = rust.crate_of(tree, f)
         key = (found[0], tuple(rust.target_args(found[1], f, tree))) if found else None
         if key is None or key in seen:

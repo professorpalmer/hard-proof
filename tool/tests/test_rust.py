@@ -263,7 +263,7 @@ class RustLadderTest(RustCase):
         self.assertIn('#[path = "calc_hpfix_test.rs"]', build["nodes"][0]["task"])
         # The ledger row runs the regression test with plain cargo.
         ledger = json.loads((Path(w["worktree"]) / ".hpflow" / "ledger.json").read_text())
-        self.assertEqual(ledger["rows"][0]["test_command"], "cargo test -p tiny --lib -- calc_hpfix_test::")
+        self.assertEqual(ledger["rows"][0]["test_command"], "cargo test -p tiny --lib -- calc::calc_hpfix_test::")
         # The gate closes the bug on the commit of the fix: the repro gives a new result there.
         tree = Path(w["worktree"])
         git(tree, "add", "-A")
@@ -302,6 +302,101 @@ class RustLadderTest(RustCase):
         got = rust.run_repro(tree, broken, "src/calc.rs", home, 60, target)
         self.assertEqual((got["ok"], got["error"], got["before_run"]), (False, "no build", True))
         self.assertIn("missing_function", got["message"])
+
+
+    def test_a_crate_with_no_lock_file_builds(self):
+        tree = self.out / "t"
+        shutil.copytree(self.repo, tree, ignore=shutil.ignore_patterns(".git", "Cargo.lock"))
+        repro = self.out / "r.rs"
+        repro.write_text(REPRO)
+        got = rust.run_repro(tree, repro, "src/calc.rs", self.out / "home", 60, self.out / "cargo")
+        self.assertEqual(got, {"ok": True, "result": "0"})
+
+
+class AuditFindingsTest(unittest.TestCase):
+    """The bugs that the self-audit of this change confirmed. Each test failed on the first version of rust.py."""
+
+    def test_cfg_predicates_that_hold_only_in_tests(self):
+        for attr, want in (("#[cfg(test)]", True), ("#[cfg(all(unix, test))]", True), ("#[cfg(any(test, test))]", True),
+                           ("#[cfg(testing)]", False), ("#[cfg(test_utils)]", False), ("#[cfg(not(test))]", False),
+                           ("#[cfg(any(test, feature = \"x\"))]", False), ("#[tokio::test(flavor = \"x\")]", True)):
+            self.assertEqual(rust._test_attr(attr), want, attr)
+        fns = rust.functions_of("#[cfg(testnet)]\nfn connect() {}\n#[cfg(all(unix, test))]\nfn t() {}\n")
+        self.assertEqual([(f["function"], f["test"]) for f in fns], [("connect", False), ("t", True)])
+
+    def test_two_items_on_one_line(self):
+        src = "fn g() { 1 } fn f(x: i32) -> bool { x < 5 }\n"
+        self.assertEqual(rust.function_source(src, "f"), "fn f(x: i32) -> bool { x < 5 }\n")
+        mutants, sites = rust.mutant_files(src, "g", 10, 1)
+        self.assertEqual((sites, [m["desc"] for m in mutants]), (1, ["line 1: 1 -> 0"]))
+
+    def test_a_stray_closing_bracket_does_not_parse(self):
+        self.assertFalse(rust.parses("fn f() {}\n}\n"))
+        self.assertEqual(rust.functions_of("fn f() {}\n}\n"), [])
+
+    def test_impl_headers(self):
+        def name(text):
+            t = rust.lex(text)
+            return rust._impl_name(t, 0, len(t) - 2)
+        self.assertEqual(name("impl Foo for dyn A + Send {}"), "<A + Send as Foo>")
+        self.assertEqual(name("impl X for dyn for<'a> Fn(&'a u8) {}"), "<Fn(u8) as X>")
+        fns = rust.functions_of("impl A for B<{ N }> {\n    fn y() {}\n}\nfn z() {}\n")
+        self.assertEqual([f["function"] for f in fns], ["<B as A>::y", "z"])
+
+    def test_literals_and_names(self):
+        self.assertIn(("lit", "1e+5"), [t[:2] for t in rust.lex("let x = 1e+5 - 2.5E-3;")])
+        self.assertIn(("lit", "0x1e"), [t[:2] for t in rust.lex("let x = 0x1e+5;")])
+        decomposed = "café"
+        self.assertEqual([f["function"] for f in rust.functions_of(f"fn {decomposed}() {{}}\n")], [decomposed])
+
+    def test_toml_literal_names_and_bin_folders(self):
+        self.assertEqual(rust.package_name("[package]\nname = 'demo'\n"), "demo")
+        with tempfile.TemporaryDirectory() as d:
+            crate = Path(d)
+            (crate / "src" / "bin" / "my.tool").mkdir(parents=True)
+            (crate / "Cargo.toml").write_text("[package]\nname = 'x'\n")
+            self.assertEqual(rust.crate_of(crate, "src/bin/my.tool/main.rs"), ("x", crate))
+            self.assertEqual(rust.target_args(crate, "src/bin/my.tool/main.rs", crate), ["--bin", "my.tool"])
+            self.assertEqual(rust.target_args(crate, "src/bin/one.rs", crate), ["--bin", "one"])
+
+    def test_the_user_environment_and_the_include_path(self):
+        env = rust.cargo_env(Path("/t"), {"CARGO_INCREMENTAL": "0"})
+        self.assertEqual((env["CARGO_INCREMENTAL"], env["CARGO_TARGET_DIR"]), ("0", "/t"))
+        self.assertEqual(rust.rust_string('/a/café/"q"\\\n'), '"/a/café/\\"q\\"\\\\\\u{a}"')
+
+    def test_a_module_folder_named_target_is_synced(self):
+        with tempfile.TemporaryDirectory() as d:
+            tree = Path(d) / "tree"
+            (tree / "src" / "target").mkdir(parents=True)
+            (tree / "target").mkdir()
+            f = tree / "src" / "target" / "mod.rs"
+            f.write_text("pub fn a() {}\n")
+            (tree / "target" / "out.bin").write_text("x")
+            self.assertEqual(rust.sync_times(tree, Path(d) / "cargo"), 1)
+            f.write_text("pub fn b() {}\n")
+            os.utime(f, (1000, 1000))
+            self.assertEqual(rust.sync_times(tree, Path(d) / "cargo"), 1)
+            self.assertGreater(f.stat().st_mtime, 1000)
+
+    def test_the_test_filter_names_the_module_path(self):
+        for file, want in (("src/calc_hpfix_test.rs", "calc::calc_hpfix_test::"),
+                           ("src/lib_hpfix_test.rs", "lib_hpfix_test::"),
+                           ("crates/x/src/a/b_hpfix_test.rs", "a::b::b_hpfix_test::"),
+                           ("src/a/mod_hpfix_test.rs", "a::mod_hpfix_test::"),
+                           ("src/bin/tool_hpfix_test.rs", "tool_hpfix_test::"),
+                           ("src/bin/tool/x_hpfix_test.rs", "x::x_hpfix_test::"),
+                           ("src/bin/tool/main_hpfix_test.rs", "main_hpfix_test::")):
+            self.assertEqual(rust.test_filter(file), want, file)
+
+    def test_the_crate_of_a_deleted_file_runs_its_tests(self):
+        from hpflow import fixcheck
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d)
+            (t / "Cargo.toml").write_text('[package]\nname = "a"\n')
+            (t / "src").mkdir()
+            problems: List[str] = []
+            fixcheck.rust_crate_tests({"rust_test": "false"}, t, ["src/old.rs"], problems)
+            self.assertEqual(len(problems), 1)
 
 
 if __name__ == "__main__":

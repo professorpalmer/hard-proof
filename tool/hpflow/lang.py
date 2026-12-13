@@ -38,13 +38,13 @@ def suffix(path: str) -> str:
 
 def language_of(path: str) -> Optional[str]:
     """The language that hpflow reads in the file `path` ("python", "rust"), or None."""
-    return READ.get(PurePosixPath(path).suffix)
+    return READ.get(suffix(path))
 
 
 def unread_language(path: str) -> Optional[str]:
     """The name of the programming language of `path` when hpflow does not read it, else None. Data, documentation,
     pictures and lock files give None. A declaration file of TypeScript (`.d.ts`) holds no code."""
-    if PurePosixPath(path).suffix in READ:
+    if suffix(path) in READ:
         return None
     name = PurePosixPath(path).name.lower()
     if name.endswith((".d.ts", ".d.mts", ".d.cts")):

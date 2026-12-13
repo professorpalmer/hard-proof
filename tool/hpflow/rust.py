@@ -20,6 +20,7 @@ import random
 import re
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -38,7 +39,9 @@ class RustSyntaxError(ValueError):
 
 
 def _ident_char(c: str) -> bool:
-    return c.isalnum() or c == "_"
+    """A character that can continue an identifier: a letter, a digit, a combining mark or a connector (Rust takes
+    XID_Continue). A decomposed accent (`e` + U+0301) is then a part of the name."""
+    return c.isalnum() or c == "_" or (c > "\x7f" and unicodedata.category(c) in ("Mn", "Mc", "Pc"))
 
 
 def lex(source: str) -> List[Token]:
@@ -134,7 +137,9 @@ def lex(source: str) -> List[Token]:
             continue
         if c.isdigit():
             j = i + 1
-            while j < n and (_ident_char(text[j]) or (text[j] == "." and at(j + 1).isdigit())):
+            hexa = text.startswith(("0x", "0X"), i)
+            while j < n and (_ident_char(text[j]) or (text[j] == "." and at(j + 1).isdigit())
+                             or (text[j] in "+-" and text[j - 1] in "eE" and not hexa and at(j + 1).isdigit())):
                 j += 1
             out.append(("lit", text[i:j], start_line, start + shift, j + shift))
             i = j
@@ -183,13 +188,36 @@ def _attr_text(toks: List[Token], i: int, j: int) -> str:
     return " ".join(t[1] for t in toks[i:j + 1])
 
 
+def _needs_test(pred: str) -> bool:
+    """True when the cfg predicate `pred` (no spaces) holds only in a test build: `test`, `all(.., test, ..)`, or
+    `any(..)` with each part such. Not `testing`, not `not(test)`."""
+    m = re.fullmatch(r"(all|any|not)\((.*)\)", pred)
+    if not m:
+        return pred == "test"
+    parts, depth, cur = [], 0, ""
+    for ch in m.group(2):
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+            continue
+        depth += (ch == "(") - (ch == ")")
+        cur += ch
+    parts = [x for x in parts + [cur] if x]
+    if m.group(1) == "all":
+        return any(_needs_test(x) for x in parts)
+    if m.group(1) == "any":
+        return bool(parts) and all(_needs_test(x) for x in parts)
+    return False
+
+
 def _test_attr(attr: str) -> bool:
     """True for `#[test]`, `#[tokio::test]`, `#[cfg(test)]` and other attributes that mark test code. Not for
-    `#[cfg(not(test))]`."""
+    `#[cfg(not(test))]` or `#[cfg(testing)]`."""
     body = attr.replace(" ", "")
     if re.match(r"^#\[(\w+::)*test(\(.*\))?\]$", body):
         return True
-    return bool(re.match(r"^#\[cfg\((all\()?test", body))
+    m = re.fullmatch(r"#\[cfg\((.*)\)\]", body)
+    return bool(m) and _needs_test(m.group(1))
 
 
 def _type_name(head: List[Token]) -> str:
@@ -202,8 +230,11 @@ def _type_name(head: List[Token]) -> str:
             depth += 1
         elif _is(t, "punct", ">"):
             depth -= 1
-        elif depth == 0 and t[0] == "id" and t[1] not in ("dyn", "mut", "const", "unsafe", "impl"):
+        elif depth == 0 and t[0] == "id" and t[1] not in ("dyn", "mut", "const", "unsafe", "impl", "for"):
+            # `for` is the `for<'a>` of a higher-ranked bound.
             parts.append(t[1])
+        elif depth == 0 and _is(t, "punct", "+"):
+            parts.append(" + ")
         elif depth == 0 and _is(t, "punct", "::") and parts:
             parts.append("::")
         elif depth == 0 and t[0] == "punct" and t[1] in ("(", ")", "[", "]", ",", ";"):
@@ -244,12 +275,14 @@ def _impl_name(toks: List[Token], i: int, brace: int) -> str:
 def _items(toks: List[Token], lo: int, hi: int, prefix: str, test: bool, out: List[Dict[str, Any]]) -> None:
     """Find the fn items in toks[lo:hi], at item level of a file, a module, an impl or a trait."""
     i = lo
+    # The line and the offset of the first token of the item (its first doc comment or attribute).
     first: Optional[int] = None
+    first_at = 0
     attrs_test = False
     while i < hi:
         t = toks[i]
         if first is None:
-            first = t[2]
+            first, first_at = t[2], t[3]
         if t[0] == "doc":
             i += 1
             continue
@@ -278,14 +311,19 @@ def _items(toks: List[Token], lo: int, hi: int, prefix: str, test: bool, out: Li
             continue
         if t[0] == "id" and t[1] in ("fn", "mod", "impl", "trait"):
             kind = t[1]
-            # The body: the first `{` outside parentheses and brackets, or a `;` (no body).
-            j, depth = i + 1, 0
+            # The body: the first `{` outside parentheses, brackets and generic arguments (`B<{ N }>` is a const
+            # argument), or a `;` (no body).
+            j, angle = i + 1, 0
             while j < hi:
                 x = toks[j]
-                if x[0] == "punct" and x[1] in ("(", "["):
+                if x[0] == "punct" and (x[1] in ("(", "[") or (x[1] == "{" and angle > 0)):
                     j = _match(toks, j) + 1
                     continue
-                if x[0] == "punct" and x[1] in ("{", ";"):
+                if _is(x, "punct", "<"):
+                    angle += 1
+                elif _is(x, "punct", ">") and angle > 0:
+                    angle -= 1
+                elif x[0] == "punct" and x[1] in ("{", ";"):
                     break
                 j += 1
             if j >= hi or toks[j][1] == ";":
@@ -297,8 +335,11 @@ def _items(toks: List[Token], lo: int, hi: int, prefix: str, test: bool, out: Li
             is_test = test or attrs_test
             if kind == "fn" and name_tok and name_tok[0] == "id":
                 name = name_tok[1][2:] if name_tok[1].startswith("r#") else name_tok[1]
+                # `at`, `body`, `to`: the offsets of the item, of its `{` and after its `}`. Two items can share
+                # a line, so the source of a function and its mutants come from the offsets.
                 out.append({"function": prefix + name, "start": first if first is not None else t[2],
-                            "end": toks[end][2], "test": is_test})
+                            "end": toks[end][2], "test": is_test, "at": first_at if first is not None else t[3],
+                            "body": toks[j][3], "to": toks[end][4]})
             elif kind == "mod" and name_tok and name_tok[0] == "id":
                 _items(toks, j + 1, end, prefix + name_tok[1] + "::", is_test, out)
             elif kind == "trait" and name_tok and name_tok[0] == "id":
@@ -314,6 +355,9 @@ def _items(toks: List[Token], lo: int, hi: int, prefix: str, test: bool, out: Li
             if t[1] == "{":
                 first, attrs_test = None, False
             continue
+        if t[0] == "punct" and t[1] in ("}", ")", "]"):
+            # A closing bracket at item level closes nothing: a stray `}` of a bad merge.
+            raise RustSyntaxError(f"a {t[1]!r} at line {t[2]} closes nothing")
         if _is(t, "punct", ";"):
             first, attrs_test = None, False
         i += 1
@@ -359,8 +403,7 @@ def function_source(source: str, name: str, nth: int = 1) -> Optional[str]:
     fn = find(source, name, nth)
     if fn is None:
         return None
-    lines = source.lstrip("﻿").replace("\r\n", "\n").split("\n")
-    return "\n".join(lines[fn["start"] - 1:fn["end"]]) + "\n"
+    return source[fn["at"]:fn["to"]].replace("\r\n", "\n") + "\n"
 
 
 # ---------------------------------------------------------------- mutants
@@ -373,19 +416,8 @@ WORDS = {"true": "false", "false": "true"}
 
 
 def _body_tokens(source: str, fn: Dict[str, Any]) -> List[Token]:
-    """The tokens of the body of the function `fn`: after its first `{` outside parentheses."""
-    toks = [t for t in lex(source) if fn["start"] <= t[2] <= fn["end"]]
-    i = next(k for k, t in enumerate(toks) if _is(t, "id", "fn"))
-    depth = 0
-    for k in range(i, len(toks)):
-        x = toks[k]
-        if x[0] == "punct" and x[1] in ("(", "["):
-            depth += 1
-        elif x[0] == "punct" and x[1] in (")", "]"):
-            depth -= 1
-        elif depth == 0 and _is(x, "punct", "{"):
-            return toks[k + 1:]
-    return []
+    """The tokens of the body of the function `fn`, between its `{` and its `}`."""
+    return [t for t in lex(source) if fn["body"] < t[3] and t[4] < fn["to"]]
 
 
 def mutant_files(source: str, name: str, limit: int, seed: int, nth: int = 1) -> Tuple[List[Dict[str, Any]], int]:
@@ -437,9 +469,10 @@ def package_name(manifest: str) -> Optional[str]:
         if m:
             table = m.group(1)
             continue
-        m = re.match(r'^name\s*=\s*"([^"]+)"', line)
+        # A basic string ("name") or a literal string ('name'): TOML has both.
+        m = re.match(r"""^name\s*=\s*(?:"([^"]+)"|'([^']+)')""", line)
         if m and table == "package":
-            return m.group(1)
+            return m.group(1) or m.group(2)
     return None
 
 
@@ -466,7 +499,8 @@ def target_args(crate_dir: Path, file: str, tree: Path) -> List[str]:
     `src/bin/<name>`, or each binary when the crate has no library."""
     rel = PurePosixPath((tree / file).relative_to(crate_dir).as_posix())
     if rel.parts[:2] == ("src", "bin") and len(rel.parts) >= 3:
-        return ["--bin", PurePosixPath(rel.parts[2]).stem]
+        # `src/bin/name.rs`, or a folder `src/bin/name/` (whose name can hold a dot).
+        return ["--bin", PurePosixPath(rel.parts[2]).stem if len(rel.parts) == 3 else rel.parts[2]]
     if rel == PurePosixPath("src/main.rs"):
         return ["--bins"]
     manifest = (crate_dir / "Cargo.toml").read_text(encoding="utf-8", errors="replace")
@@ -482,15 +516,27 @@ def cargo_env(target_dir: Path, base: Optional[Dict[str, str]] = None) -> Dict[s
     env = dict(os.environ if base is None else base)
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["CARGO_BUILD_BUILD_DIR"] = str(target_dir)
-    env.pop("CARGO_INCREMENTAL", None)
     return env
 
 
-def build_tests(tree: Path, crate: str, args: List[str], target_dir: Path,
-                timeout: float = BUILD_TIMEOUT) -> Tuple[Optional[List[str]], str]:
+def has_lock_file(tree: Path, crate_dir: Path) -> bool:
+    """True when the crate folder or a folder above it in `tree` (its workspace root) has a Cargo.lock."""
+    here = crate_dir
+    while True:
+        if (here / "Cargo.lock").is_file():
+            return True
+        if here == tree or tree not in here.parents:
+            return False
+        here = here.parent
+
+
+def build_tests(tree: Path, crate: str, args: List[str], target_dir: Path, timeout: float = BUILD_TIMEOUT,
+                crate_dir: Optional[Path] = None) -> Tuple[Optional[List[str]], str]:
     """Build the test binaries of one target of a crate. (paths of the test executables, compiler messages), or
     (None, the messages) when the build fails."""
-    cmd = ["cargo", "test", "-p", crate, *args, "--no-run", "--locked", "--message-format=json-diagnostic-short"]
+    # `--locked` keeps the lock file of the tree as it is. A crate with no lock file gets one from cargo.
+    locked = ["--locked"] if has_lock_file(tree, crate_dir or tree) else []
+    cmd = ["cargo", "test", "-p", crate, *args, "--no-run", *locked, "--message-format=json-diagnostic-short"]
     sync_times(tree, target_dir)
     code, out, err = run_group(cmd, tree, timeout, env=cargo_env(target_dir))
     exes, messages = [], []
@@ -512,11 +558,24 @@ def build_tests(tree: Path, crate: str, args: List[str], target_dir: Path,
     return exes, ""
 
 
+def rust_string(text: str) -> str:
+    """`text` as a Rust string literal. JSON escapes are not Rust escapes: Rust writes `\\u{e9}`, not `\\u00e9`."""
+    out = []
+    for ch in text:
+        if ch in ('"', "\\"):
+            out.append("\\" + ch)
+        elif ord(ch) < 0x20 or ord(ch) == 0x7f:
+            out.append(f"\\u{{{ord(ch):x}}}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
 def wrapper(snippet: Path, module: str) -> str:
     """The module that hpflow adds at the end of the file of the function. It includes the repro file, calls its
     `run()` and writes the result to the file that HPF_RESULT_FILE names, as JSON. A panic of `run()` is the result
     `{"ok": false, "error": "panic"}`."""
-    path = json.dumps(str(snippet.resolve()))
+    path = rust_string(str(snippet.resolve()))
     return f'''
 
 #[cfg(test)]
@@ -565,7 +624,8 @@ def target_dir_of(out: Path) -> Path:
     return out / "cargo"
 
 
-# The folders that `sync_times` does not read.
+# The folders at the root of a tree that `sync_times` does not read. Below the root a folder with such a name can be
+# a module (`src/target/`), so only `.git` is left out there.
 SYNC_SKIP = {".git", "target", "node_modules", ".hpflow"}
 
 
@@ -582,7 +642,7 @@ def sync_times(tree: Path, target_dir: Path) -> int:
     now: Dict[str, str] = {}
     changed = 0
     for root, dirs, files in os.walk(tree):
-        dirs[:] = [d for d in dirs if d not in SYNC_SKIP]
+        dirs[:] = [d for d in dirs if d != ".git" and not (root == str(tree) and d in SYNC_SKIP)]
         for name in files:
             path = Path(root) / name
             if path.is_symlink() or not path.is_file():
@@ -628,7 +688,7 @@ def run_repro(tree: Path, snippet: Path, file: Optional[str], home: Path, timeou
     home.mkdir(parents=True, exist_ok=True)
     try:
         source_file.write_bytes(original + wrapper(snippet, module).encode("utf-8"))
-        exes, messages = build_tests(tree, crate, target_args(crate_dir, file, tree), target_dir)
+        exes, messages = build_tests(tree, crate, target_args(crate_dir, file, tree), target_dir, crate_dir=crate_dir)
         if exes is None:
             # The function can be gone (a rename) or the repro can be wrong. Either way it did not reach the code.
             return {"ok": False, "error": "no build", "message": messages, "before_run": True}
@@ -666,8 +726,22 @@ def run_repro(tree: Path, snippet: Path, file: Optional[str], home: Path, timeou
 
 
 def test_filter(test_file: str) -> str:
-    """The cargo test filter of the tests of a regression test file `<stem>_hpfix_test.rs`: its module path part."""
-    return PurePosixPath(test_file).stem + "::"
+    """The cargo test filter of the tests of a regression test file `<stem>_hpfix_test.rs`: its module path from the
+    root of the crate, for the usual layout (`src/a/b.rs` is `a::b`). The test module is a child of the module of
+    the fixed file. A filter matches a part of a test name, so the whole path keeps out a module that only ends with
+    the same name (`xcalc_hpfix_test`)."""
+    p = PurePosixPath(test_file)
+    fixed = p.stem[:-len("_hpfix_test")] if p.stem.endswith("_hpfix_test") else p.stem
+    parts = list(p.parts[:-1])
+    parts = parts[len(parts) - parts[::-1].index("src"):] if "src" in parts else []
+    root = fixed in ("lib", "main")
+    if parts[:1] == ["bin"]:
+        # `src/bin/name.rs` and `src/bin/name/main.rs` are crate roots. Below `src/bin/name/` the modules start.
+        root = len(parts) == 1 or (len(parts) == 2 and fixed == "main")
+        parts = parts[2:]
+    if not root and fixed != "mod":
+        parts.append(fixed)
+    return "::".join(parts + [p.stem]) + "::"
 
 
 def test_file_for(file: str) -> str:
@@ -691,7 +765,7 @@ def cargo_test(tree: Path, file: str, filter_text: Optional[str], target_dir: Pa
         return {"exit_code": BUILD_FAILED, "output": f"no crate holds {file}"}
     crate, crate_dir = found
     args = target_args(crate_dir, file, tree)
-    exes, messages = build_tests(tree, crate, args, target_dir)
+    exes, messages = build_tests(tree, crate, args, target_dir, crate_dir=crate_dir)
     if exes is None:
         return {"exit_code": BUILD_FAILED, "output": messages}
     total, outputs = 0, []
