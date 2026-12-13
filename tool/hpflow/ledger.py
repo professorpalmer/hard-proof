@@ -34,7 +34,8 @@ def load(path: Path) -> Dict[str, Any]:
     """The ledger at `path`, read as `gate_check` reads it from a commit. A byte that is not UTF-8 becomes U+FFFD:
     one bad byte must not make the rows go away."""
     try:
-        text: Optional[str] = path.read_bytes().decode("utf-8", errors="replace")
+        # utf-8-sig: a byte order mark at the start is not a part of the JSON.
+        text: Optional[str] = path.read_bytes().decode("utf-8-sig", errors="replace")
     except OSError:
         text = None
     return parse_text(text)

@@ -488,6 +488,7 @@ class AuditRound2Test(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    @unittest.skipIf(sys.platform == "win32", "a link with no .exe name to python.exe does not run on Windows")
     def test_a_relative_python_is_the_path_of_the_caller(self):
         import os
         repo = make_repo(self.root, FIXED)
@@ -585,3 +586,11 @@ class AuditRound2Test(unittest.TestCase):
         b = 'class C:\n    def m(self):\n        return """x\n      b"""\n'
         self.assertNotEqual(mutation.source_hash(mutation.function_source(a, "C.m")),
                             mutation.source_hash(mutation.function_source(b, "C.m")))
+
+
+class AuditRound3Test(unittest.TestCase):
+    def test_a_ledger_with_a_byte_order_mark_keeps_its_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "l.json"
+            path.write_bytes(b'\xef\xbb\xbf{"version": 1, "rows": [{"id": "a"}]}')
+            self.assertEqual(ledger.load(path)["rows"], [{"id": "a"}])
