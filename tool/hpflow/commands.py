@@ -653,8 +653,10 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
                 continue
             if not lang.language_of(path):
                 name = lang.unread_language(f["new"]) if f["new"] else None
-                if name and not is_test_file(f["new"]):
+                if name and not is_test_file(f["new"]) and not in_paths(f["new"], list(EXTRA_PATHS)):
                     # Code that no reviewer reads: a row that is not reviewed, so the gate does not pass on it.
+                    # The extra paths (`docs`, ...) are context of the audit, not code under audit: a site script in
+                    # `docs/` changes in each release and gives no row.
                     skipped.append({"file": f["new"], "function": None, "reason": f"{UNREAD_REASON} ({name})",
                                     "lines": [list(r) for r in f["new_ranges"]]})
                 continue

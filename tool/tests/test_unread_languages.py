@@ -102,6 +102,20 @@ class UnreadLanguageTest(unittest.TestCase):
         self.commit("change")
         self.assertEqual(self.audit(paths=("pkg",))["skipped"], [])
 
+    def test_a_script_in_the_docs_folder_leaves_no_row(self):
+        # Each Marionette release changes the version in `docs/assets/site.js`. `init` adds `docs` as an extra path
+        # (context of the audit, not code under audit), so a release gate must not fail on that file.
+        self.write("docs/assets/site.js", "const v = '1';\n")
+        self.commit("site")
+        self.base = git(self.repo, "rev-parse", "HEAD").strip()
+        self.write("docs/assets/site.js", "const v = '2';\n")
+        self.commit("change")
+        commands.cmd_init(self.ctx(), str(self.repo), "HEAD", None, sys.executable, None)
+        self.assertIn("docs", commands.review_paths(json.loads((self.out / "audit.json").read_text())))
+        targets = commands.cmd_targets(self.ctx(), f"{self.base}..HEAD", None, None, 150, None)
+        self.assertEqual(targets["skipped"], [])
+        self.assertEqual(self.gate()["verdict"], "pass")
+
     def test_a_waiver_of_the_owner_accepts_one_file_and_not_the_others(self):
         self.write("web/app.ts", "export function g(x: number): number {\n  return x + 1;\n}\n")
         self.write("svc/main.go", "package main\n\nfunc h(x int) int {\n\treturn x + 1\n}\n")

@@ -361,7 +361,7 @@ class AuditFindingsTest(unittest.TestCase):
 
     def test_the_user_environment_and_the_include_path(self):
         env = rust.cargo_env(Path("/t"), {"CARGO_INCREMENTAL": "0"})
-        self.assertEqual((env["CARGO_INCREMENTAL"], env["CARGO_TARGET_DIR"]), ("0", "/t"))
+        self.assertEqual((env["CARGO_INCREMENTAL"], env["CARGO_TARGET_DIR"]), ("0", str(Path("/t"))))
         self.assertEqual(rust.rust_string('/a/café/"q"\\\n'), '"/a/café/\\"q\\"\\\\\\u{a}"')
 
     def test_a_module_folder_named_target_is_synced(self):

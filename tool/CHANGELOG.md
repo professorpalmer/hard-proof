@@ -1,6 +1,6 @@
 # Changelog of hpflow
 
-## Unreleased
+## 0.10.0 (2026-12-13)
 
 - No pass on code that hpflow does not read. Before, `targets --changed`
   skipped each file whose name does not end in `.py`, so a range that changed
@@ -41,6 +41,10 @@
   this step cargo can take changed code as fresh. Delete `<out>/cargo` when
   the audit is done: it holds a full build.
 - `change` (the change review) stays Python only.
+- The extra paths of `init` (`docs`, `tests`, `README.md`,
+  `pyproject.toml`) give no unread-language row. They are context of the
+  audit. Before this, a release that changed the site script
+  `docs/assets/site.js` failed the gate.
 
 ## 0.9.0 (2026-12-12)
 
