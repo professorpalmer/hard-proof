@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -215,7 +216,12 @@ def run_ledger(args: argparse.Namespace) -> Dict[str, Any]:
         raise UsageError(f"the repository {repo} is not a folder")
     if args.action == "status":
         return ledger.cmd_status(repo)
-    return ledger.cmd_run(repo, args.stale, args.python, args.timeout)
+    python = args.python
+    if python and (os.sep in python or "/" in python):
+        # The test runs in the repository, so a relative path of the caller must be absolute first.
+        # Not resolve(): a venv Python is a link, and its target has no packages of the venv.
+        python = os.path.abspath(os.path.expanduser(python))
+    return ledger.cmd_run(repo, args.stale, python, args.timeout)
 
 
 def add_waive(p: argparse.ArgumentParser) -> None:

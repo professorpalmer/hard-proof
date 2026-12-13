@@ -31,7 +31,7 @@ DEFAULT_TIMEOUT = 60.0
 SKIP_PARTS = (".git", ".hg", ".venv", "venv", "node_modules", ".tox", ".nox", "__pycache__", ".pytest_cache",
               ".mypy_cache", ".ruff_cache", ".hpflow")
 # The time of a test run changes from run to run, so the output digest does not hold it.
-TIMES = re.compile(r"\b\d+(\.\d+)?\s?(s|sec|seconds)\b")
+TIMES = re.compile(r"\b\d+(\.\d+)?\s?(ms|msec|milliseconds|s|sec|seconds)\b")
 
 
 def _block_parts(node: ast.AST) -> List[ast.stmt]:
@@ -72,10 +72,28 @@ def find_def(tree: ast.Module, name: str, nth: int = 1) -> Optional[ast.AST]:
     return found[nth - 1][2] if 0 < nth <= len(found) else None
 
 
+def _token_facts(text: str) -> Tuple[List[Tuple[int, int]], set]:
+    """The positions of each `@` token, and the line numbers that are inside a string that spans lines (not its
+    first line). Empty when the text does not tokenize."""
+    ats: List[Tuple[int, int]] = []
+    inside: set = set()
+    spans = (tokenize.STRING, getattr(tokenize, "FSTRING_MIDDLE", -1), getattr(tokenize, "TSTRING_MIDDLE", -1))
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.exact_type == tokenize.AT:
+                ats.append(tok.start)
+            elif tok.type in spans and tok.end[0] > tok.start[0]:
+                inside.update(range(tok.start[0] + 1, tok.end[0] + 1))
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return ats, inside
+
+
 def function_source(source: str, name: str, nth: int = 1) -> Optional[str]:
-    """The text of definition `nth` of `name`, with its decorators and plain line ends. The indent of its first line
-    goes away from each line that starts with it. No other space changes: a space at a line end can be a part of a
-    string. None when the file does not parse or has no such definition."""
+    """The text of definition `nth` of `name`, from the `@` of its first decorator, with plain line ends. The indent
+    of its first line goes away from each line that starts with it, except a line inside a string that spans lines:
+    that line is a part of the value. No other space changes. None when the file does not parse or has no such
+    definition."""
     text = source.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     try:
         tree = ast.parse(text)
@@ -84,30 +102,41 @@ def function_source(source: str, name: str, nth: int = 1) -> Optional[str]:
     node = find_def(tree, name, nth)
     if node is None:
         return None
+    ats, inside = _token_facts(text)
+    # The parse gives the line of a decorator expression, and `@(` can stand on a line of its own before it.
+    start = min([node.lineno] + [max([p[0] for p in ats if p < (d.lineno, d.col_offset)], default=d.lineno)
+                                 for d in node.decorator_list])
     lines = text.split("\n")
-    start = min([node.lineno] + [d.lineno for d in node.decorator_list])
-    part = lines[start - 1:node.end_lineno]
-    indent = part[0][:len(part[0]) - len(part[0].lstrip())]
-    return "\n".join(line[len(indent):] if line.startswith(indent) else line for line in part) + "\n"
+    head = lines[start - 1]
+    indent = head[:len(head) - len(head.lstrip())]
+    return "\n".join(line[len(indent):] if line.startswith(indent) and row not in inside else line
+                     for row, line in enumerate(lines[start - 1:node.end_lineno], start=start)) + "\n"
 
 
 def indent_code(code: str, indent: str) -> str:
     """`code` with `indent` before each line, but not before a line inside a string that spans lines (a docstring):
     that line is a part of the value of the string."""
-    inside = set()
-    spans = (tokenize.STRING, getattr(tokenize, "FSTRING_MIDDLE", -1), getattr(tokenize, "TSTRING_MIDDLE", -1))
-    for tok in tokenize.generate_tokens(io.StringIO(code).readline):
-        if tok.type in spans and tok.end[0] > tok.start[0]:
-            inside.update(range(tok.start[0] + 1, tok.end[0] + 1))
+    _, inside = _token_facts(code)
     return "\n".join(line if i in inside or not line.strip() else indent + line
                      for i, line in enumerate(code.split("\n"), start=1))
+
+
+class _NegativeConstants(ast.NodeTransformer):
+    """A negative number constant as `-n`: `ast.unparse` writes it with no parentheses, so `(-1) ** x` came out as
+    `-1 ** x`, which is `-(1 ** x)`."""
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        value = node.value
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value < 0:
+            return ast.copy_location(ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=-value)), node)
+        return node
 
 
 def source_hash(text: Optional[str]) -> Optional[str]:
     return None if text is None else "sha256:" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
 
 
-def mutant_files(source: str, name: str, limit: int, seed: int) -> Tuple[List[Dict[str, Any]], int]:
+def mutant_files(source: str, name: str, limit: int, seed: int, nth: int = 1) -> Tuple[List[Dict[str, Any]], int]:
     """The mutants of the function `name` in the module text `source`.
 
     Returns (mutants, number of sites). Each mutant: `desc` and `source` (the whole new module text), or `source`
@@ -115,9 +144,9 @@ def mutant_files(source: str, name: str, limit: int, seed: int) -> Tuple[List[Di
     function has more sites."""
     text = source.lstrip("﻿").replace("\r\n", "\n").replace("\r", "\n")
     tree = ast.parse(text)
-    node = find_def(tree, name)
+    node = find_def(tree, name, nth)
     if node is None:
-        raise ValueError(f"no function {name}")
+        raise ValueError(f"no function {name}" + (f" (definition {nth})" if nth != 1 else ""))
     fn = copy.deepcopy(node)
     fn.decorator_list = []
     all_sites = mutate.sites(fn)
@@ -131,6 +160,7 @@ def mutant_files(source: str, name: str, limit: int, seed: int) -> Tuple[List[Di
     for site in chosen:
         try:
             new, desc = mutate.apply(fn, site)
+            new = ast.fix_missing_locations(_NegativeConstants().visit(new))
             body = indent_code(ast.unparse(new), indent)
         except Exception as e:  # noqa: BLE001 - a mutant that cannot be made is invalid, not a crash of the check
             out.append({"desc": f"site {site.index} {site.op}", "source": None, "invalid": f"{type(e).__name__}: {e}"})
@@ -157,8 +187,22 @@ def output_digest(out: str, root: Path) -> str:
     return "sha256:" + hashlib.sha256(TIMES.sub("<t>", text).encode("utf-8", "surrogateescape")).hexdigest()
 
 
+def _skip(folder: str, names: List[str]) -> List[str]:
+    """The entries of `folder` that a copy leaves out: bytecode, and a folder of SKIP_PARTS. A `venv` folder only
+    when it is a virtual environment: a package can have that name."""
+    out = []
+    for name in names:
+        path = Path(folder) / name
+        if name.endswith(".pyc") or name == ".git":
+            out.append(name)
+        elif name in SKIP_PARTS and path.is_dir() and not path.is_symlink():
+            if name not in ("venv", ".venv") or (path / "pyvenv.cfg").exists():
+                out.append(name)
+    return out
+
+
 def copy_tree(tree: Path, dest: Path) -> None:
-    shutil.copytree(tree, dest, symlinks=True, ignore=shutil.ignore_patterns(*SKIP_PARTS, "*.pyc"))
+    shutil.copytree(tree, dest, symlinks=True, ignore=_skip)
 
 
 def run_test(command: str, root: Path, timeout: float) -> Dict[str, Any]:
@@ -170,7 +214,7 @@ def run_test(command: str, root: Path, timeout: float) -> Dict[str, Any]:
             "output_digest": output_digest(text, root), "output_tail": scrub(text, root)[-800:]}
 
 
-def red_run(tree: Path, command: str, old_files: Dict[str, Optional[str]], timeout: float) -> Dict[str, Any]:
+def red_run(tree: Path, command: str, old_files: Dict[str, Optional[Any]], timeout: float) -> Dict[str, Any]:
     """Run the test on a copy of `tree` with the source files of `old_files` put back as they were before the fix
     (None: the file was not there). The test must fail there: else it does not show the bug."""
     with tempfile.TemporaryDirectory(prefix="hpflow-red-") as tmp:
@@ -183,23 +227,24 @@ def red_run(tree: Path, command: str, old_files: Dict[str, Optional[str]], timeo
                     path.unlink()
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8")
+                path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
         got = run_test(command, root, timeout)
     got["failed"] = got["exit_code"] != 0
     return got
 
 
 def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFAULT_LIMIT, seed: int = DEFAULT_SEED,
-               timeout: float = DEFAULT_TIMEOUT, log: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+               timeout: float = DEFAULT_TIMEOUT, log: Optional[Callable[[str], None]] = None,
+               nth: int = 1) -> Dict[str, Any]:
     """Run the test `command` on each mutant of the function `name` in `file` of `tree`.
 
     A failed run or a timeout kills the mutant. The result has the counts, the seed, each survivor and the first
     killed mutant as red evidence. `score` counts a timeout as a kill. `score_without_timeouts` leaves the timeouts
     out of the two sides of the ratio."""
     source = (tree / file).read_text(encoding="utf-8")
-    result: Dict[str, Any] = {"function": f"{file}:{name}", "seed": seed, "limit": limit, "timeout_seconds": timeout}
+    result: Dict[str, Any] = {"function": f"{file}:{name}", "nth": nth, "seed": seed, "limit": limit, "timeout_seconds": timeout}
     try:
-        mutants, n_sites = mutant_files(source, name, limit, seed)
+        mutants, n_sites = mutant_files(source, name, limit, seed, nth)
     except (SyntaxError, ValueError) as e:
         result.update(error=f"{type(e).__name__}: {e}", sites=0, mutants=0, killed=0, survived=0, invalid=0,
                       timeouts=0, survivors=[], first_kill=None, score=None, score_without_timeouts=None)

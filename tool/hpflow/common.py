@@ -171,6 +171,16 @@ class StepError(Exception):
     """A step that failed. Exit code 1."""
 
 
+def target_nth(bug: Dict[str, Any], most: int = 1000) -> int:
+    """The number of the definition of the function of `bug` among those with its name: the `nth` whose target id
+    (`make_target`) is the target of the bug. 1 when no number gives that id."""
+    for nth in range(1, most + 1):
+        identity = (bug["file"], bug["function"]) if nth == 1 else (bug["file"], bug["function"], nth)
+        if digest("target", *identity) == bug.get("target"):
+            return nth
+    return 1
+
+
 def digest(*parts: Any) -> str:
     """A name made of digits only. A digit name cannot hold a word or the name of a function."""
     # A file name from git can hold a surrogate escape of a byte that is not UTF-8.

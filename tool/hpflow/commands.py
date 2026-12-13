@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 from . import adapters, briefs, ledger, mutation, outside, slot
 from .mutation import function_source, source_hash
 from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree,
-                     decode_source, digest, disk_spelling,
+                     decode_source, digest, disk_spelling, target_nth,
                      find_python, git, git_status, is_test_file, lines_of, project_python, read_json, repro_state,
                      run_flags, run_snippet, shell_python, shell_quote, write_commit, write_json)
 from .fixcheck import CACHE_PARTS, check as fix_check, related_tests
@@ -1916,23 +1916,13 @@ def waived(waivers: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return waiver_of(waivers, b) is not None
 
 
-def target_nth(bug: Dict[str, Any], most: int = 1000) -> int:
-    """The number of the definition of the function of `bug` among those with its name: the `nth` whose target id
-    (`make_target`) is the target of the bug. 1 when no number gives that id."""
-    for nth in range(1, most + 1):
-        identity = (bug["file"], bug["function"]) if nth == 1 else (bug["file"], bug["function"], nth)
-        if digest("target", *identity) == bug.get("target"):
-            return nth
-    return 1
-
-
 def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, Any]], tree: Path) -> List[Dict[str, Any]]:
     """The ledger rows of an accepted fix: one for each fixed bug, with the hash of the fixed function, the test
     command, the red evidence and the counts of the mutation check. The time is the end of the fix run, so a second
     call with the same record gives the same rows."""
     report = (r.get("check") or {}).get("mutation") or {}
     red = report.get("red") or {}
-    kills = {k.get("function"): k for k in report.get("functions") or []}
+    kills = {(k.get("function"), k.get("nth") or 1): k for k in report.get("functions") or []}
     command = audit["test_cmd"].format(python="{python}", tests=shell_quote(r["test_file"]))
     try:
         text = (tree / r["file"]).read_text(encoding="utf-8")
@@ -1942,7 +1932,7 @@ def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, A
     for b in bugs:
         spec = f"{b['file']}:{b['function']}"
         nth = target_nth(b)
-        k = kills.get(spec) or {}
+        k = kills.get((spec, nth)) or {}
         first = k.get("first_kill") or {}
         rows.append({
             "id": f"{audit['commit'][:12]}-{b['id']}", "bug": b["id"], "function": spec,

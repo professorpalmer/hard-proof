@@ -476,3 +476,112 @@ class AuditRound1Test(unittest.TestCase):
             code = main(["ledger"])
         self.assertNotEqual(code, 0)
         self.assertIn("give a ledger action", json.loads(out.getvalue())["usage_error"])
+
+
+class AuditRound2Test(unittest.TestCase):
+    """The bugs of the second audit of hpflow 0.9.0 (the whole range, and the CI audit of the first fixes)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="hpflow-r2-")
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_a_relative_python_is_the_path_of_the_caller(self):
+        import os
+        repo = make_repo(self.root, FIXED)
+        ledger.upsert(repo / ledger.LEDGER, [{"id": "r1", "function": "pkg/mod.py:clamp", "status": "holds",
+                                              "source_hash": mutation.source_hash(mutation.function_source(FIXED, "clamp")),
+                                              "test_command": "{python} -c pass"}])
+        # A path that exists only below the caller: the repository has no bin/py.
+        here = self.root / "caller"
+        (here / "bin").mkdir(parents=True)
+        try:
+            (here / "bin" / "py").symlink_to(sys.executable)
+        except OSError:
+            self.skipTest("this system makes no links")
+        old = os.getcwd()
+        os.chdir(here)
+        try:
+            with redirect_stdout(io.StringIO()) as out:
+                code = main(["ledger", "run", "--repo", str(repo), "--python", "bin/py"])
+        finally:
+            os.chdir(old)
+        r = json.loads(out.getvalue())
+        self.assertEqual((code, r["ran"][0]["exit_code"], r["ran"][0]["status"]), (0, 0, "holds"), r)
+
+    def test_the_mutants_of_a_later_definition_change_that_definition(self):
+        src = "def f(x):\n    return x + 1\n\n\ndef f(x):\n    return x + 2\n"
+        mutants, _ = mutation.mutant_files(src, "f", 20, 1, nth=2)
+        self.assertTrue(mutants)
+        for m in mutants:
+            if m["source"] is not None:
+                self.assertTrue(m["source"].startswith("def f(x):\n    return x + 1\n"), m["desc"])
+        with self.assertRaises(ValueError):
+            mutation.mutant_files(src, "f", 20, 1, nth=3)
+
+    def test_the_old_source_of_a_latin1_file_keeps_its_bytes(self):
+        data = b"# -*- coding: latin-1 -*-\ndef f():\n    return '\xe9'\n"
+        repo = make_repo(self.root, FIXED)
+        (repo / "pkg" / "lat.py").write_bytes(data)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "lat")
+        (repo / "pkg" / "lat.py").write_bytes(data.replace(b"\xe9", b"\xe8"))
+        old = fixcheck.old_sources({"base": "HEAD", "test_file": "tests/test_x.py"}, repo)
+        self.assertEqual(old["pkg/lat.py"], data)
+
+    def test_one_bad_byte_does_not_empty_the_ledger(self):
+        path = self.root / "ledger.json"
+        path.write_bytes(b'{"version": 1, "rows": [{"id": "a\xff"}]}')
+        self.assertEqual(ledger.load(path)["rows"], [{"id": "a\ufffd"}])
+
+    def test_deep_json_is_the_empty_ledger(self):
+        self.assertEqual(ledger.parse_text("[" * 100000)["rows"], [])
+
+    def test_a_decorator_with_the_at_sign_on_its_own_line_is_in_the_source(self):
+        src = "@(\n    dec\n)\ndef f():\n    return 1\n"
+        self.assertTrue(mutation.function_source(src, "f").startswith("@(\n"))
+        other = src.replace("@(", "@ (")
+        self.assertNotEqual(mutation.source_hash(mutation.function_source(src, "f")),
+                            mutation.source_hash(mutation.function_source(other, "f")))
+
+    def test_the_commit_and_the_tree_read_a_bad_byte_the_same(self):
+        repo = make_repo(self.root, FIXED)
+        (repo / "pkg" / "bad.py").write_bytes(b"def f():\n    return '\xff'\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "bad")
+        head = git(repo, "rev-parse", "HEAD")
+        self.assertEqual(ledger.commit_reader(repo, head)("pkg/bad.py"), ledger.tree_reader(repo)("pkg/bad.py"))
+
+    def test_a_negative_constant_mutant_keeps_its_meaning(self):
+        src = "def f(x):\n    return 0 ** x\n"
+        mutants, _ = mutation.mutant_files(src, "f", 50, 1)
+        seen = 0
+        for m in mutants:
+            if m["source"] is not None and "-1" in m["desc"]:
+                ns: dict = {}
+                exec(compile(m["source"], "<m>", "exec"), ns)
+                self.assertEqual(ns["f"](2), 1, m["source"])
+                seen += 1
+        self.assertTrue(seen)
+
+    def test_a_time_in_milliseconds_is_not_in_the_digest(self):
+        root = Path("/no/such/tree")
+        self.assertEqual(mutation.output_digest("ran in 12ms", root), mutation.output_digest("ran in 40 ms", root))
+
+    def test_a_package_named_venv_is_copied(self):
+        tree = self.root / "t"
+        (tree / "pkg" / "venv").mkdir(parents=True)
+        (tree / "pkg" / "venv" / "__init__.py").write_text("x = 1\n")
+        (tree / ".venv").mkdir()
+        (tree / ".venv" / "pyvenv.cfg").write_text("home = /x\n")
+        mutation.copy_tree(tree, self.root / "copy")
+        self.assertTrue((self.root / "copy" / "pkg" / "venv" / "__init__.py").exists())
+        self.assertFalse((self.root / "copy" / ".venv").exists())
+
+    def test_the_indent_inside_a_string_stays_in_the_source(self):
+        a = 'class C:\n    def m(self):\n        return """x\n  b"""\n'
+        b = 'class C:\n    def m(self):\n        return """x\n      b"""\n'
+        self.assertNotEqual(mutation.source_hash(mutation.function_source(a, "C.m")),
+                            mutation.source_hash(mutation.function_source(b, "C.m")))

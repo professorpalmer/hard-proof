@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Collection, Dict, List, Optional, Sequence
 
 from . import mutation, slot
-from .common import (UsageError, decode_source, disk_spelling, git, git_status, project_python, repro_state, run_group,
+from .common import (UsageError, decode_source, target_nth, disk_spelling, git, git_status, project_python, repro_state, run_group,
                      run_snippet, shell_quote)
 from .ledger import LEDGER
 
@@ -394,16 +394,18 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
     return result
 
 
-def old_sources(spec: Dict[str, Any], tree: Path) -> Dict[str, Optional[str]]:
-    """The text before the fix of each changed source file of the worktree (None: the file was not there). The new
-    test file and the other test files stay as the fix left them."""
+def old_sources(spec: Dict[str, Any], tree: Path) -> Dict[str, Optional[bytes]]:
+    """The bytes before the fix of each changed source file of the worktree (None: the file was not there). Bytes,
+    not text: a file can declare another encoding (PEP 263). The new test file and the other test files stay as the
+    fix left them."""
     base = spec.get("base") or "HEAD"
-    old: Dict[str, Optional[str]] = {}
+    old: Dict[str, Optional[bytes]] = {}
     for f in changed_files(tree) or []:
         if not f.endswith(".py") or is_test_name(f) or f == spec["test_file"]:
             continue
         code, text = git(tree, "show", f"{base}:{f}")
-        old[f] = text if code == 0 else None
+        # `git` keeps each byte that is not UTF-8 as a surrogate escape, so this gives the bytes of the file back.
+        old[f] = text.encode("utf-8", "surrogateescape") if code == 0 else None
     return old
 
 
@@ -421,11 +423,13 @@ def test_strength(spec: Dict[str, Any], tree: Path) -> Dict[str, Any]:
     if not red["failed"]:
         problems.append(f"the new test file {spec['test_file']} passes on the code before the fix, so it does not show "
                         "the bug. Write a test that fails on the old code")
-    functions = list(dict.fromkeys(b["function"] for b in spec["bugs"] if b.get("function")))
+    # A name and the number of its definition: two definitions of one name are two functions.
+    functions = list(dict.fromkeys((b["function"], target_nth(dict(b, file=spec["file"])))
+                                   for b in spec["bugs"] if b.get("function")))
     kills = []
-    for name in functions:
+    for name, nth in functions:
         k = mutation.kill_check(tree, spec["file"], name, command, int(cfg.get("limit") or mutation.DEFAULT_LIMIT),
-                                int(cfg.get("seed", mutation.DEFAULT_SEED)), timeout)
+                                int(cfg.get("seed", mutation.DEFAULT_SEED)), timeout, nth=nth)
         kills.append(k)
         valid = k["killed"] + k["survived"]
         if k.get("error"):

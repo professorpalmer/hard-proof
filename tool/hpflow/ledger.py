@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .common import clean_text, git, read_json, run_group, shell_quote, venv_python, write_json
+from .common import clean_text, git, run_group, shell_quote, venv_python, write_json
 from .mutation import function_source, output_digest, source_hash
 
 LEDGER = ".hpflow/ledger.json"
@@ -31,17 +31,20 @@ def now() -> str:
 
 
 def load(path: Path) -> Dict[str, Any]:
-    data = read_json(path)
-    if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
-        return {"version": VERSION, "rows": []}
-    return data
+    """The ledger at `path`, read as `gate_check` reads it from a commit. A byte that is not UTF-8 becomes U+FFFD:
+    one bad byte must not make the rows go away."""
+    try:
+        text: Optional[str] = path.read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        text = None
+    return parse_text(text)
 
 
 def parse_text(text: Optional[str]) -> Dict[str, Any]:
+    """The ledger in `text`. A lone surrogate becomes U+FFFD. Text that is not a ledger is the empty ledger."""
     try:
-        # As `load`: a lone surrogate becomes U+FFFD, so a commit and the tree give the same rows.
         data = clean_text(json.loads(text)) if text else None
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
         return {"version": VERSION, "rows": []}
@@ -79,7 +82,7 @@ def upsert(path: Path, rows: List[Dict[str, Any]]) -> int:
 def tree_reader(root: Path) -> Reader:
     def read(rel: str) -> Optional[str]:
         try:
-            # As `commit_reader`: a byte that is not UTF-8 becomes U+FFFD, the file is not gone.
+            # A byte that is not UTF-8 becomes U+FFFD, as in `commit_reader`: the file is not gone.
             return (root / rel).read_bytes().decode("utf-8", errors="replace")
         except OSError:
             return None
@@ -89,7 +92,8 @@ def tree_reader(root: Path) -> Reader:
 def commit_reader(repo: Path, commit: str) -> Reader:
     def read(rel: str) -> Optional[str]:
         code, out = git(repo, "show", f"{commit}:{rel}")
-        return out if code == 0 else None
+        # `git` keeps a byte that is not UTF-8 as a surrogate escape. As in `tree_reader`, it becomes U+FFFD.
+        return out.encode("utf-8", "surrogateescape").decode("utf-8", errors="replace") if code == 0 else None
     return read
 
 
