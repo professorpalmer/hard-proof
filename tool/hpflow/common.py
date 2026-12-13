@@ -860,7 +860,6 @@ def apply_cost_rule(steps: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:
 
 
 def is_test_file(path: str) -> bool:
-    parts = Path(path).parts
-    name = parts[-1] if parts else path
-    return (any(p in ("tests", "test", "testing") for p in parts[:-1]) or name.startswith("test_")
-            or name.endswith("_test.py") or name == "conftest.py")
+    """True for a file that holds only tests (see `lang.is_test_path`)."""
+    from .lang import is_test_path
+    return is_test_path(Path(path).as_posix())

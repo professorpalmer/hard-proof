@@ -645,7 +645,12 @@ function, and keeps the other stored runs.
   file, removed, or over `--max`. The functions are taken in the order of
   the file names, so `--max` keeps the first files. A function that is
   skipped for a reason other than a test file or a removed function is not
-  reviewed, and `gate` fails until it is (see `gate`). An option that takes
+  reviewed, and `gate` fails until it is (see `gate`). A changed file in a
+  programming language that hpflow does not read (TypeScript, JavaScript, Go,
+  C and others, `hpflow/lang.py`) in the audit paths is one such row, with
+  the reason "hpflow does not read this language" and the changed lines.
+  Data, documentation, pictures, lock files, `.d.ts` files and test files
+  give no row. An option that takes
   a list (`--function`, `--file`, `--paths`, `--only`, `--models`,
   `--findings`) keeps the values of each time that it is given.
 - `review [--adapter NAME] [--model sonnet] [--shell | --no-shell] [--passes 1] [--repro-timeout 60] [--group file|function] [--group-size 6] [--redo-function FILE:NAME ...]`:
@@ -735,11 +740,15 @@ function, and keeps the other stored runs.
   grade, the adapters, cost and time of each step, and what is not done.
 - `waive --bug ID --reason TEXT [--by NAME]`: record in `waivers.json` that a
   confirmed bug stays as it is. A waiver needs a reason.
+  `waive --skipped FILE[:NAME] --reason TEXT [--by NAME]`: record that one
+  not-reviewed row (a file, or one function) needs no review. The gate does
+  not count it, and lists it under `waived_not_reviewed`.
 - `gate [--ref REF] [--repro-timeout 60] [--allow-partial]`: pass only when the audit is
   complete and each confirmed bug is closed or waived. The report lists each
   bug with its state and the reason. The audit is not complete when
   `targets` left code unreviewed: a function over `--max`, a function over
-  `--max-lines`, or a file that does not parse. The report gives the coverage
+  `--max-lines`, a file that does not parse, or a file in a language that
+  hpflow does not read. The report gives the coverage
   (`coverage`, `not_reviewed`), and `REPORT.md` has a section "Not reviewed".
   With `--allow-partial`, the gate can pass with code unreviewed, and the
   report still lists it. No model call. With `--ref`, each repro runs on the

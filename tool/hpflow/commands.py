@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import adapters, briefs, ledger, mutation, outside, slot
+from . import adapters, briefs, lang, ledger, mutation, outside, slot
 from .mutation import function_source, source_hash
 from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree,
                      decode_source, digest, disk_spelling, target_nth,
@@ -587,6 +587,17 @@ def target_label(t: Dict[str, Any]) -> str:
     return f"{t['function']} (definition {t['nth']} of {t['of']} with this name, at line {t['lines'][0]})"
 
 
+def split_spec(spec: str) -> Optional[Tuple[str, str]]:
+    """FILE:NAME as (FILE, NAME), or None. The split is at the last colon that is not a part of `::`, so a Rust path
+    (`src/a.rs:Shell::act`) keeps its name, and a Python name (`pkg/m.py:Cls.f`) splits as before."""
+    for i in range(len(spec) - 1, 0, -1):
+        if spec[i] == ":" and spec[i - 1] != ":" and (i + 1 >= len(spec) or spec[i + 1] != ":"):
+            if i + 1 < len(spec):
+                return spec[:i], spec[i + 1:]
+            return None
+    return None
+
+
 def in_paths(file: str, paths: List[str]) -> bool:
     return any(file == p or file.startswith(p.rstrip("/") + "/") for p in paths)
 
@@ -606,14 +617,23 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             raise UsageError(f"the audit is of {audit['commit'][:12]}, and {changed} ends at {end[:12]}: "
                              "the targets of a change need a range that ends at the commit of the audit")
         for f in changed_files(repo, a, b, audit["paths"]):
-            if f["old"] and f["old"].endswith(".py") and f["new"] and not f["new"].endswith(".py"):
-                # The functions left the Python code, as when the file is deleted.
+            old_lang = lang.language_of(f["old"]) if f["old"] else None
+            new_lang = lang.language_of(f["new"]) if f["new"] else None
+            if old_lang and new_lang != old_lang and f["new"] and not new_lang:
+                # The functions left the code that hpflow reads, as when the file is deleted.
                 f = dict(f, new=None)
-            if f["new"] and f["new"].endswith(".py") and f["old"] and not f["old"].endswith(".py"):
-                # The functions are new to the Python code, as when the file is added.
+            if new_lang and f["old"] and new_lang != old_lang:
+                # The functions are new to the code of their language, as when the file is added.
                 f = dict(f, old=None)
             path = f["new"] or f["old"]
-            if not path or not path.endswith(".py") or not in_paths(path, audit["paths"]):
+            if not path or not in_paths(path, audit["paths"]):
+                continue
+            if not lang.language_of(path):
+                name = lang.unread_language(f["new"]) if f["new"] else None
+                if name and not is_test_file(f["new"]):
+                    # Code that no reviewer reads: a row that is not reviewed, so the gate does not pass on it.
+                    skipped.append({"file": f["new"], "function": None, "reason": f"{UNREAD_REASON} ({name})",
+                                    "lines": [list(r) for r in f["new_ranges"]]})
                 continue
             new_text = git_source(repo, b, f["new"]) if f["new"] else ""
             if f["new"] and parse_module(new_text) is None:
@@ -668,9 +688,10 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
     else:
         wanted: List[Tuple[str, Optional[str]]] = []
         for spec in functions or []:
-            if ":" not in spec:
+            parts = split_spec(spec)
+            if parts is None:
                 raise UsageError(f"--function takes FILE:NAME, not {spec}")
-            file, name = spec.rsplit(":", 1)
+            file, name = parts
             wanted.append((repo_path(file, "--function"), name))
         # The form of git, so `./pkg/m.py` and `pkg/m.py` give one target with the id that `--changed` gives it.
         wanted += [(repo_path(file, "--file"), None) for file in files or []]
@@ -802,9 +823,10 @@ def redo_set(targets: List[Dict[str, Any]], specs: Optional[List[str]]) -> set:
     known = {(t["file"], t["function"]) for t in targets}
     out = set()
     for spec in specs or []:
-        if ":" not in spec:
+        parts = split_spec(spec)
+        if parts is None:
             raise UsageError(f"--redo-function needs FILE:NAME, not {spec!r}")
-        file, name = spec.rsplit(":", 1)
+        file, name = parts
         file = file.replace("\\", "/")
         pair = (file[2:] if file.startswith("./") else file, name)
         if pair not in known:
@@ -1713,7 +1735,8 @@ def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, A
     unreviewed = unreviewed or []
     lines += [f"## Not reviewed ({len(unreviewed)})", ""]
     if unreviewed:
-        lines += ["`hpf gate` fails while this list is not empty, unless `--allow-partial`.", "",
+        lines += ["`hpf gate` fails while this list is not empty, unless the owner waives a row "
+                  "(`hpf waive --skipped FILE[:NAME]`) or gives `--allow-partial`.", "",
                   "| File | Function | Reason |", "| --- | --- | --- |"]
         lines += [f"| {code_cell(x.get('file'))} | {code_cell(x['function']) if x.get('function') else '(the file)'} | {cell(x.get('reason'))} |"
                   for x in unreviewed]
@@ -2428,10 +2451,20 @@ def cmd_waive(ctx: Context, bug: str, reason: str, by: Optional[str]) -> Dict[st
 # A skipped function with one of these reasons has no code to review in the audit: a test file, or a function that
 # the range removed. Each other reason (over `--max`, too long, a file that does not parse) leaves code unreviewed.
 NOT_CODE_TO_REVIEW = ("test file", "removed")
+# The reason of a changed file in a programming language that hpflow does not read. Its code has no review.
+UNREAD_REASON = "hpflow does not read this language"
 
 
-def not_reviewed(ctx: Context) -> List[Dict[str, Any]]:
-    """The functions and files that `targets` skipped although they hold code under audit."""
+# The key of a waiver of a not-reviewed row in waivers.json. No bug id has this form (a bug id is a digest).
+SKIPPED_WAIVER = "skipped:"
+
+
+def skipped_key(file: str, function: Optional[str]) -> str:
+    return f"{SKIPPED_WAIVER}{file}:{function}" if function else f"{SKIPPED_WAIVER}{file}"
+
+
+def all_not_reviewed(ctx: Context) -> List[Dict[str, Any]]:
+    """The functions and files that `targets` skipped although they hold code under audit, waived or not."""
     data = read_json(ctx.out / "targets.json")
     if not isinstance(data, dict):
         return []
@@ -2439,6 +2472,47 @@ def not_reviewed(ctx: Context) -> List[Dict[str, Any]]:
     changed = data.get("mode") == "changed"
     return [x for x in data.get("skipped") or [] if isinstance(x, dict) and x.get("reason") not in NOT_CODE_TO_REVIEW
             and not (changed and is_test_file(str(x.get("file") or "")))]
+
+
+def skipped_waiver(waivers: Dict[str, Any], x: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The waiver of the owner for one not-reviewed row: of its function, or of its whole file."""
+    for key in (skipped_key(str(x.get("file")), x.get("function")), skipped_key(str(x.get("file")), None)):
+        w = waivers.get(key)
+        if isinstance(w, dict):
+            return w
+    return None
+
+
+def not_reviewed(ctx: Context) -> List[Dict[str, Any]]:
+    """The not-reviewed rows that the owner did not waive (see `waive --skipped`)."""
+    waivers = read_json(ctx.out / "waivers.json", {}) or {}
+    return [x for x in all_not_reviewed(ctx) if skipped_waiver(waivers, x) is None]
+
+
+def cmd_waive_skipped(ctx: Context, spec: str, reason: str, by: Optional[str]) -> Dict[str, Any]:
+    """Record the decision of the owner that one not-reviewed row (a file, or FILE:NAME) needs no review. The gate
+    then does not count it, and reports it under `waived_not_reviewed`. A new `init` of another commit sets the
+    waiver aside with the other step files."""
+    ctx.audit()
+    if not reason.strip():
+        raise UsageError("a waiver needs a reason")
+    rows = all_not_reviewed(ctx)
+    files = {str(x.get("file")) for x in rows}
+    file, name = spec, None
+    if spec not in files:
+        parts = split_spec(spec)
+        if parts is None:
+            raise UsageError(f"no not-reviewed row for {spec}: `hpf status` and the gate list them")
+        file, name = parts
+    hit = [x for x in rows if x.get("file") == file and (name is None or x.get("function") == name)]
+    if not hit:
+        raise UsageError(f"no not-reviewed row for {spec}: `hpf status` and the gate list them")
+    waivers = read_json(ctx.out / "waivers.json", {}) or {}
+    waivers[skipped_key(file, name)] = {"reason": reason.strip(), "by": by, "time": now(),
+                                        "rows": [{k: x.get(k) for k in ("file", "function", "reason")} for x in hit]}
+    write_json(ctx.out / "waivers.json", waivers)
+    return {"command": "waive", "ok": True, "skipped": spec, "rows": len(hit),
+            "not_reviewed_left": len(not_reviewed(ctx))}
 
 
 def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_partial: bool = False) -> Dict[str, Any]:
@@ -2533,6 +2607,8 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_parti
         rows.append(row)
     open_rows = [r for r in rows if r["state"] == "open"]
     unreviewed = not_reviewed(ctx)
+    waived_rows = [dict(x, waiver=(skipped_waiver(waivers, x) or {}).get("reason")) for x in all_not_reviewed(ctx)
+                   if skipped_waiver(waivers, x) is not None]
     # The regression ledger of the repository: at the checked commit, else in the work tree of the repository. A row
     # whose function changed after the last run of its test (stale), or whose test failed (broken), fails the gate.
     repo_path = Path(audit["repo"])
@@ -2541,7 +2617,7 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_parti
     report = {"command": "gate", "ok": ok, "verdict": "pass" if ok else "fail", "audited_commit": audit["commit"],
               "checked_commit": commit, "targets": status["targets"],
               "coverage": {"not_reviewed": len(unreviewed), "allow_partial": allow_partial},
-              "not_reviewed": unreviewed, "confirmed_bugs": len(confirmed),
+              "not_reviewed": unreviewed, "waived_not_reviewed": waived_rows, "confirmed_bugs": len(confirmed),
               "closed": sum(1 for r in rows if r["state"] == "closed"), "waived": sum(1 for r in rows if r["state"] == "waived"),
               "open": open_rows, "incomplete": incomplete, "bugs": rows,
               "ledger": {"counts": led["counts"], "failing": led["failing"],

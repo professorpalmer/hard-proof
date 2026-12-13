@@ -1,5 +1,21 @@
 # Changelog of hpflow
 
+## Unreleased
+
+- No pass on code that hpflow does not read. Before, `targets --changed`
+  skipped each file whose name does not end in `.py`, so a range that changed
+  only Rust or TypeScript gave 0 targets, and `hpf gate` passed with nothing
+  reviewed. Now a changed file in another programming language in the audit
+  paths is a not-reviewed row ("hpflow does not read this language", with the
+  language and the changed lines), and the gate fails on it as on an
+  unreviewed function. The list of languages is in `hpflow/lang.py`. Data,
+  documentation, pictures, lock files, `.d.ts` files and test files (by the
+  test names of each language) give no row.
+- `hpf waive --skipped FILE[:NAME]`: the owner accepts one not-reviewed row.
+  The gate does not count it and lists it under `waived_not_reviewed`.
+  `--allow-partial` still accepts all rows.
+- `FILE:NAME` options split at the last colon that is not a part of `::`.
+
 ## 0.9.0 (2026-12-12)
 
 Idea from DeadInternetStudios/100x-engineer-skill, MIT; code ours.

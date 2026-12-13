@@ -225,7 +225,11 @@ def run_ledger(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def add_waive(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--bug", required=True, help="the id of a confirmed bug")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--bug", help="the id of a confirmed bug")
+    which.add_argument("--skipped", metavar="FILE[:NAME]",
+                       help="a row of `not_reviewed` of the gate: a file (for example code in a language that hpflow does "
+                            "not read), or FILE:NAME for one function")
     p.add_argument("--reason", required=True, help="why the behavior stays as it is")
     p.add_argument("--by", help="who decided")
 
@@ -234,7 +238,8 @@ def add_gate(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ref", help="the commit to check, for example the release candidate")
     p.add_argument("--repro-timeout", type=positive_seconds, default=60)
     p.add_argument("--allow-partial", action="store_true",
-                   help="pass also when `targets` left code unreviewed (over --max, too long, does not parse)")
+                   help="pass also when `targets` left code unreviewed (over --max, too long, does not parse, a language "
+                        "that hpflow does not read). To accept one row, use `waive --skipped`")
 
 
 def build_parser() -> Parser:
@@ -289,6 +294,8 @@ def run_command(args: argparse.Namespace, ctx: c.Context) -> Dict[str, Any]:
     if cmd == "status":
         return c.cmd_status(ctx)
     if cmd == "waive":
+        if args.skipped is not None:
+            return c.cmd_waive_skipped(ctx, args.skipped, args.reason, args.by)
         return c.cmd_waive(ctx, args.bug, args.reason, args.by)
     if cmd == "gate":
         return c.cmd_gate(ctx, args.ref, args.repro_timeout, args.allow_partial)
