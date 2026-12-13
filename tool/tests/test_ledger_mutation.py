@@ -384,3 +384,95 @@ class BriefRulesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuditRound1Test(unittest.TestCase):
+    """The bugs that the CI audit of hpflow 0.9.0 confirmed."""
+
+    def test_a_definition_in_an_except_block_is_found(self):
+        src = "try:\n    import x\nexcept ImportError:\n    def f():\n        return 1\n"
+        self.assertIsNotNone(mutation.function_source(src, "f"))
+
+    @unittest.skipIf(sys.version_info < (3, 10), "match needs Python 3.10")
+    def test_a_definition_in_a_match_case_is_found(self):
+        src = "match 1:\n    case 1:\n        def f():\n            return 1\n"
+        self.assertIsNotNone(mutation.function_source(src, "f"))
+
+    def test_the_nth_definition_has_its_own_source(self):
+        src = "def f():\n    return 1\n\n\ndef f():\n    return 2\n"
+        self.assertIn("return 2", mutation.function_source(src, "f", 2))
+        self.assertIn("return 1", mutation.function_source(src, "f"))
+        self.assertIsNone(mutation.function_source(src, "f", 3))
+
+    def test_a_ledger_row_of_a_later_definition_follows_that_definition(self):
+        from hpflow import commands
+        from hpflow.common import digest
+        bug = {"file": "m.py", "function": "f", "target": digest("target", "m.py", "f", 2)}
+        self.assertEqual(commands.target_nth(bug), 2)
+        self.assertEqual(commands.target_nth(dict(bug, target=digest("target", "m.py", "f"))), 1)
+        src = "def f():\n    return 1\n\n\ndef f():\n    return 2\n"
+        row = {"function": "m.py:f", "nth": 2, "source_hash": mutation.source_hash(mutation.function_source(src, "f", 2))}
+        changed = src.replace("return 2", "return 3")
+        self.assertEqual(ledger.current_hash(row, lambda rel: src), row["source_hash"])
+        self.assertNotEqual(ledger.current_hash(row, lambda rel: changed), row["source_hash"])
+
+    def test_a_space_at_a_line_end_inside_a_string_changes_the_hash(self):
+        a = 'def f():\n    return """a  \nb"""\n'
+        b = 'def f():\n    return """a\nb"""\n'
+        self.assertNotEqual(mutation.source_hash(mutation.function_source(a, "f")),
+                            mutation.source_hash(mutation.function_source(b, "f")))
+
+    def test_a_method_source_loses_only_its_own_indent(self):
+        src = "class C:\n    def m(self):\n        return 1\n"
+        self.assertEqual(mutation.function_source(src, "C.m"), "def m(self):\n    return 1\n")
+
+    def test_a_mutant_of_a_method_keeps_its_docstring(self):
+        import ast
+        src = 'class C:\n    def m(self, x):\n        """One.\n\n        Two."""\n        return x + 1\n'
+        want = ast.get_docstring(ast.parse(src).body[0].body[0], clean=False)
+        mutants, _ = mutation.mutant_files(src, "C.m", 10, 1)
+        self.assertTrue(mutants)
+        for m in mutants:
+            if m["source"] is not None:
+                got = ast.get_docstring(ast.parse(m["source"]).body[0].body[0], clean=False)
+                self.assertEqual(got, want, m["desc"])
+
+    def test_digits_at_the_end_of_a_name_are_not_a_run_time(self):
+        root = Path("/no/such/tree")
+        self.assertNotEqual(mutation.output_digest("test_case1s ok", root), mutation.output_digest("test_case2s ok", root))
+        self.assertEqual(mutation.output_digest("ran in 1.2s", root), mutation.output_digest("ran in 3.4 s", root))
+
+    def test_the_ledger_text_of_a_commit_cleans_a_lone_surrogate_as_load_does(self):
+        data = ledger.parse_text('{"version": 1, "rows": [{"id": "a\\ud83d"}]}')
+        self.assertEqual(data["rows"][0]["id"], "a\ufffd")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "l.json"
+            path.write_text('{"version": 1, "rows": [{"id": "a\\ud83d"}]}', encoding="utf-8")
+            self.assertEqual(ledger.load(path)["rows"], data["rows"])
+
+    def test_the_tree_reader_reads_a_file_that_is_not_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "m.py").write_bytes(b"def f():\n    return '\xff'\n")
+            text = ledger.tree_reader(Path(tmp))("m.py")
+            self.assertIsNotNone(text)
+            self.assertIsNotNone(mutation.function_source(text, "f"))
+
+    def test_a_passing_run_with_the_function_gone_is_stale_not_broken(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "m.py").write_text("def g():\n    return 1\n")
+            row = {"id": "r1", "function": "m.py:f", "source_hash": "sha256:x", "test_command": "{python} -c pass",
+                   "status": "holds"}
+            ledger.upsert(repo / ledger.LEDGER, [row])
+            r = ledger.cmd_run(repo, False, sys.executable, 60)
+            self.assertEqual(r["ran"][0]["exit_code"], 0)
+            self.assertEqual(r["ran"][0]["status"], "stale")
+            self.assertEqual(r["rows"][0]["status"], "stale")
+            self.assertNotEqual(ledger.load(repo / ledger.LEDGER)["rows"][0]["status"], "broken")
+
+    def test_ledger_with_no_action_is_a_usage_error(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["ledger"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("give a ledger action", json.loads(out.getvalue())["usage_error"])

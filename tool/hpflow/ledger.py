@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .common import git, read_json, run_group, shell_quote, venv_python, write_json
+from .common import clean_text, git, read_json, run_group, shell_quote, venv_python, write_json
 from .mutation import function_source, output_digest, source_hash
 
 LEDGER = ".hpflow/ledger.json"
@@ -39,7 +39,8 @@ def load(path: Path) -> Dict[str, Any]:
 
 def parse_text(text: Optional[str]) -> Dict[str, Any]:
     try:
-        data = json.loads(text) if text else None
+        # As `load`: a lone surrogate becomes U+FFFD, so a commit and the tree give the same rows.
+        data = clean_text(json.loads(text)) if text else None
     except ValueError:
         data = None
     if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
@@ -78,8 +79,9 @@ def upsert(path: Path, rows: List[Dict[str, Any]]) -> int:
 def tree_reader(root: Path) -> Reader:
     def read(rel: str) -> Optional[str]:
         try:
-            return (root / rel).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            # As `commit_reader`: a byte that is not UTF-8 becomes U+FFFD, the file is not gone.
+            return (root / rel).read_bytes().decode("utf-8", errors="replace")
+        except OSError:
             return None
     return read
 
@@ -94,7 +96,8 @@ def commit_reader(repo: Path, commit: str) -> Reader:
 def current_hash(row: Dict[str, Any], read: Reader) -> Optional[str]:
     file, name = split_function(str(row.get("function") or ""))
     text = read(file)
-    return source_hash(function_source(text, name)) if text is not None else None
+    nth = row.get("nth") if isinstance(row.get("nth"), int) and row.get("nth") > 0 else 1
+    return source_hash(function_source(text, name, nth)) if text is not None else None
 
 
 def effective(row: Dict[str, Any], read: Reader) -> Dict[str, Any]:
@@ -157,15 +160,20 @@ def cmd_run(repo: Path, stale_only: bool, python: Optional[str], timeout: float 
         passed = code == 0
         new_hash = current_hash(row, read)
         update: Dict[str, Any] = {"last_run": {"command": command, "exit_code": code, "timed_out": code is None,
-                                               "output_digest": output_digest(out + err, repo)},
-                                  "status": "holds" if passed and new_hash is not None else "broken", "commit": commit}
+                                               "output_digest": output_digest(out + err, repo)}, "commit": commit}
+        if not passed:
+            update["status"] = "broken"
+        elif new_hash is not None:
+            update["status"] = "holds"
+        # A pass with the function gone keeps the stored status: the row is stale, not broken.
         if new_hash is not None:
             # The test ran on this source: a failure stays `broken` until the source changes or a run passes.
             update["source_hash"] = new_hash
         # The same result keeps the time of its first record, so a second run gives the same file.
         if any(row.get(k) != v for k, v in update.items()):
             row.update(update, checked_at=now())
-        ran.append({"id": row["id"], "function": row.get("function"), "was": state["status"], "status": row["status"],
+        ran.append({"id": row["id"], "function": row.get("function"), "was": state["status"],
+                    "status": effective(row, read)["status"],
                     "exit_code": code, "output_tail": (out + err)[-600:] if not passed else None})
     if ran and data != load(path):
         write_json(path, data)

@@ -208,14 +208,14 @@ def build_ledger_parser(sub: Any) -> None:
 
 
 def run_ledger(args: argparse.Namespace) -> Dict[str, Any]:
+    if getattr(args, "action", None) not in ("status", "run"):
+        raise UsageError("give a ledger action: status or run")
     repo = Path(args.repo).expanduser().resolve()
     if not repo.is_dir():
         raise UsageError(f"the repository {repo} is not a folder")
     if args.action == "status":
         return ledger.cmd_status(repo)
-    if args.action == "run":
-        return ledger.cmd_run(repo, args.stale, args.python, args.timeout)
-    raise UsageError("give a ledger action: status or run")
+    return ledger.cmd_run(repo, args.stale, args.python, args.timeout)
 
 
 def add_waive(p: argparse.ArgumentParser) -> None:

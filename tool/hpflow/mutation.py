@@ -11,12 +11,13 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
+import io
 import os
 import random
 import re
 import shutil
 import tempfile
-import textwrap
+import tokenize
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -30,41 +31,76 @@ DEFAULT_TIMEOUT = 60.0
 SKIP_PARTS = (".git", ".hg", ".venv", "venv", "node_modules", ".tox", ".nox", "__pycache__", ".pytest_cache",
               ".mypy_cache", ".ruff_cache", ".hpflow")
 # The time of a test run changes from run to run, so the output digest does not hold it.
-TIMES = re.compile(r"\d+(\.\d+)?\s?(s|sec|seconds)\b")
+TIMES = re.compile(r"\b\d+(\.\d+)?\s?(s|sec|seconds)\b")
 
 
-def find_def(tree: ast.Module, name: str) -> Optional[ast.AST]:
-    """The first definition of `name` (`Class.method` for a method) in a module, or None."""
+def _block_parts(node: ast.AST) -> List[ast.stmt]:
+    """The statements in the blocks of a statement: also the bodies of `except` handlers and `match` cases."""
+    inner: List[ast.stmt] = []
+    for _, value in ast.iter_fields(node):
+        if isinstance(value, list):
+            for part in value:
+                if isinstance(part, ast.stmt):
+                    inner.append(part)
+                elif isinstance(getattr(part, "body", None), list):
+                    inner += [x for x in part.body if isinstance(x, ast.stmt)]
+    return inner
+
+
+def find_def(tree: ast.Module, name: str, nth: int = 1) -> Optional[ast.AST]:
+    """Definition number `nth` of `name` (`Class.method` for a method) in a module, in source order, or None.
+
+    The order and the blocks that are read are those of the function list of the audit, so `nth` names the same
+    definition there and here."""
+    found: List[Tuple[int, int, ast.AST]] = []
     stack: List[Tuple[List[ast.stmt], str]] = [(list(tree.body), "")]
     while stack:
-        body, prefix = stack.pop(0)
+        body, prefix = stack.pop()
         for node in body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and prefix + node.name == name:
-                return node
-            if isinstance(node, ast.ClassDef):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if prefix + node.name == name:
+                    start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+                    found.append((start, len(found), node))
+            elif isinstance(node, ast.ClassDef):
                 stack.append((list(node.body), prefix + node.name + "."))
-            elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                # A definition in an `if` or a `try` block binds the name in the module or the class.
-                inner = [x for _, v in ast.iter_fields(node) if isinstance(v, list) for x in v if isinstance(x, ast.stmt)]
+            else:
+                # A definition in an `if`, `try`, `except` or `case` block binds the name in the module or the class.
+                inner = _block_parts(node)
                 if inner:
                     stack.append((inner, prefix))
-    return None
+    found.sort(key=lambda f: (f[0], f[1]))
+    return found[nth - 1][2] if 0 < nth <= len(found) else None
 
 
-def function_source(source: str, name: str) -> Optional[str]:
-    """The text of the definition of `name`, with its decorators, dedented and with plain line ends. None when the
-    file does not parse or has no such definition."""
+def function_source(source: str, name: str, nth: int = 1) -> Optional[str]:
+    """The text of definition `nth` of `name`, with its decorators and plain line ends. The indent of its first line
+    goes away from each line that starts with it. No other space changes: a space at a line end can be a part of a
+    string. None when the file does not parse or has no such definition."""
+    text = source.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     try:
-        tree = ast.parse(source.lstrip("﻿"))
+        tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
-    node = find_def(tree, name)
+    node = find_def(tree, name, nth)
     if node is None:
         return None
-    lines = source.lstrip("﻿").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = text.split("\n")
     start = min([node.lineno] + [d.lineno for d in node.decorator_list])
-    text = "\n".join(line.rstrip() for line in lines[start - 1:node.end_lineno])
-    return textwrap.dedent(text).strip("\n") + "\n"
+    part = lines[start - 1:node.end_lineno]
+    indent = part[0][:len(part[0]) - len(part[0].lstrip())]
+    return "\n".join(line[len(indent):] if line.startswith(indent) else line for line in part) + "\n"
+
+
+def indent_code(code: str, indent: str) -> str:
+    """`code` with `indent` before each line, but not before a line inside a string that spans lines (a docstring):
+    that line is a part of the value of the string."""
+    inside = set()
+    spans = (tokenize.STRING, getattr(tokenize, "FSTRING_MIDDLE", -1), getattr(tokenize, "TSTRING_MIDDLE", -1))
+    for tok in tokenize.generate_tokens(io.StringIO(code).readline):
+        if tok.type in spans and tok.end[0] > tok.start[0]:
+            inside.update(range(tok.start[0] + 1, tok.end[0] + 1))
+    return "\n".join(line if i in inside or not line.strip() else indent + line
+                     for i, line in enumerate(code.split("\n"), start=1))
 
 
 def source_hash(text: Optional[str]) -> Optional[str]:
@@ -95,7 +131,7 @@ def mutant_files(source: str, name: str, limit: int, seed: int) -> Tuple[List[Di
     for site in chosen:
         try:
             new, desc = mutate.apply(fn, site)
-            body = textwrap.indent(ast.unparse(new), indent)
+            body = indent_code(ast.unparse(new), indent)
         except Exception as e:  # noqa: BLE001 - a mutant that cannot be made is invalid, not a crash of the check
             out.append({"desc": f"site {site.index} {site.op}", "source": None, "invalid": f"{type(e).__name__}: {e}"})
             continue

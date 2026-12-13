@@ -1916,6 +1916,16 @@ def waived(waivers: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return waiver_of(waivers, b) is not None
 
 
+def target_nth(bug: Dict[str, Any], most: int = 1000) -> int:
+    """The number of the definition of the function of `bug` among those with its name: the `nth` whose target id
+    (`make_target`) is the target of the bug. 1 when no number gives that id."""
+    for nth in range(1, most + 1):
+        identity = (bug["file"], bug["function"]) if nth == 1 else (bug["file"], bug["function"], nth)
+        if digest("target", *identity) == bug.get("target"):
+            return nth
+    return 1
+
+
 def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, Any]], tree: Path) -> List[Dict[str, Any]]:
     """The ledger rows of an accepted fix: one for each fixed bug, with the hash of the fixed function, the test
     command, the red evidence and the counts of the mutation check. The time is the end of the fix run, so a second
@@ -1931,11 +1941,12 @@ def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, A
     rows = []
     for b in bugs:
         spec = f"{b['file']}:{b['function']}"
+        nth = target_nth(b)
         k = kills.get(spec) or {}
         first = k.get("first_kill") or {}
         rows.append({
             "id": f"{audit['commit'][:12]}-{b['id']}", "bug": b["id"], "function": spec,
-            "source_hash": source_hash(function_source(text, b["function"])),
+            "nth": nth, "source_hash": source_hash(function_source(text, b["function"], nth)),
             "test_file": r["test_file"], "test_command": command,
             "red": {"command": command, "exit_code": red.get("exit_code"), "output_digest": red.get("output_digest"),
                     "on": f"the code of {r['base'][:12]} before the fix"},
