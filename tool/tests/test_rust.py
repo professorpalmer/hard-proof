@@ -399,5 +399,29 @@ class AuditFindingsTest(unittest.TestCase):
             self.assertEqual(len(problems), 1)
 
 
+class FixAuditFindingsTest(unittest.TestCase):
+    """The bugs that the audit of the fixes of the self-audit confirmed."""
+
+    def test_names_and_literals(self):
+        self.assertTrue(rust._ident_char("·"))
+        self.assertEqual([t[1] for t in rust.lex("n - 1usize-1")], ["n", "-", "1usize", "-", "1"])
+        self.assertIn("1e+5", [t[1] for t in rust.lex("1e+5")])
+
+    def test_impl_names_of_arrays_and_lifetime_bounds(self):
+        self.assertEqual(rust._type_name(rust.lex("[u8; 4]")), "[u8;4]")
+        fns = rust.functions_of("impl dyn Tr + 'static {\n    fn f() {}\n}\nimpl Tr for [u8; 8] {\n    fn g() {}\n}\n")
+        self.assertEqual([f["function"] for f in fns], ["Tr::f", "<[u8;8] as Tr>::g"])
+
+    def test_a_lib_file_below_src_is_a_module(self):
+        self.assertEqual(rust.test_filter("src/a/lib_hpfix_test.rs"), "a::lib::lib_hpfix_test::")
+
+    def test_a_lib_header_with_spaces(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = Path(d)
+            (c / "src").mkdir()
+            (c / "Cargo.toml").write_text('[package]\nname = "x"\n\n[ lib ]\npath = "src/core.rs"\n')
+            self.assertEqual(rust.target_args(c, "src/core.rs", c), ["--lib"])
+
+
 if __name__ == "__main__":
     unittest.main()

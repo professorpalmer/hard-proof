@@ -257,8 +257,8 @@ trait method or a function of an inline module (`m::f`). Test code is not a
 target. A repro is a file `finding_<n>.rs` with `fn run() -> String`. hpflow
 adds it as a test module (`use super::*;`) at the end of the file of the
 function, so the repro can call private items. Then it runs
-`cargo test -p <crate> --no-run --locked`, runs the one test, and puts the
-file back. The build of a crate can need settings of your shell (for example
+`cargo test -p <crate> --no-run` (with `--locked` when the crate has a
+`Cargo.lock`), runs the one test, and puts the file back. The build of a crate can need settings of your shell (for example
 the path of a prebuilt library): hpflow passes the environment of its own
 process to cargo.
 

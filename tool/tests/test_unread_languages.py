@@ -220,5 +220,22 @@ class OtherAuditFindingsTest(unittest.TestCase):
             self.assertEqual((tree / "m.py").read_bytes(), raw)
 
 
+class FixAuditFindingsTest(unittest.TestCase):
+    """Bugs that the audit of the fixes of the self-audit confirmed outside the Rust reader."""
+
+    def test_a_boolean_k_names_no_claim(self):
+        self.assertEqual(commands.given_verdicts({"verdicts": [{"k": True, "verdict": "real"}]}), {})
+
+    def test_a_mutant_keeps_the_mark_and_the_line_ends(self):
+        from hpflow import mutation
+        cmd = ("python3 -c \"d=open('m.py','rb').read();"
+               "raise SystemExit(0 if d.startswith(b'\\xef\\xbb\\xbf') and b'X = 1\\r\\n' in d else 1)\"")
+        with tempfile.TemporaryDirectory() as d:
+            tree = Path(d)
+            (tree / "m.py").write_bytes(b"\xef\xbb\xbfX = 1\r\ndef f(x):\r\n    return x + 1\r\n")
+            r = mutation.kill_check(tree, "m.py", "f", cmd, limit=10, seed=1, timeout=30)
+            self.assertEqual((r["killed"], r["survived"]), (0, 4))
+
+
 if __name__ == "__main__":
     unittest.main()

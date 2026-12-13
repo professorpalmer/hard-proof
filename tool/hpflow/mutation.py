@@ -233,6 +233,19 @@ def source_text(data: bytes) -> str:
         return data.decode("utf-8", "surrogateescape")
 
 
+def in_the_form_of(raw: bytes, text: str) -> bytes:
+    """The bytes of the mutant `text` with the byte order mark and the line ends of the file `raw`. `mutant_files`
+    of Python gives plain line ends and no mark, and a test that reads the bytes of the file must see only the
+    mutated token change."""
+    data = source_bytes(text)
+    if b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"") and b"\r\n" not in data:
+        data = data.replace(b"\n", b"\r\n")
+    bom = b"\xef\xbb\xbf"
+    if raw.startswith(bom) and not data.startswith(bom):
+        data = bom + data
+    return data
+
+
 def source_bytes(text: str) -> bytes:
     """The bytes of the source `text` in the encoding that it declares: the reverse of `source_text`."""
     raw = text.encode("utf-8", "surrogateescape")
@@ -302,7 +315,7 @@ def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFA
                 invalid += 1
                 invalids.append({"mutant": m["desc"], "why": m["invalid"][:200]})
                 continue
-            target.write_bytes(source_bytes(m["source"]))
+            target.write_bytes(in_the_form_of(raw, m["source"]))
             got = run_test(command, root, timeout)
             if log:
                 log(f"{m['desc']}: exit {got['exit_code']}")

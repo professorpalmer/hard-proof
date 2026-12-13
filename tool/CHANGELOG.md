@@ -22,8 +22,8 @@
   or in a `#[cfg(test)]` module) is skipped as "test code". A Rust repro is a
   file `finding_<n>.rs` with `fn run() -> String`. hpflow adds it as a test
   module at the end of the file of the function, builds the crate with
-  `cargo test -p <crate> --no-run --locked`, runs the one test, and puts the
-  file back. A repro that does not build is not grade 1. Review, import,
+  `cargo test -p <crate> --no-run` (with `--locked` when the crate has a
+  `Cargo.lock`), runs the one test, and puts the file back. A repro that does not build is not grade 1. Review, import,
   verify, fix, the fix check (red run and mutants), the ledger and the gate
   use the same steps as for Python. A fix of a Rust file writes its
   regression tests in `<stem>_hpfix_test.rs` beside the file and declares it

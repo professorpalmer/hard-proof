@@ -20,7 +20,6 @@ import random
 import re
 import sys
 import tempfile
-import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -40,8 +39,8 @@ class RustSyntaxError(ValueError):
 
 def _ident_char(c: str) -> bool:
     """A character that can continue an identifier: a letter, a digit, a combining mark or a connector (Rust takes
-    XID_Continue). A decomposed accent (`e` + U+0301) is then a part of the name."""
-    return c.isalnum() or c == "_" or (c > "\x7f" and unicodedata.category(c) in ("Mn", "Mc", "Pc"))
+    XID_Continue, as Python does). A decomposed accent (`e` + U+0301) and a middle dot are then parts of the name."""
+    return c.isalnum() or c == "_" or (c > "\x7f" and ("a" + c).isidentifier())
 
 
 def lex(source: str) -> List[Token]:
@@ -139,7 +138,8 @@ def lex(source: str) -> List[Token]:
             j = i + 1
             hexa = text.startswith(("0x", "0X"), i)
             while j < n and (_ident_char(text[j]) or (text[j] == "." and at(j + 1).isdigit())
-                             or (text[j] in "+-" and text[j - 1] in "eE" and not hexa and at(j + 1).isdigit())):
+                             or (text[j] in "+-" and not hexa and at(j + 1).isdigit()
+                                 and re.fullmatch(r"[0-9][0-9_]*(\.[0-9_]*)?[eE]", text[i:j]))):
                 j += 1
             out.append(("lit", text[i:j], start_line, start + shift, j + shift))
             i = j
@@ -233,14 +233,20 @@ def _type_name(head: List[Token]) -> str:
         elif depth == 0 and t[0] == "id" and t[1] not in ("dyn", "mut", "const", "unsafe", "impl", "for"):
             # `for` is the `for<'a>` of a higher-ranked bound.
             parts.append(t[1])
-        elif depth == 0 and _is(t, "punct", "+"):
+        elif depth == 0 and _is(t, "punct", "+") and parts and parts[-1] != " + ":
             parts.append(" + ")
+        elif depth == 0 and t[0] == "lifetime" and parts and parts[-1] == " + ":
+            # A lifetime bound (`dyn Tr + 'static`) is not a part of the name.
+            parts.pop()
+        elif depth == 0 and t[0] == "lit":
+            # The length of an array type (`[u8; 4]`).
+            parts.append(t[1])
         elif depth == 0 and _is(t, "punct", "::") and parts:
             parts.append("::")
         elif depth == 0 and t[0] == "punct" and t[1] in ("(", ")", "[", "]", ",", ";"):
             parts.append(t[1])
     name = "".join(p if p in ("::", "(", ")", "[", "]", ",", ";") else p for p in parts)
-    return re.sub(r"::(?=::)", "", name).strip(":") or "impl"
+    return re.sub(r"::(?=::)", "", name).strip(":").strip(" +") or "impl"
 
 
 def _impl_name(toks: List[Token], i: int, brace: int) -> str:
@@ -504,7 +510,7 @@ def target_args(crate_dir: Path, file: str, tree: Path) -> List[str]:
     if rel == PurePosixPath("src/main.rs"):
         return ["--bins"]
     manifest = (crate_dir / "Cargo.toml").read_text(encoding="utf-8", errors="replace")
-    if (crate_dir / "src" / "lib.rs").is_file() or re.search(r"^\s*\[lib\]", manifest, re.M):
+    if (crate_dir / "src" / "lib.rs").is_file() or re.search(r"^\s*\[\s*lib\s*\]", manifest, re.M):
         return ["--lib"]
     return ["--bins"]
 
@@ -734,7 +740,7 @@ def test_filter(test_file: str) -> str:
     fixed = p.stem[:-len("_hpfix_test")] if p.stem.endswith("_hpfix_test") else p.stem
     parts = list(p.parts[:-1])
     parts = parts[len(parts) - parts[::-1].index("src"):] if "src" in parts else []
-    root = fixed in ("lib", "main")
+    root = fixed in ("lib", "main") and not parts
     if parts[:1] == ["bin"]:
         # `src/bin/name.rs` and `src/bin/name/main.rs` are crate roots. Below `src/bin/name/` the modules start.
         root = len(parts) == 1 or (len(parts) == 2 and fixed == "main")
