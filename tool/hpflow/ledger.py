@@ -34,15 +34,16 @@ def load(path: Path) -> Dict[str, Any]:
     """The ledger at `path`, read as `gate_check` reads it from a commit. A byte that is not UTF-8 becomes U+FFFD:
     one bad byte must not make the rows go away."""
     try:
-        # utf-8-sig: a byte order mark at the start is not a part of the JSON.
-        text: Optional[str] = path.read_bytes().decode("utf-8-sig", errors="replace")
+        text: Optional[str] = path.read_bytes().decode("utf-8", errors="replace")
     except OSError:
         text = None
     return parse_text(text)
 
 
 def parse_text(text: Optional[str]) -> Dict[str, Any]:
-    """The ledger in `text`. A lone surrogate becomes U+FFFD. Text that is not a ledger is the empty ledger."""
+    """The ledger in `text`. A byte order mark at the start is not a part of the JSON, and a lone surrogate becomes
+    U+FFFD. Text that is not a ledger is the empty ledger."""
+    text = text[1:] if text and text.startswith("\ufeff") else text
     try:
         data = clean_text(json.loads(text)) if text else None
     except (ValueError, RecursionError):

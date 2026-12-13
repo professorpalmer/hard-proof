@@ -594,3 +594,6 @@ class AuditRound3Test(unittest.TestCase):
             path = Path(tmp) / "l.json"
             path.write_bytes(b'\xef\xbb\xbf{"version": 1, "rows": [{"id": "a"}]}')
             self.assertEqual(ledger.load(path)["rows"], [{"id": "a"}])
+
+    def test_the_commit_text_of_a_ledger_with_a_byte_order_mark_keeps_its_rows(self):
+        self.assertEqual(ledger.parse_text('\ufeff{"version": 1, "rows": [{"id": "a"}]}')["rows"], [{"id": "a"}])
