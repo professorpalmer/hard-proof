@@ -27,3 +27,9 @@ Idea from DeadInternetStudios/100x-engineer-skill, MIT; code ours.
   refusal looks (a quiet return is not a refusal). An outside test planted 92
   bugs, and 7 passed for these reasons.
 - All ledger operations are idempotent: the same result writes the same file.
+- Audit of the change before the release: 6 rounds (CI and local), 15
+  confirmed bugs in the new code (method in a decorated or nested function,
+  source with a declared encoding or a byte order mark, multi-line strings in
+  a mutant, a relative `--python`, ledger rows of a second function with the
+  same name, and more), 15 closed, 0 waived. Each fix has a test that fails on
+  the code before it.
