@@ -236,17 +236,27 @@ def source_text(data: bytes) -> str:
 def in_the_form_of(raw: bytes, text: str) -> bytes:
     """The bytes of the mutant `text` with the byte order mark and the line ends of the file `raw`. `mutant_files`
     of Python gives "\\n" line ends and no mark, and a test that reads the bytes of the file must see only the
-    mutated token change. So each line of the mutant gets the end of the same line of `raw` ("\\r\\n", "\\r" or
-    "\\n"). A mutant that has a "\\r" or the mark (a Rust mutant is the original text with one token changed) is in
-    the form of `raw` already."""
+    mutated lines change. The lines before the change and the lines after it are the lines of `raw` (a mutated
+    function can have another number of lines), so each gets the end of its own line in `raw` ("\\r\\n", "\\r" or
+    "\\n"). A changed line gets the end of the first changed line of `raw`. A mutant that has a "\\r" or the mark (a
+    Rust mutant is the original text with one token changed) is in the form of `raw` already."""
     if "\r" in text or text.startswith("\ufeff"):
         return source_bytes(text)
     original = source_text(raw)
     bom = original.startswith("\ufeff")
     ends = re.findall(r"\r\n|\r|\n", original)
-    lines = text.split("\n")
-    out = [line + (ends[k] if k < len(ends) else (ends[-1] if ends else "\n")) for k, line in enumerate(lines[:-1])]
-    return source_bytes(("\ufeff" if bom else "") + "".join(out) + lines[-1])
+    old = re.split(r"\r\n|\r|\n", original[1:] if bom else original)
+    new = text.split("\n")
+    shift = len(old) - len(new)
+    same = min(len(old), len(new))
+    head = next((k for k in range(same) if old[k] != new[k]), same)
+    tail = next((k for k in range(same - head) if old[-1 - k] != new[-1 - k]), same - head)
+    fallback = ends[min(head, len(ends) - 1)] if ends else "\n"
+    out = []
+    for k, line in enumerate(new[:-1]):
+        j = k if k < head else (k + shift if k >= len(new) - tail else -1)
+        out.append(line + (ends[j] if 0 <= j < len(ends) else fallback))
+    return source_bytes(("\ufeff" if bom else "") + "".join(out) + new[-1])
 
 
 def source_bytes(text: str) -> bytes:

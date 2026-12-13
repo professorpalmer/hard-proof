@@ -234,6 +234,9 @@ class FixAuditFindingsTest(unittest.TestCase):
         self.assertEqual(mutation.in_the_form_of(b"a = 1\rb = 2\r", "a = 2\nb = 2\n"), b"a = 2\rb = 2\r")
         self.assertEqual(mutation.in_the_form_of(b"a = 1\r\nb = 2\nc\r", "a = 2\nb = 2\nc\n"),
                          b"a = 2\r\nb = 2\nc\r")
+        raw = b"def f(a):\r\n    return (a +\r\n        1)\r\n\r\nx = 1\nprint(x)\n"
+        mutant = mutation.mutant_files(mutation.source_text(raw), "f", 5, 1)[0][0]["source"]
+        self.assertTrue(mutation.in_the_form_of(raw, mutant).endswith(b"\r\n\r\nx = 1\nprint(x)\n"))
         rust_mutant = "fn f() {\r\n    1\r\n}\r\n"
         self.assertEqual(mutation.in_the_form_of(b"fn f() {\r\n    0\r\n}\r\n", rust_mutant), rust_mutant.encode())
         with tempfile.TemporaryDirectory() as d:
