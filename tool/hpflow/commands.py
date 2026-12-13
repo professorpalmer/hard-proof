@@ -21,12 +21,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import adapters, briefs, ledger, mutation, outside, slot
+from . import adapters, briefs, lang, ledger, mutation, outside, slot
+from .lang import split_spec
 from .mutation import function_source, source_hash
 from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree,
                      decode_source, digest, disk_spelling, target_nth,
                      find_python, git, git_status, is_test_file, lines_of, project_python, read_json, repro_state,
-                     run_flags, run_snippet, shell_python, shell_quote, write_commit, write_json)
+                     run_flags, run_repro, run_snippet, shell_python, shell_quote, write_commit, write_json)
 from .fixcheck import CACHE_PARTS, check as fix_check, related_tests
 from .direct import check_template
 from .runner import Runner, agent_graph
@@ -236,7 +237,7 @@ def init_locked(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], p
         # `project_python` names gives only --python. Paths found below another --import-root are not kept.
         same_root = import_root is None or repo_path(import_root, "--import-root") == (old.get("import_root") or "")
         if not paths and same_root:
-            paths = old.get("paths")
+            paths = old.get("review_paths") or old.get("paths")
         if import_root is None:
             import_root = old.get("import_root")
         test_cmd = test_cmd or old.get("test_cmd")
@@ -261,11 +262,20 @@ def init_locked(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], p
         # The extra paths are names at the repository root. Below --import-root a package can have such a name.
         paths = [base + d for d in listing.split("\0")
                  if d and (import_root or d not in EXTRA_PATHS) and present(f"{base}{d}/__init__.py")]
+        # The folders of the crates of a Rust workspace at the root, and `src` of a crate at the root.
+        paths += [d for d in rust_build_paths(root, commit)[0] if d not in paths]
+        if present("Cargo.toml") and present("src") and "src" not in paths:
+            paths.append("src")
         # Check before the extra paths: they hold no package, so an audit of only them reviews no code.
         if not paths:
-            raise UsageError("no package folder (a folder with __init__.py at the top level or below --import-root) "
-                             "found: give --paths, and --import-root for a layout such as src/")
-        paths += [p for p in EXTRA_PATHS if present(p)]
+            raise UsageError("no package folder (a folder with __init__.py at the top level or below --import-root, "
+                             "or a folder with a Rust crate) found: give --paths, and --import-root for a layout such as src/")
+        paths += [p for p in EXTRA_PATHS if present(p) and p not in paths]
+    # The paths whose changes are targets. The snapshot also needs the files of a cargo build: each crate folder of
+    # the workspace and its manifest files. They are not targets unless the paths name them.
+    review_paths = list(paths)
+    folders, files = rust_build_paths(root, commit)
+    paths += [p for p in folders + files if not any(p == q or p.startswith(q + "/") for q in paths)]
     kept_python = None
     if python is None and old and old.get("commit") == commit and old.get("python"):
         # The stored --python is an option of the audit too. A stored Python that no longer runs is not kept.
@@ -278,6 +288,8 @@ def init_locked(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], p
         raise UsageError(f"{ctx.out} holds an audit of {old.get('commit', '')[:12]}: use a new --out or --redo")
     audit = {"repo": str(root), "ref": ref, "commit": commit, "paths": paths, "python": python,
              "test_cmd": test_cmd or DEFAULT_TEST_CMD, "created": (old or {}).get("created") or now()}
+    if review_paths != paths:
+        audit["review_paths"] = review_paths
     if import_root:
         audit["import_root"] = import_root
     for key in ("adapter", "agent_cmd"):
@@ -350,6 +362,28 @@ def init_locked(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], p
         # The marker of a stopped `init` of hpflow 0.7: the slot now holds the new snapshot.
         (ctx.out / "src.incomplete").unlink(missing_ok=True)
     return report
+
+
+# The files at the root of a Rust workspace that a cargo build reads.
+CARGO_ROOT_FILES = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain", ".cargo")
+
+
+def rust_build_paths(root: Path, commit: str) -> Tuple[List[str], List[str]]:
+    """(the top-level folders that hold a Cargo.toml, the cargo files at the root) of a commit. A cargo build of one
+    crate loads each member of the workspace, so the snapshot needs all of them. ([], []) with no Cargo.toml."""
+    code, listing = git(root, "ls-tree", "-r", "-z", "--name-only", commit)
+    names = listing.split("\0") if code == 0 else []
+    folders = sorted({n.split("/", 1)[0] for n in names if n.endswith("/Cargo.toml") and "/" in n})
+    if not folders and "Cargo.toml" not in names:
+        return [], []
+    tops = {n.split("/", 1)[0] for n in names if n}
+    files = [f for f in CARGO_ROOT_FILES if f in names or f in tops]
+    return folders, files
+
+
+def review_paths(audit: Dict[str, Any]) -> List[str]:
+    """The paths whose changed functions are targets. `paths` can hold more: the files of a cargo build."""
+    return audit.get("review_paths") or audit["paths"]
 
 
 # ---------------------------------------------------------------- targets
@@ -606,26 +640,37 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             raise UsageError(f"the audit is of {audit['commit'][:12]}, and {changed} ends at {end[:12]}: "
                              "the targets of a change need a range that ends at the commit of the audit")
         for f in changed_files(repo, a, b, audit["paths"]):
-            if f["old"] and f["old"].endswith(".py") and f["new"] and not f["new"].endswith(".py"):
-                # The functions left the Python code, as when the file is deleted.
+            old_lang = lang.language_of(f["old"]) if f["old"] else None
+            new_lang = lang.language_of(f["new"]) if f["new"] else None
+            if old_lang and new_lang != old_lang and f["new"] and not new_lang:
+                # The functions left the code that hpflow reads, as when the file is deleted.
                 f = dict(f, new=None)
-            if f["new"] and f["new"].endswith(".py") and f["old"] and not f["old"].endswith(".py"):
-                # The functions are new to the Python code, as when the file is added.
+            if new_lang and f["old"] and new_lang != old_lang:
+                # The functions are new to the code of their language, as when the file is added.
                 f = dict(f, old=None)
             path = f["new"] or f["old"]
-            if not path or not path.endswith(".py") or not in_paths(path, audit["paths"]):
+            if not path or not in_paths(path, review_paths(audit)):
+                continue
+            if not lang.language_of(path):
+                name = lang.unread_language(f["new"]) if f["new"] else None
+                if name and not is_test_file(f["new"]) and not in_paths(f["new"], list(EXTRA_PATHS)):
+                    # Code that no reviewer reads: a row that is not reviewed, so the gate does not pass on it.
+                    # The extra paths (`docs`, ...) are context of the audit, not code under audit: a site script in
+                    # `docs/` changes in each release and gives no row.
+                    skipped.append({"file": f["new"], "function": None, "reason": f"{UNREAD_REASON} ({name})",
+                                    "lines": [list(r) for r in f["new_ranges"]]})
                 continue
             new_text = git_source(repo, b, f["new"]) if f["new"] else ""
-            if f["new"] and parse_module(new_text) is None:
+            if f["new"] and not lang.parses(path, new_text):
                 # Not "removed": the functions can still be there, and no function of the file can be a target.
                 # A test file is never a target, so its reason stays "test file" (it holds no code under audit).
                 reason = "test file" if is_test_file(path) else "the file does not parse at the end of the range"
                 skipped.append({"file": path, "function": None, "reason": reason})
                 continue
-            new_fns = functions_of(new_text) if f["new"] else []
+            new_fns = lang.functions_of(path, new_text) if f["new"] else []
             old_text = git_source(repo, a, f["old"]) if f["old"] else ""
-            old_fns = functions_of(old_text)
-            old_parsed = parse_module(old_text) is not None
+            old_fns = lang.functions_of(f["old"] or path, old_text)
+            old_parsed = lang.parses(f["old"] or path, old_text)
             # The change touched a function of the new file when a hunk added a line to it, when a hunk removed a
             # line from the definition that it had before, or when it now holds an old line from outside that
             # definition (a removed `def` line joins the body of the next function to it).
@@ -664,13 +709,18 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
                     skipped.append({"file": path, "function": fn["function"], "reason": "removed"})
             for j, fn in enumerate(new_fns):
                 if touched(j):
+                    if fn.get("test"):
+                        # A Rust test function, or a function of a `#[cfg(test)]` module: no code under audit.
+                        skipped.append({"file": path, "function": fn["function"], "reason": "test code"})
+                        continue
                     candidates.append(make_target(f["new"], fn, "changed", import_root))
     else:
         wanted: List[Tuple[str, Optional[str]]] = []
         for spec in functions or []:
-            if ":" not in spec:
+            parts = split_spec(spec)
+            if parts is None:
                 raise UsageError(f"--function takes FILE:NAME, not {spec}")
-            file, name = spec.rsplit(":", 1)
+            file, name = parts
             wanted.append((repo_path(file, "--function"), name))
         # The form of git, so `./pkg/m.py` and `pkg/m.py` give one target with the id that `--changed` gives it.
         wanted += [(repo_path(file, "--file"), None) for file in files or []]
@@ -679,11 +729,13 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             if not path.is_file():
                 raise UsageError(f"{file} is not in the snapshot {ctx.src}")
             text = source_text(path)
-            if name is None and parse_module(text) is None:
+            if name is None and not lang.parses(file, text):
                 # As `--changed` does: the user must see that the named file is not in the review.
                 skipped.append({"file": file, "function": None, "reason": "the file does not parse"})
                 continue
-            fns = functions_of(text)
+            fns = lang.functions_of(file, text)
+            if name is None:
+                fns = [fn for fn in fns if not fn.get("test")]
             if name is not None:
                 fns = [fn for fn in fns if fn["function"] == name]
                 if not fns:
@@ -733,7 +785,7 @@ def review_groups(targets: List[Dict[str, Any]], group: str, group_size: int) ->
 
 
 def unsteady(ctx: Context, tree: Optional[Path], snippet: Path, python: str, repro_timeout: float, import_root: str,
-             first: Dict[str, Any]) -> Optional[str]:
+             first: Dict[str, Any], file: Optional[str] = None) -> Optional[str]:
     """The reason when a second run of a repro that ran gives another result on the same tree, else None.
 
     `tree`: the tree of `first`, None for the snapshot (see `slot.held`). Each run is in the slot, so two results are
@@ -744,7 +796,7 @@ def unsteady(ctx: Context, tree: Optional[Path], snippet: Path, python: str, rep
     change from run to run. Such a result cannot show later that the code changed. (The hash seed is fixed, see
     `snippet_env`, so the repr of a set of strings is steady.)"""
     with slot.held(ctx.out, tree) as here:
-        again = run_snippet(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
+        again = run_repro(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root, file=file)
     if again.get("ok") and again.get("result") == first["result"]:
         return None
     second = again.get("result") if again.get("ok") else again.get("error")
@@ -762,15 +814,16 @@ def finding_id(used: set, run: str, n: Any) -> str:
     return fid
 
 
-def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, import_root: str) -> Dict[str, Any]:
+def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, import_root: str,
+                file: Optional[str] = None) -> Dict[str, Any]:
     """The script gate of one finding: grade 1 and the result when the repro runs on the source under audit and
     gives the same result on a second run, else grade 0 and the reason. No model call."""
     if not snippet.exists():
         return {"grade": 0, "reason": "no repro file"}
     with slot.held(ctx.out) as here:
-        got = run_snippet(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root)
+        got = run_repro(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root, file=file)
     # The later steps compare a new run with this result.
-    reason = unsteady(ctx, None, snippet, python, repro_timeout, import_root, got) if got.get("ok") else None
+    reason = unsteady(ctx, None, snippet, python, repro_timeout, import_root, got, file) if got.get("ok") else None
     if got.get("ok"):
         if reason:
             return {"run_result": got, "grade": 0, "result": got["result"], "reason": reason}
@@ -786,6 +839,8 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
         # A module of the tree can raise another error at its top level. When that stops the import of the repro,
         # run() is never called, so "run() raised" would be false.
         reason = f"the repro cannot import the function: {got.get('error')}: {got.get('message')}"
+    elif got.get("error") == "no build":
+        reason = f"the Rust repro does not build: {got.get('message')}"
     elif got.get("before_run"):
         # The top level of the repro file raised (or did not compile), so run() was never called.
         reason = f"the repro failed before run() was called: {got.get('error')}: {got.get('message')}"
@@ -802,9 +857,10 @@ def redo_set(targets: List[Dict[str, Any]], specs: Optional[List[str]]) -> set:
     known = {(t["file"], t["function"]) for t in targets}
     out = set()
     for spec in specs or []:
-        if ":" not in spec:
+        parts = split_spec(spec)
+        if parts is None:
             raise UsageError(f"--redo-function needs FILE:NAME, not {spec!r}")
-        file, name = spec.rsplit(":", 1)
+        file, name = parts
         file = file.replace("\\", "/")
         pair = (file[2:] if file.startswith("./") else file, name)
         if pair not in known:
@@ -854,16 +910,20 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
                 return r, False
         folder = ctx.out / "runs" / rid
         prepare_folder(ctx, folder)
+        language = lang.language_of(t["file"]) or "python"
+        arm_here = briefs.for_language(arm_text, language)
         if single:
-            task = briefs.REVIEW.format(function=target_label(t), file=t["file"], top=t["top"], arm_text=arm_text, root=root)
+            task = briefs.for_language(briefs.REVIEW, language).format(
+                function=target_label(t), file=t["file"], top=t["top"], arm_text=arm_here, root=root)
             check = shell_python(briefs.REVIEW_CHECK)
         else:
             write_json(folder / "functions.json", [target_label(x) for x in ts])
-            task = briefs.REVIEW_FILE.format(functions="\n".join(f"- `{target_label(x)}`" for x in ts), file=t["file"], top=t["top"], root=root,
-                                             per_function=briefs.PER_FUNCTION, arm_text=arm_text)
+            task = briefs.for_language(briefs.REVIEW_FILE, language).format(
+                functions="\n".join(f"- `{target_label(x)}`" for x in ts), file=t["file"], top=t["top"], root=root,
+                per_function=briefs.PER_FUNCTION, arm_text=arm_here)
             check = shell_python(briefs.REVIEW_FILE_CHECK)
-        graph = agent_graph(f"hpf-{rid}", task, ["findings.json", "finding_*.py"], adapter, mid, payload, check=check, python=python,
-                            timeout=2400)
+        graph = agent_graph(f"hpf-{rid}", task, ["findings.json", "finding_*" + lang.repro_suffix(t["file"])], adapter, mid,
+                            payload, check=check, python=python, timeout=2400)
         r = ctx.runner.run(graph, folder)
         r.update(kind="review", run=rid, folder=str(folder), target=t["id"], targets=[x["id"] for x in ts], pass_n=p,
                  adapter=adapter, model=mid, arm=arm, finished=now())
@@ -902,11 +962,12 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
             seen[t["id"]] = seen.get(t["id"], 0) + 1
             if not single and seen[t["id"]] > briefs.PER_FUNCTION:
                 continue
+            repro = folder / f"finding_{n}{lang.repro_suffix(t['file'])}"
             row = {"id": finding_id(used, r["run"], n), "run": r["run"], "n": n, "target": t["id"], "file": t["file"],
                    "function": t["function"], "model": r["model"], "claim": str(f.get("claim"))[:600],
                    "expected": str(f.get("expected"))[:300], "confidence": f.get("confidence"),
-                   "repro": str(folder / f"finding_{n}.py")}
-            row.update(repro_grade(ctx, folder / f"finding_{n}.py", python, repro_timeout, import_root))
+                   "repro": str(repro)}
+            row.update(repro_grade(ctx, repro, python, repro_timeout, import_root, t["file"]))
             out.append(row)
         if dropped:
             # Not `note`: the run reviewed its functions. The record must still show each finding that was dropped.
@@ -948,14 +1009,14 @@ def place_claim(ctx: Context, audit: Dict[str, Any], e: Dict[str, Any]) -> Tuple
         file = repo_path(file, "file")
     except (UsageError, ValueError, OSError):
         return None, "the path is not inside the repository"
-    if not file.endswith(".py"):
-        return None, "not a Python file"
+    if lang.language_of(file) is None:
+        return None, "not a file in a language that hpflow reads (Python, Rust)"
     if is_test_file(file):
         return None, "a test file"
     path = ctx.src / file
-    if not in_paths(file, audit["paths"]) or not path.is_file():
-        return None, "the file is not in the snapshot of the audit (paths: " + ", ".join(audit["paths"]) + ")"
-    fns = functions_of(source_text(path))
+    if not in_paths(file, review_paths(audit)) or not path.is_file():
+        return None, "the file is not in the snapshot of the audit (paths: " + ", ".join(review_paths(audit)) + ")"
+    fns = [fn for fn in lang.functions_of(file, source_text(path)) if not fn.get("test")]
     name, line = e["function"], e["line"]
     # A tool can give a method with no class name, so a name fits its exact match and each method with that name.
     named = [fn for fn in fns if fn["function"] == name or fn["function"].endswith("." + name)] if name else []
@@ -1013,9 +1074,12 @@ def cmd_import(ctx: Context, files: List[str], source: Optional[str], model: Opt
         folder = ctx.out / "runs" / rid
         prepare_folder(ctx, folder)
         write_json(folder / "outside_claims.json", [{"n": n, "claim": c["claim"], "from": c["source"]} for n, c in enumerate(cs, 1)])
-        task = briefs.IMPORT.format(n=len(cs), function=target_label(t), file=t["file"], top=t["top"], root=root,
-                                    arm_text=briefs.REVIEW_ARM["shell"])
-        graph = agent_graph(f"hpf-{rid}", task, ["findings.json", "finding_*.py", "not_shown.json"], adapter, mid, payload,
+        language = lang.language_of(t["file"]) or "python"
+        task = briefs.for_language(briefs.IMPORT, language).format(
+            n=len(cs), function=target_label(t), file=t["file"], top=t["top"], root=root,
+            arm_text=briefs.for_language(briefs.REVIEW_ARM["shell"], language))
+        graph = agent_graph(f"hpf-{rid}", task, ["findings.json", "finding_*" + lang.repro_suffix(t["file"]), "not_shown.json"],
+                            adapter, mid, payload,
                             check=shell_python(briefs.IMPORT_CHECK), timeout=2400, python=python)
         r = ctx.runner.run(graph, folder)
         r.update(kind="import", run=rid, folder=str(folder), target=t["id"], claims=[c["id"] for c in cs], adapter=adapter,
@@ -1040,11 +1104,11 @@ def cmd_import(ctx: Context, files: List[str], source: Optional[str], model: Opt
             t = c["target"]
             row = {"id": f"{r['run']}-{n}", "run": r["run"], "n": n, "target": t["id"], "file": t["file"], "function": t["function"],
                    "model": r["model"], "source": c["source"], "outside": cid, "outside_claim": c["claim"],
-                   "repro": str(folder / f"finding_{n}.py")}
+                   "repro": str(folder / f"finding_{n}{lang.repro_suffix(t['file'])}")}
             if n in by_n:
                 f = by_n[n]
                 row.update(claim=str(f.get("claim"))[:600], expected=str(f.get("expected"))[:300], confidence=f.get("confidence"))
-                row.update(repro_grade(ctx, folder / f"finding_{n}.py", python, repro_timeout, import_root))
+                row.update(repro_grade(ctx, Path(row["repro"]), python, repro_timeout, import_root, t["file"]))
             elif n in no_n:
                 row.update(claim=c["claim"][:600], grade=0, not_shown=True,
                            reason="not shown by a repro: " + str(no_n[n].get("reason"))[:400])
@@ -1492,8 +1556,13 @@ def repro_matches(findings: Optional[List[Dict[str, Any]]], b: Dict[str, Any], r
 
 def given_verdicts(r: Dict[str, Any]) -> Dict[int, Dict[str, Any]]:
     """The entry of each claim number in the verdicts of a record. The last entry for a number wins. An entry whose
-    `k` is not a number names no claim."""
-    return {v["k"]: v for v in r.get("verdicts") or [] if isinstance(v, dict) and isinstance(v.get("k"), int)}
+    `k` is not a whole number names no claim. `true` is not a number, and `1.0` is claim 1 (VERIFY_CHECK takes it)."""
+    def number(k: Any) -> Optional[int]:
+        if isinstance(k, bool) or not isinstance(k, (int, float)):
+            return None
+        return int(k) if isinstance(k, int) or k.is_integer() else None
+    return {number(v.get("k")): v for v in r.get("verdicts") or []
+            if isinstance(v, dict) and number(v.get("k")) is not None}
 
 
 def unjudged(r: Dict[str, Any], claims: List[Dict[str, Any]]) -> bool:
@@ -1539,8 +1608,9 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
         prepare_folder(ctx, folder)
         (folder / ".gitignore").write_text(".lake/\n__pycache__/\n*.pyc\n", encoding="utf-8")
         claims = []
+        language = lang.language_of(g["file"]) or "python"
         for c in g["claims"]:
-            shutil.copy(c["repro"], folder / f"claim_{c['k']}.py")
+            shutil.copy(c["repro"], folder / f"claim_{c['k']}{Path(c['repro']).suffix or '.py'}")
             claim = {"k": c["k"], "function": c["function"], "claim": c["claim"], "expected_by_the_review": c["expected"],
                      "result_now": c["result"]}
             if c.get("source") == CHANGE_SOURCE:
@@ -1555,7 +1625,8 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
                 else briefs.VERIFY_FILE_HEAD.format(n=len(claims), file=g["file"]))
         if any(c.get("source") == CHANGE_SOURCE for c in g["claims"]):
             head += briefs.VERIFY_CHANGE_NOTE
-        task = briefs.VERIFY.format(repo=Path(audit["repo"]).name, head=head, imp=audit.get("import_root") or ".")
+        task = briefs.for_language(briefs.VERIFY, language).format(repo=Path(audit["repo"]).name, head=head,
+                                                                    imp=audit.get("import_root") or ".")
         graph = agent_graph(f"hpf-{rid}", task, ["verdicts.json"], adapter, m, payload, check=shell_python(briefs.VERIFY_CHECK),
                             timeout=3000, python=python)
         r = ctx.runner.run(graph, folder)
@@ -1590,7 +1661,9 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
             # A verdict that is not a text (a list, an object) is no verdict: the claim is mixed and the run failed.
             verdicts = {m: (v or {}).get("verdict") if isinstance((v or {}).get("verdict"), str) else None
                         for m, v in details.items()}
-            cls = verdict_class(verdicts, len(mids), staged)
+            # The shortcut of a staged run is only for a group in which the later verifiers did not run. When they
+            # ran and left a claim out, that claim is mixed: its verification is not complete.
+            cls = verdict_class(verdicts, len(mids), staged and not any(m in mine for m in mids[1:]))
             row = {"id": c["id"], "k": c["k"], "target": c["target"], "file": c["file"], "function": c["function"],
                    "claim": c["claim"], "source": c.get("source") or REVIEW_SOURCE, "result_now": c["result"],
                    "result_flags": run_flags(c.get("run_result") or {}),
@@ -1713,7 +1786,8 @@ def report_md(audit: Dict[str, Any], models: List[str], claims: List[Dict[str, A
     unreviewed = unreviewed or []
     lines += [f"## Not reviewed ({len(unreviewed)})", ""]
     if unreviewed:
-        lines += ["`hpf gate` fails while this list is not empty, unless `--allow-partial`.", "",
+        lines += ["`hpf gate` fails while this list is not empty, unless the owner waives a row "
+                  "(`hpf waive --skipped FILE[:NAME]`) or gives `--allow-partial`.", "",
                   "| File | Function | Reason |", "| --- | --- | --- |"]
         lines += [f"| {code_cell(x.get('file'))} | {code_cell(x['function']) if x.get('function') else '(the file)'} | {cell(x.get('reason'))} |"
                   for x in unreviewed]
@@ -1757,15 +1831,30 @@ def bug_text(bugs: List[Dict[str, Any]]) -> str:
     return "\n".join(rows)
 
 
-def check_script(info: Path) -> str:
-    """The text of `check.py` in the info folder of a fix: it runs `hpflow.fixcheck` on that folder.
+def check_script(info: Path, module: str = "hpflow.fixcheck", args: Optional[List[str]] = None) -> str:
+    """The text of `check.py` in the info folder of a fix: it runs `hpflow.fixcheck` on that folder. With `module`
+    and `args`, a script that runs that module with those arguments and the arguments of the command line
+    (`cargo_test.py`, the Rust test command of a fix).
 
     A file, not a `PYTHONPATH=... python -m` line: the worker and the judge can then run the check with one plain
     command that their allow list has, and the same command works in cmd.exe."""
+    argv = f"[{module!r}, {str(info)!r}]" if args is None else f"[{module!r}, *{args!r}, *sys.argv[1:]]"
     return ("import runpy\nimport sys\n\n"
             f"sys.path.insert(0, {str(TOOL_DIR)!r})\n"
-            f"sys.argv = ['hpflow.fixcheck', {str(info)!r}]\n"
-            "runpy.run_module('hpflow.fixcheck', run_name='__main__')\n")
+            f"sys.argv = {argv}\n"
+            f"runpy.run_module({module!r}, run_name='__main__')\n")
+
+
+def rust_spec(ctx: Context, info: Path, file: str) -> Dict[str, Any]:
+    """The fields of spec.json for a fix of a Rust file: the language, and the shell command that builds the crate and
+    runs its tests (`cargo_test.py` of the info folder, then the file and the filter). Empty for a Python file."""
+    if lang.language_of(file) != "rust":
+        return {}
+    from . import rust
+    utf8 = " -X utf8" if WINDOWS else ""
+    command = (f"{shell_quote(sys.executable)}{utf8} {shell_quote(str(info / 'cargo_test.py'))} "
+               f"--target-dir {shell_quote(str(rust.target_dir_of(ctx.out)))}")
+    return {"language": "rust", "rust_test": command}
 
 
 def fixcheck_command(info: Path) -> str:
@@ -1789,7 +1878,7 @@ def fix_scope(ctx: Context, audit: Dict[str, Any], file: Optional[str] = None,
     (`tests`, `test`, `testing`) in each folder above it, as the fix check runs the tests there
     (`fixcheck.related_tests`) and the brief tells the worker to correct a test that asserts the wrong behavior.
     `tests`: the paths of the tests that the fix check runs for `file`, also one beside it (`pkg/test_mod.py`)."""
-    files = [f"{p}/**" if (ctx.src / p).is_dir() else p for p in audit["paths"]]
+    files = [f"{p}/**" if (ctx.src / p).is_dir() else p for p in review_paths(audit)]
     extra = ["tests/**", f"{tests_dir}/**"]
     for d in Path(file).parents if file else ():
         # The spelling on disk of the worktree: on a file system that ignores case, `pkg/tests` finds `pkg/Tests`,
@@ -1807,10 +1896,17 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
               template: Optional[str], model: str, judge_model: str, rules: str) -> Dict[str, Any]:
     py = audit["python"]
     check = fixcheck_command(info)
-    # Quoted as fixcheck.test_command does, so a python path with a space stays one argument.
-    test_run = audit["test_cmd"].format(python=shell_quote(py), tests=shell_quote(g["test_file"]))
+    language = lang.language_of(g["file"]) or "python"
+    if language == "rust":
+        from . import fixcheck, rust
+        test_run = fixcheck.rust_command(rust_spec(ctx, info, g["file"]), g["file"], g["test_file"])
+        module_line = rust.module_line(g["file"], g["test_file"])
+    else:
+        # Quoted as fixcheck.test_command does, so a python path with a space stays one argument.
+        test_run = audit["test_cmd"].format(python=shell_quote(py), tests=shell_quote(g["test_file"]))
+        module_line = ""
     fmt = dict(repo=Path(audit["repo"]).name, base=base, n=len(g["bugs"]), file=g["file"], bugs=bug_text(g["bugs"]),
-               info=info, test_file=g["test_file"], test_run=test_run, rules=rules, check=check)
+               info=info, test_file=g["test_file"], test_run=test_run, rules=rules, check=check, module_line=module_line)
     # The check command is in the list, so the worker and the judge can run it as the brief says.
     # The brief writes the Python quoted, and the test command as the user gave it (`test_run`, which can start
     # with an environment variable), so those forms are in the list too.
@@ -1829,10 +1925,12 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
     return {"id": f"hpf-{fid}", "entry": "build",
             "defaults": {"adapter": adapter, "model": model, "timeout_seconds": 5400, "finish": "criteria", "python": py},
             "nodes": [
-                {"id": "build", "kind": "agent", "role": "code", "files": files, "task": briefs.BUILD.format(**fmt),
+                {"id": "build", "kind": "agent", "role": "code", "files": files,
+                 "task": briefs.for_language(briefs.BUILD, language).format(**fmt),
                  "payload": payload},
                 {"id": "check", "kind": "shell", "command": check, "timeoutMs": 2700000},
-                {"id": "review", "kind": "judge", "model": judge_model, "task": briefs.JUDGE.format(**fmt),
+                {"id": "review", "kind": "judge", "model": judge_model,
+                 "task": briefs.for_language(briefs.JUDGE, language).format(**fmt),
                  "payload": judge_payload},
                 {"id": "done", "kind": "end", "status": "pass"},
                 {"id": "failed", "kind": "end", "status": "fail"}],
@@ -1924,6 +2022,13 @@ def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, A
     red = report.get("red") or {}
     kills = {(k.get("function"), k.get("nth") or 1): k for k in report.get("functions") or []}
     command = audit["test_cmd"].format(python="{python}", tests=shell_quote(r["test_file"]))
+    if lang.language_of(r["file"]) == "rust":
+        # A plain cargo command: the ledger runs it in the repository later, with the build settings of the user.
+        from . import rust
+        found = rust.crate_of(tree, r["file"])
+        if found:
+            command = shlex.join(["cargo", "test", "-p", found[0], *rust.target_args(found[1], r["file"], tree),
+                                  "--", rust.test_filter(r["test_file"])])
     try:
         text = (tree / r["file"]).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -1936,7 +2041,7 @@ def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, A
         first = k.get("first_kill") or {}
         rows.append({
             "id": f"{audit['commit'][:12]}-{b['id']}", "bug": b["id"], "function": spec,
-            "nth": nth, "source_hash": source_hash(function_source(text, b["function"], nth)),
+            "nth": nth, "source_hash": source_hash(lang.function_source(r["file"], text, b["function"], nth)),
             "test_file": r["test_file"], "test_command": command,
             "red": {"command": command, "exit_code": red.get("exit_code"), "output_digest": red.get("output_digest"),
                     "on": f"the code of {r['base'][:12]} before the fix"},
@@ -2006,6 +2111,10 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         tests_dir = "tests" if "tests" in names or len(names) != 1 else names[0]
 
     def test_file_of(file: str) -> str:
+        if lang.language_of(file) == "rust":
+            # A Rust test file is a module of the crate: it sits beside the file, which declares it.
+            from . import rust
+            return rust.test_file_for(file)
         s = slug_of(file, unique=len(plain[slug_of(file)]) > 1)
         return f"{tests_dir}/test_hpfix_{s.replace('-', '_')}.py"
 
@@ -2020,7 +2129,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         # A committed earlier fix of the file holds the plain name: the new tests must go into a new file.
         name, n = g["test_file"], 2
         while git(repo, "cat-file", "-e", f"{base_commit}:{name}")[0] == 0 or (name != g["test_file"] and name in taken):
-            name, n = f"{g['test_file'][:-3]}_{n}.py", n + 1
+            name, n = f"{g['test_file'][:-3]}_{n}{g['test_file'][-3:]}", n + 1
         taken.add(name)
         g["test_file"] = name
     findings = all_findings(ctx)
@@ -2108,8 +2217,10 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
             return result, None
         # The tests that the fix check runs for the file, by name or import, are in the write scope.
         tests = []
-        for t in related_tests({"tests_dir": tests_dir, "import_root": audit.get("import_root") or ""}, tree, g["file"],
-                               tree / g["test_file"]):
+        # The tests of a Rust crate are in its files, which the scope has.
+        for t in ([] if lang.language_of(g["file"]) == "rust" else
+                  related_tests({"tests_dir": tests_dir, "import_root": audit.get("import_root") or ""}, tree, g["file"],
+                                tree / g["test_file"])):
             tests.append(t.relative_to(tree).as_posix())
             # A test that is a link, or that is in a folder that is a link: git gives an edit through it at the real
             # path, which must be in the scope too. With a linked folder, the whole real folder.
@@ -2128,7 +2239,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         for b in g["bugs"]:
             repros = []
             for rp in b["repros"]:
-                name = f"{b['id']}_claim_{rp['k']}.py"
+                name = f"{b['id']}_claim_{rp['k']}{lang.repro_suffix(g['file'])}"
                 shutil.copy(rp["path"], info / name)
                 # `path`: the file that review ran. A result can hold the path of the repro, so the check runs that
                 # file while it is the same as the copy.
@@ -2139,8 +2250,10 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         write_json(info / "spec.json", {**strength, "file": g["file"], "test_file": g["test_file"], "python": python,
                                         "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit, g["file"], g["tests"], tests_dir, tree),
                                         "import_root": audit.get("import_root") or "", "tests_dir": tests_dir,
-                                        "src": str(ctx.src), "paths": audit["paths"]})
+                                        "src": str(ctx.src), "paths": audit["paths"], **rust_spec(ctx, info, g["file"])})
         (info / "check.py").write_text(check_script(info), encoding="utf-8")
+        if lang.language_of(g["file"]) == "rust":
+            (info / "cargo_test.py").write_text(check_script(info, "hpflow.rust", ["test"]), encoding="utf-8")
         graph = fix_graph(ctx, audit, g, base_commit, info, adapter, template, model, judge_model, rules_text)
         r = ctx.runner.run(graph, tree)
         result.update(r)
@@ -2427,11 +2540,21 @@ def cmd_waive(ctx: Context, bug: str, reason: str, by: Optional[str]) -> Dict[st
 
 # A skipped function with one of these reasons has no code to review in the audit: a test file, or a function that
 # the range removed. Each other reason (over `--max`, too long, a file that does not parse) leaves code unreviewed.
-NOT_CODE_TO_REVIEW = ("test file", "removed")
+NOT_CODE_TO_REVIEW = ("test file", "test code", "removed")
+# The reason of a changed file in a programming language that hpflow does not read. Its code has no review.
+UNREAD_REASON = "hpflow does not read this language"
 
 
-def not_reviewed(ctx: Context) -> List[Dict[str, Any]]:
-    """The functions and files that `targets` skipped although they hold code under audit."""
+# The key of a waiver of a not-reviewed row in waivers.json. No bug id has this form (a bug id is a digest).
+SKIPPED_WAIVER = "skipped:"
+
+
+def skipped_key(file: str, function: Optional[str]) -> str:
+    return f"{SKIPPED_WAIVER}{file}:{function}" if function else f"{SKIPPED_WAIVER}{file}"
+
+
+def all_not_reviewed(ctx: Context) -> List[Dict[str, Any]]:
+    """The functions and files that `targets` skipped although they hold code under audit, waived or not."""
     data = read_json(ctx.out / "targets.json")
     if not isinstance(data, dict):
         return []
@@ -2439,6 +2562,47 @@ def not_reviewed(ctx: Context) -> List[Dict[str, Any]]:
     changed = data.get("mode") == "changed"
     return [x for x in data.get("skipped") or [] if isinstance(x, dict) and x.get("reason") not in NOT_CODE_TO_REVIEW
             and not (changed and is_test_file(str(x.get("file") or "")))]
+
+
+def skipped_waiver(waivers: Dict[str, Any], x: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The waiver of the owner for one not-reviewed row: of its function, or of its whole file."""
+    for key in (skipped_key(str(x.get("file")), x.get("function")), skipped_key(str(x.get("file")), None)):
+        w = waivers.get(key)
+        if isinstance(w, dict):
+            return w
+    return None
+
+
+def not_reviewed(ctx: Context) -> List[Dict[str, Any]]:
+    """The not-reviewed rows that the owner did not waive (see `waive --skipped`)."""
+    waivers = read_json(ctx.out / "waivers.json", {}) or {}
+    return [x for x in all_not_reviewed(ctx) if skipped_waiver(waivers, x) is None]
+
+
+def cmd_waive_skipped(ctx: Context, spec: str, reason: str, by: Optional[str]) -> Dict[str, Any]:
+    """Record the decision of the owner that one not-reviewed row (a file, or FILE:NAME) needs no review. The gate
+    then does not count it, and reports it under `waived_not_reviewed`. A new `init` of another commit sets the
+    waiver aside with the other step files."""
+    ctx.audit()
+    if not reason.strip():
+        raise UsageError("a waiver needs a reason")
+    rows = all_not_reviewed(ctx)
+    files = {str(x.get("file")) for x in rows}
+    file, name = spec, None
+    if spec not in files:
+        parts = split_spec(spec)
+        if parts is None:
+            raise UsageError(f"no not-reviewed row for {spec}: `hpf status` and the gate list them")
+        file, name = parts
+    hit = [x for x in rows if x.get("file") == file and (name is None or x.get("function") == name)]
+    if not hit:
+        raise UsageError(f"no not-reviewed row for {spec}: `hpf status` and the gate list them")
+    waivers = read_json(ctx.out / "waivers.json", {}) or {}
+    waivers[skipped_key(file, name)] = {"reason": reason.strip(), "by": by, "time": now(),
+                                        "rows": [{k: x.get(k) for k in ("file", "function", "reason")} for x in hit]}
+    write_json(ctx.out / "waivers.json", waivers)
+    return {"command": "waive", "ok": True, "skipped": spec, "rows": len(hit),
+            "not_reviewed_left": len(not_reviewed(ctx))}
 
 
 def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_partial: bool = False) -> Dict[str, Any]:
@@ -2497,21 +2661,21 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_parti
                 # A module that only the audited source has (the commit removed or renamed it) is a failed import:
                 # the repro did not reach the code.
                 with slot.held(ctx.out, tree) as here:
-                    got = run_snippet(here, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
-                                      import_root=import_root,
-                                      also=[ctx.out / slot.SNAPSHOT / import_root] if has_snapshot else ())
+                    got = run_repro(here, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
+                                    import_root=import_root,
+                                    also=[ctx.out / slot.SNAPSHOT / import_root] if has_snapshot else (), file=b["file"])
                 state = repro_state(got, rp["result_now"], rp.get("result_flags"))
                 if state == "new" and got.get("ok") and not has_snapshot:
                     # An audit folder with no snapshot has only the new commit, so there the second run is the
                     # check. A failed run has no result to compare a second run with.
-                    reason = unsteady(ctx, tree, Path(rp["path"]), python, repro_timeout, import_root, got)
+                    reason = unsteady(ctx, tree, Path(rp["path"]), python, repro_timeout, import_root, got, b["file"])
                 # A result that changes from run to run is new on each run, also on the audited commit. So the repro
                 # must still give the stored result on the snapshot of the audited commit. A second run on the new
                 # commit does not tell: a fix can put a value of the run, such as a commit id, in the result. A raised
                 # error is checked too: an error of the environment also comes on the unchanged snapshot.
                 if state == "new" and has_snapshot:
                     reason = unsteady(ctx, None, Path(rp["path"]), python, repro_timeout, import_root,
-                                      {"result": rp["result_now"]})
+                                      {"result": rp["result_now"]}, b["file"])
                 if reason:
                     unknown.append(f"claim {rp['k']}: {reason}")
                     continue
@@ -2533,6 +2697,8 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_parti
         rows.append(row)
     open_rows = [r for r in rows if r["state"] == "open"]
     unreviewed = not_reviewed(ctx)
+    waived_rows = [dict(x, waiver=(skipped_waiver(waivers, x) or {}).get("reason")) for x in all_not_reviewed(ctx)
+                   if skipped_waiver(waivers, x) is not None]
     # The regression ledger of the repository: at the checked commit, else in the work tree of the repository. A row
     # whose function changed after the last run of its test (stale), or whose test failed (broken), fails the gate.
     repo_path = Path(audit["repo"])
@@ -2541,7 +2707,7 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_parti
     report = {"command": "gate", "ok": ok, "verdict": "pass" if ok else "fail", "audited_commit": audit["commit"],
               "checked_commit": commit, "targets": status["targets"],
               "coverage": {"not_reviewed": len(unreviewed), "allow_partial": allow_partial},
-              "not_reviewed": unreviewed, "confirmed_bugs": len(confirmed),
+              "not_reviewed": unreviewed, "waived_not_reviewed": waived_rows, "confirmed_bugs": len(confirmed),
               "closed": sum(1 for r in rows if r["state"] == "closed"), "waived": sum(1 for r in rows if r["state"] == "waived"),
               "open": open_rows, "incomplete": incomplete, "bugs": rows,
               "ledger": {"counts": led["counts"], "failing": led["failing"],

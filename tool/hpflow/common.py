@@ -767,6 +767,16 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
     return result
 
 
+def run_repro(tree: Path, snippet: Path, home: Path, python: str, timeout: float = 60, import_root: str = "",
+              also: Sequence[Path] = (), file: Optional[str] = None) -> Dict[str, Any]:
+    """Run a repro of either language with one result form. A `.rs` repro runs as a test of the crate of `file`
+    (see `rust.run_repro`), any other as Python (`run_snippet`)."""
+    if snippet.suffix == ".rs":
+        from .rust import run_repro as run_rust
+        return run_rust(tree, snippet, file, home, timeout)
+    return run_snippet(tree, snippet, home, python, timeout=timeout, import_root=import_root, also=also)
+
+
 # The flags of a run that did not reach the code (see RUNNER).
 RUN_FLAGS = ("not_bound", "not_imported")
 
@@ -860,7 +870,6 @@ def apply_cost_rule(steps: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:
 
 
 def is_test_file(path: str) -> bool:
-    parts = Path(path).parts
-    name = parts[-1] if parts else path
-    return (any(p in ("tests", "test", "testing") for p in parts[:-1]) or name.startswith("test_")
-            or name.endswith("_test.py") or name == "conftest.py")
+    """True for a file that holds only tests (see `lang.is_test_path`)."""
+    from .lang import is_test_path
+    return is_test_path(Path(path).as_posix())

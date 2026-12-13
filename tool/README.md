@@ -229,7 +229,7 @@ message when the clone at `~/Projects/hp-work/Puppetmaster` is absent.
 
 `hpflow` is the second package of this folder. It runs agent workers with the
 agent command line that you have (Claude Code, Codex, or any other agent
-tool) and takes a set of Python functions up an evidence ladder. It needs no
+tool) and takes a set of Python or Rust functions up an evidence ladder. It needs no
 orchestrator. The proof gate `hp` makes no model call. `hpflow` does.
 
 | Grade | Evidence | Who gives it |
@@ -248,6 +248,28 @@ orchestrator. The proof gate `hp` makes no model call. `hpflow` does.
 ```
 
 Then read `/tmp/audit/REPORT.md` and the worktrees in `/tmp/audit/fix/`.
+
+### Rust
+
+`hpf` reads Rust files with its own reader (`hpflow/rust.py`). A target is a
+free function, a method (`Type::method`, `<Type as Trait>::method`), a provided
+trait method or a function of an inline module (`m::f`). Test code is not a
+target. A repro is a file `finding_<n>.rs` with `fn run() -> String`. hpflow
+adds it as a test module (`use super::*;`) at the end of the file of the
+function, so the repro can call private items. Then it runs
+`cargo test -p <crate> --no-run` (with `--locked` when the crate has a
+`Cargo.lock`), runs the one test, and puts the file back. The build of a crate can need settings of your shell (for example
+the path of a prebuilt library): hpflow passes the environment of its own
+process to cargo.
+
+Each build of an audit uses the target folder `<out>/cargo`. The first build
+of a large workspace takes minutes. Delete the folder when the audit is done.
+
+A fix of a Rust file writes its tests in `<stem>_hpfix_test.rs` beside the file
+and adds a `#[path]` module at the end of the file. The fix check builds the
+crate and runs those tests, the tests of each crate that the fix changed, the
+red run on the old code, and up to 8 mutants of each fixed function. A mutant
+that does not build is invalid.
 
 ### What it needs
 
@@ -637,15 +659,25 @@ function, and keeps the other stored runs.
   the result files of the steps to `old/<commit>/` in the audit folder, so
   `status` and `gate` do not count them for the new commit. The test command is a
   template with `{python}` and `{tests}`; the default is
-  `{python} -m pytest -q -p no:cacheprovider {tests}`.
+  `{python} -m pytest -q -p no:cacheprovider {tests}`. In a repository with
+  a Cargo workspace, the default paths also have each top-level folder with a
+  crate (`src` for a crate at the root), and the snapshot has the cargo files
+  at the root (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo`).
+  These files are not targets.
 - `targets (--changed A..B | --function FILE:NAME ... | --file FILE ...) [--max-lines 150] [--max N]`:
   write `targets.json`. `--changed` takes the functions and methods (from the
-  `B` side) of non-test Python files that overlap a hunk of `git diff A..B`.
+  `B` side) of non-test Python and Rust files that overlap a hunk of
+  `git diff A..B` (see "Rust").
   The report lists the skipped functions with the reason: too long, test
   file, removed, or over `--max`. The functions are taken in the order of
   the file names, so `--max` keeps the first files. A function that is
   skipped for a reason other than a test file or a removed function is not
-  reviewed, and `gate` fails until it is (see `gate`). An option that takes
+  reviewed, and `gate` fails until it is (see `gate`). A changed file in a
+  programming language that hpflow does not read (TypeScript, JavaScript, Go,
+  C and others, `hpflow/lang.py`) in the audit paths is one such row, with
+  the reason "hpflow does not read this language" and the changed lines.
+  Data, documentation, pictures, lock files, `.d.ts` files and test files
+  give no row. An option that takes
   a list (`--function`, `--file`, `--paths`, `--only`, `--models`,
   `--findings`) keeps the values of each time that it is given.
 - `review [--adapter NAME] [--model sonnet] [--shell | --no-shell] [--passes 1] [--repro-timeout 60] [--group file|function] [--group-size 6] [--redo-function FILE:NAME ...]`:
@@ -735,11 +767,15 @@ function, and keeps the other stored runs.
   grade, the adapters, cost and time of each step, and what is not done.
 - `waive --bug ID --reason TEXT [--by NAME]`: record in `waivers.json` that a
   confirmed bug stays as it is. A waiver needs a reason.
+  `waive --skipped FILE[:NAME] --reason TEXT [--by NAME]`: record that one
+  not-reviewed row (a file, or one function) needs no review. The gate does
+  not count it, and lists it under `waived_not_reviewed`.
 - `gate [--ref REF] [--repro-timeout 60] [--allow-partial]`: pass only when the audit is
   complete and each confirmed bug is closed or waived. The report lists each
   bug with its state and the reason. The audit is not complete when
   `targets` left code unreviewed: a function over `--max`, a function over
-  `--max-lines`, or a file that does not parse. The report gives the coverage
+  `--max-lines`, a file that does not parse, or a file in a language that
+  hpflow does not read. The report gives the coverage
   (`coverage`, `not_reviewed`), and `REPORT.md` has a section "Not reviewed".
   With `--allow-partial`, the gate can pass with code unreviewed, and the
   report still lists it. No model call. With `--ref`, each repro runs on the
@@ -958,7 +994,8 @@ the visit before it.
   found 44 of 95 known bugs.
 - The fix step can make a wrong fix that passes its check and its judge (5 of
   45 in our study). Review each fix before you merge it.
-- Python only.
+- Python and Rust only. Another language gives a not-reviewed row. `change`
+  is Python only.
 - What we measured for 0.5 on 95 known bugs of our two products (a finding
   counts when its repro gives a different result before and after the fix,
   so no agent is the judge; the second number adds other findings whose

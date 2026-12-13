@@ -1144,12 +1144,12 @@ class RoundEightTest(Folder):
         self.assertEqual((got.get("error"), got.get("before_run"), bool(got.get("not_imported"))),
                          ("RuntimeError", True, True), got)
         ctx = commands.Context(self.out, None)
-        with mock.patch.object(commands, "run_snippet", return_value=got):
+        with mock.patch.object(commands, "run_repro", return_value=got):
             row = commands.repro_grade(ctx, repro, sys.executable, 60, "")
         self.assertEqual(row["reason"], "the repro cannot import the function: RuntimeError: boom")
         # An error that run() raises keeps its text.
         raised = {"ok": False, "error": "RuntimeError", "message": "boom"}
-        with mock.patch.object(commands, "run_snippet", return_value=raised):
+        with mock.patch.object(commands, "run_repro", return_value=raised):
             row = commands.repro_grade(ctx, repro, sys.executable, 60, "")
         self.assertEqual(row["reason"], "run() raised RuntimeError: boom")
 
@@ -1281,7 +1281,7 @@ class RoundTenTest(Folder):
         got = run_snippet(tree, repro, self.base / "home", sys.executable)
         self.assertEqual((got.get("error"), got.get("in_code"), bool(got.get("not_imported"))), ("NameError", True, True))
         ctx = commands.Context(self.out, None)
-        with mock.patch.object(commands, "run_snippet", return_value=got):
+        with mock.patch.object(commands, "run_repro", return_value=got):
             row = commands.repro_grade(ctx, repro, sys.executable, 60, "")
         self.assertTrue(row["reason"].startswith("run() raised NameError"), row)
 

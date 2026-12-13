@@ -233,6 +233,32 @@ def source_text(data: bytes) -> str:
         return data.decode("utf-8", "surrogateescape")
 
 
+def in_the_form_of(raw: bytes, text: str) -> bytes:
+    """The bytes of the mutant `text` with the byte order mark and the line ends of the file `raw`. `mutant_files`
+    of Python gives "\\n" line ends and no mark, and a test that reads the bytes of the file must see only the
+    mutated lines change. The lines before the change and the lines after it are the lines of `raw` (a mutated
+    function can have another number of lines), so each gets the end of its own line in `raw` ("\\r\\n", "\\r" or
+    "\\n"). A changed line gets the end of the first changed line of `raw`. A mutant that has a "\\r" or the mark (a
+    Rust mutant is the original text with one token changed) is in the form of `raw` already."""
+    if "\r" in text or text.startswith("\ufeff"):
+        return source_bytes(text)
+    original = source_text(raw)
+    bom = original.startswith("\ufeff")
+    ends = re.findall(r"\r\n|\r|\n", original)
+    old = re.split(r"\r\n|\r|\n", original[1:] if bom else original)
+    new = text.split("\n")
+    shift = len(old) - len(new)
+    same = min(len(old), len(new))
+    head = next((k for k in range(same) if old[k] != new[k]), same)
+    tail = next((k for k in range(same - head) if old[-1 - k] != new[-1 - k]), same - head)
+    fallback = ends[min(head, len(ends) - 1)] if ends else "\n"
+    out = []
+    for k, line in enumerate(new[:-1]):
+        j = k if k < head else (k + shift if k >= len(new) - tail else -1)
+        out.append(line + (ends[j] if 0 <= j < len(ends) else fallback))
+    return source_bytes(("\ufeff" if bom else "") + "".join(out) + new[-1])
+
+
 def source_bytes(text: str) -> bytes:
     """The bytes of the source `text` in the encoding that it declares: the reverse of `source_text`."""
     raw = text.encode("utf-8", "surrogateescape")
@@ -269,10 +295,22 @@ def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFA
     A failed run or a timeout kills the mutant. The result has the counts, the seed, each survivor and the first
     killed mutant as red evidence. `score` counts a timeout as a kill. `score_without_timeouts` leaves the timeouts
     out of the two sides of the ratio."""
-    source = (tree / file).read_text(encoding="utf-8")
+    # The encoding that the file declares (PEP 263): a mutant and the restored file keep it, so the bytes of each line
+    # that the mutant does not change stay as they were.
+    raw = (tree / file).read_bytes()
+    source = source_text(raw)
     result: Dict[str, Any] = {"function": f"{file}:{name}", "nth": nth, "seed": seed, "limit": limit, "timeout_seconds": timeout}
+    # A Rust mutant is made from tokens, so it can fail to compile: the test command then gives `rust.BUILD_FAILED`,
+    # and the mutant is invalid, not killed. Each Rust mutant is a new build, so the limit is lower.
+    invalid_code: Optional[int] = None
     try:
-        mutants, n_sites = mutant_files(source, name, limit, seed, nth)
+        if file.endswith(".rs"):
+            from . import rust
+            invalid_code, limit = rust.BUILD_FAILED, min(limit, rust.MUTANT_LIMIT)
+            result["limit"] = limit
+            mutants, n_sites = rust.mutant_files(source, name, limit, seed, nth)
+        else:
+            mutants, n_sites = mutant_files(source, name, limit, seed, nth)
     except (SyntaxError, ValueError) as e:
         result.update(error=f"{type(e).__name__}: {e}", sites=0, mutants=0, killed=0, survived=0, invalid=0,
                       timeouts=0, survivors=[], first_kill=None, score=None, score_without_timeouts=None)
@@ -290,7 +328,7 @@ def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFA
                 invalid += 1
                 invalids.append({"mutant": m["desc"], "why": m["invalid"][:200]})
                 continue
-            target.write_text(m["source"], encoding="utf-8")
+            target.write_bytes(in_the_form_of(raw, m["source"]))
             got = run_test(command, root, timeout)
             if log:
                 log(f"{m['desc']}: exit {got['exit_code']}")
@@ -298,11 +336,15 @@ def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFA
                 survived += 1
                 survivors.append(m["desc"])
                 continue
+            if invalid_code is not None and got["exit_code"] == invalid_code:
+                invalid += 1
+                invalids.append({"mutant": m["desc"], "why": "the mutant does not compile"})
+                continue
             killed += 1
             timeouts += got["timed_out"]
             if first_kill is None:
                 first_kill = dict(got, mutant=m["desc"])
-        target.write_text(source, encoding="utf-8")
+        target.write_bytes(raw)
     valid = killed + survived
     result.update(sites=n_sites, mutants=len(mutants), killed=killed, survived=survived, invalid=invalid,
                   timeouts=timeouts, survivors=survivors, invalid_mutants=invalids, first_kill=first_kill,
