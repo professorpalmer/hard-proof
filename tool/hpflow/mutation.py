@@ -271,8 +271,17 @@ def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFA
     out of the two sides of the ratio."""
     source = (tree / file).read_text(encoding="utf-8")
     result: Dict[str, Any] = {"function": f"{file}:{name}", "nth": nth, "seed": seed, "limit": limit, "timeout_seconds": timeout}
+    # A Rust mutant is made from tokens, so it can fail to compile: the test command then gives `rust.BUILD_FAILED`,
+    # and the mutant is invalid, not killed. Each Rust mutant is a new build, so the limit is lower.
+    invalid_code: Optional[int] = None
     try:
-        mutants, n_sites = mutant_files(source, name, limit, seed, nth)
+        if file.endswith(".rs"):
+            from . import rust
+            invalid_code, limit = rust.BUILD_FAILED, min(limit, rust.MUTANT_LIMIT)
+            result["limit"] = limit
+            mutants, n_sites = rust.mutant_files(source, name, limit, seed, nth)
+        else:
+            mutants, n_sites = mutant_files(source, name, limit, seed, nth)
     except (SyntaxError, ValueError) as e:
         result.update(error=f"{type(e).__name__}: {e}", sites=0, mutants=0, killed=0, survived=0, invalid=0,
                       timeouts=0, survivors=[], first_kill=None, score=None, score_without_timeouts=None)
@@ -297,6 +306,10 @@ def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFA
             if got["exit_code"] == 0:
                 survived += 1
                 survivors.append(m["desc"])
+                continue
+            if invalid_code is not None and got["exit_code"] == invalid_code:
+                invalid += 1
+                invalids.append({"mutant": m["desc"], "why": "the mutant does not compile"})
                 continue
             killed += 1
             timeouts += got["timed_out"]

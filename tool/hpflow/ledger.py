@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .common import clean_text, git, run_group, shell_quote, venv_python, write_json
-from .mutation import function_source, output_digest, source_hash
+from .lang import function_source as lang_function_source, split_spec
+from .mutation import output_digest, source_hash
 
 LEDGER = ".hpflow/ledger.json"
 VERSION = 1
@@ -54,9 +55,9 @@ def parse_text(text: Optional[str]) -> Dict[str, Any]:
 
 
 def split_function(spec: str) -> List[str]:
-    """`FILE:NAME` to [FILE, NAME]. The name has no colon, the path of a file can have one."""
-    file, _, name = spec.rpartition(":")
-    return [file, name]
+    """`FILE:NAME` to [FILE, NAME]. The path of a file can have a colon, and a Rust name has `::` (see `split_spec`)."""
+    parts = split_spec(spec)
+    return list(parts) if parts else ["", spec]
 
 
 def upsert(path: Path, rows: List[Dict[str, Any]]) -> int:
@@ -103,7 +104,7 @@ def current_hash(row: Dict[str, Any], read: Reader) -> Optional[str]:
     file, name = split_function(str(row.get("function") or ""))
     text = read(file)
     nth = row.get("nth") if isinstance(row.get("nth"), int) and row.get("nth") > 0 else 1
-    return source_hash(function_source(text, name, nth)) if text is not None else None
+    return source_hash(lang_function_source(file, text, name, nth)) if text is not None else None
 
 
 def effective(row: Dict[str, Any], read: Reader) -> Dict[str, Any]:

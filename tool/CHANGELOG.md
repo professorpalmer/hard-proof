@@ -15,6 +15,32 @@
   The gate does not count it and lists it under `waived_not_reviewed`.
   `--allow-partial` still accepts all rows.
 - `FILE:NAME` options split at the last colon that is not a part of `::`.
+- Rust. `targets` reads `.rs` files (`hpflow/rust.py`, no dependency): free
+  functions, methods (`Type::method`, `<Type as Trait>::method`), provided
+  trait methods and functions in inline modules (`m::f`). A nested function
+  is a part of its outer function. A test function (`#[test]`, `#[x::test]`,
+  or in a `#[cfg(test)]` module) is skipped as "test code". A Rust repro is a
+  file `finding_<n>.rs` with `fn run() -> String`. hpflow adds it as a test
+  module at the end of the file of the function, builds the crate with
+  `cargo test -p <crate> --no-run --locked`, runs the one test, and puts the
+  file back. A repro that does not build is not grade 1. Review, import,
+  verify, fix, the fix check (red run and mutants), the ledger and the gate
+  use the same steps as for Python. A fix of a Rust file writes its
+  regression tests in `<stem>_hpfix_test.rs` beside the file and declares it
+  with a `#[path]` module at the end of the file. A ledger row of a Rust fix
+  has a plain `cargo test` command. A Rust mutant that does not build is
+  invalid, not killed, and a Rust function gets at most 8 mutants.
+- `init` of a repository with a Cargo workspace adds each top-level folder
+  with a crate to the default paths, and the cargo files at the root
+  (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo`) to the
+  snapshot. The cargo files are not targets (`review_paths` of
+  `audit.json`). A crate at the root adds `src`.
+- Each build of an audit uses the cargo target folder `<out>/cargo`, and
+  hpflow gives the time of now to each file whose bytes are not the bytes of
+  the last build of that tree. The slot keeps old file times, so without
+  this step cargo can take changed code as fresh. Delete `<out>/cargo` when
+  the audit is done: it holds a full build.
+- `change` (the change review) stays Python only.
 
 ## 0.9.0 (2026-12-12)
 

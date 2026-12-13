@@ -1,7 +1,8 @@
 """A changed file in a programming language that hpflow does not read is code with no review: the gate must fail on it.
 
 hpflow 0.9.0 skipped each changed file whose name does not end in `.py`. A range that changed only Rust or TypeScript
-gave 0 targets, and `hpf gate` passed with nothing reviewed. No model call in these tests.
+gave 0 targets, and `hpf gate` passed with nothing reviewed. hpflow now reads Rust (see test_rust.py), so these tests
+use TypeScript and Go. No model call in these tests.
 """
 from __future__ import annotations
 
@@ -40,7 +41,7 @@ class UnreadLanguageTest(unittest.TestCase):
         self.write("web/old.ts", "export const k = 1;\n")
         self.write("web/data.json", "{}\n")
         self.write("web/README.md", "# web\n")
-        self.write("crate/src/lib.rs", "pub fn h(x: u32) -> u32 {\n    x\n}\n")
+        self.write("svc/main.go", "package main\n\nfunc h(x int) int {\n\treturn x\n}\n")
         self.write("crate/Cargo.lock", "# lock\n")
         self.commit("base")
         self.base = git(self.repo, "rev-parse", "HEAD").strip()
@@ -60,7 +61,7 @@ class UnreadLanguageTest(unittest.TestCase):
     def ctx(self) -> commands.Context:
         return commands.Context(self.out, None)
 
-    def audit(self, paths=("pkg", "web", "crate")) -> dict:
+    def audit(self, paths=("pkg", "web", "svc", "crate")) -> dict:
         commands.cmd_init(self.ctx(), str(self.repo), "HEAD", list(paths), sys.executable, None)
         return commands.cmd_targets(self.ctx(), f"{self.base}..HEAD", None, None, 150, None)
 
@@ -69,14 +70,15 @@ class UnreadLanguageTest(unittest.TestCase):
         (self.out / "review.json").write_text(json.dumps({"runs": [], "findings": []}), encoding="utf-8")
         return commands.cmd_gate(self.ctx(), None, 60, allow_partial)
 
-    def test_a_range_that_changes_only_typescript_and_rust_fails_the_gate(self):
+    def test_a_range_that_changes_only_typescript_and_go_fails_the_gate(self):
         self.write("web/app.ts", "export function g(x: number): number {\n  return x + 1;\n}\n")
-        self.write("crate/src/lib.rs", "pub fn h(x: u32) -> u32 {\n    x + 1\n}\n")
+        self.write("svc/main.go", "package main\n\nfunc h(x int) int {\n\treturn x + 1\n}\n")
         self.commit("change")
         targets = self.audit()
         self.assertEqual(targets["targets"], [])
         rows = {x["file"]: x for x in targets["skipped"]}
-        self.assertEqual(sorted(rows), ["crate/src/lib.rs", "web/app.ts"])
+        self.assertEqual(sorted(rows), ["svc/main.go", "web/app.ts"])
+        self.assertIn("Go", rows["svc/main.go"]["reason"])
         self.assertIn("TypeScript", rows["web/app.ts"]["reason"])
         self.assertEqual(rows["web/app.ts"]["lines"], [[2, 2]])
         r = self.gate()
@@ -101,16 +103,16 @@ class UnreadLanguageTest(unittest.TestCase):
 
     def test_a_waiver_of_the_owner_accepts_one_file_and_not_the_others(self):
         self.write("web/app.ts", "export function g(x: number): number {\n  return x + 1;\n}\n")
-        self.write("crate/src/lib.rs", "pub fn h(x: u32) -> u32 {\n    x + 1\n}\n")
+        self.write("svc/main.go", "package main\n\nfunc h(x int) int {\n\treturn x + 1\n}\n")
         self.commit("change")
         self.audit()
         with redirect_stdout(io.StringIO()) as buf:
             code = main(["waive", "--out", str(self.out), "--skipped", "web/app.ts", "--reason", "UI only", "--by", "owner"])
         self.assertEqual(code, 0, buf.getvalue())
         r = self.gate()
-        self.assertEqual((r["verdict"], [x["file"] for x in r["not_reviewed"]]), ("fail", ["crate/src/lib.rs"]))
+        self.assertEqual((r["verdict"], [x["file"] for x in r["not_reviewed"]]), ("fail", ["svc/main.go"]))
         self.assertEqual([(x["file"], x["waiver"]) for x in r["waived_not_reviewed"]], [("web/app.ts", "UI only")])
-        commands.cmd_waive_skipped(self.ctx(), "crate/src/lib.rs", "checked by hand", "owner")
+        commands.cmd_waive_skipped(self.ctx(), "svc/main.go", "checked by hand", "owner")
         self.assertEqual(self.gate()["verdict"], "pass")
 
     def test_a_waiver_needs_a_row_and_a_reason(self):
@@ -133,9 +135,9 @@ class UnreadLanguageTest(unittest.TestCase):
 
 class LanguageTableTest(unittest.TestCase):
     def test_source_extensions(self):
-        for path in ("a.rs", "a.ts", "a.tsx", "a.js", "a.go", "src/A.java", "x.c", "x.hpp", "run.sh"):
+        for path in ("a.ts", "a.tsx", "a.js", "a.go", "src/A.java", "x.c", "x.hpp", "run.sh"):
             self.assertIsNotNone(lang.unread_language(path), path)
-        for path in ("a.py", "a.md", "a.json", "a.png", "Cargo.lock", "package-lock.json", "a.toml", "a.yaml",
+        for path in ("a.py", "a.rs", "a.md", "a.json", "a.png", "Cargo.lock", "package-lock.json", "a.toml", "a.yaml",
                      "a.d.ts", "a.svg", "a.txt", "a.css"):
             self.assertIsNone(lang.unread_language(path), path)
 
