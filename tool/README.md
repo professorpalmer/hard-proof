@@ -688,7 +688,7 @@ function, and keeps the other stored runs.
   Each repro in `confirmed.json` has the digest of its file. When a repro
   file no longer has that digest (`review --redo` wrote another file there),
   `gate --ref` keeps the bug open and `fix` refuses it: run `verify` again.
-- `fix [--adapter NAME] [--base REF] [--only BUG ...] [--model opus] [--judge-model sonnet] [--rules TEXT]`:
+- `fix [--adapter NAME] [--base REF] [--only BUG ...] [--model opus] [--judge-model sonnet] [--rules TEXT] [--mutants 24] [--seed 1] [--mutant-timeout 60]`:
   for each source file with confirmed bugs, a git worktree `fix/<slug>` on a
   new branch `hpfix/<slug>` from `--base` (default: the audited commit), in
   the audited repository. A build worker writes the fix and the test file
@@ -719,7 +719,11 @@ function, and keeps the other stored runs.
   pushes or merges. If the branch of a worktree has commits that are not in
   the base, `fix` does not delete the branch: the report gives an error for
   that worktree. The report lists each worktree, its diff stat, its new
-  files, the check verdict and the judge verdict.
+  files, the check verdict and the judge verdict. Since 0.9 the check also
+  runs the new test file on the code before the fix and on mutants of each
+  fixed function, and an accepted fix adds rows to the regression ledger
+  (see "Regression ledger and mutation check"). The report gives the numbers
+  of the mutation check (`test_strength`) and the new ledger rows.
 - `audit ...`: `init`, `targets`, `review` and `verify` in one call, with the
   options of each. It stops at the first step that fails. With
   `--changed A..B --change-review`, the call also has the `change` step after
@@ -746,6 +750,71 @@ function, and keeps the other stored runs.
   an error of the environment also comes on the snapshot. The fix check has
   the same rule. An audit folder with no snapshot gets a
   second run on the commit of `--ref`, and two results there do not close the bug.
+  The gate also reads the regression ledger of the repository: at the commit
+  of `--ref`, else in the work tree of the repository. Each `stale` or
+  `broken` row fails the gate, and the report names it (`ledger.failing`).
+- `ledger status [--repo DIR]` and `ledger run [--stale] [--repo DIR] [--python PATH] [--timeout 600]`:
+  read or run the regression ledger of a repository (default: the current
+  folder). These two commands take no `--out`. See "Regression ledger and
+  mutation check".
+
+### Regression ledger and mutation check
+
+The idea comes from DeadInternetStudios/100x-engineer-skill (MIT). The code
+is ours.
+
+An audit checks one release range at one time. The ledger keeps each repro
+of a fixed bug as a regression guard after that range.
+
+**Mutation check.** After the fix worker writes the regression test, the fix
+check does two runs of the test file:
+
+1. Red run. The changed source files go back to the code before the fix, in a
+   copy of the worktree. The test must fail there. If it passes, it does not
+   show the bug, and the check fails.
+2. Kill run. `proof/mutate.py` makes mutants of each fixed function: a
+   negated condition, a changed comparison, a constant off by one, a return
+   of None, a deleted statement, two swapped arguments. The test runs on each
+   mutant in a copy of the worktree, with a time limit (`--mutant-timeout`).
+   A failure or a timeout kills the mutant. A mutant that does not compile is
+   invalid.
+
+The check fails when the test kills no mutant. The report gives the counts
+(killed, survived, invalid, timeouts), the seed, the score with and without
+the timeouts, and each survivor. A survivor can be an equivalent edit, so it
+does not fail the check. Read the list: a survivor often shows an output that
+no test asserts. `--mutants N` sets the most mutants of one function
+(default 24, a sample with `--seed` when the function has more). `--mutants
+0` turns off the two runs, and then the fix adds no ledger row: a row needs
+the red evidence.
+
+**Ledger.** An accepted fix (check accepted, judge PASS) adds one row for
+each fixed bug to `.hpflow/ledger.json` in the worktree of the fix, so the
+ledger goes into the commit of the fix. A row has:
+
+- `id`: the audited commit (12 characters) and the id of the bug.
+- `function`: `FILE:NAME`, and `source_hash`: the SHA-256 of the source of
+  the function (decorators included, dedented).
+- `test_command`: the test command with `{python}` in place of the Python.
+- `red`: the command, the exit code and an output digest of the red run.
+- `mutation` and `first_killed_mutant`: the counts, the survivors, and the
+  first killed mutant with its exit code and output digest.
+- `status` (`holds`, `stale` or `broken`), `checked_at` and `commit`.
+
+A row is `stale` when the hash of its function changes, or when the function
+is gone. `hpf ledger run` runs the test of each row in the repository. A pass
+makes the row `holds` with the new hash. A failure makes it `broken` until
+the source changes or a run passes. `--stale` runs only the rows that do not
+hold.
+
+```sh
+hpf ledger status --repo .
+hpf ledger run --stale --repo .
+git add .hpflow/ledger.json && git commit -m "ledger: run the regression tests again"
+```
+
+Each operation is idempotent. A second `fix` or `ledger run` with the same
+result writes the same file.
 
 ### The fixed path of a repro run
 

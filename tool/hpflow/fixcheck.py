@@ -17,9 +17,10 @@ import sys
 from pathlib import Path
 from typing import Any, Collection, Dict, List, Optional, Sequence
 
-from . import slot
-from .common import (UsageError, decode_source, disk_spelling, git_status, project_python, repro_state, run_group, run_snippet,
-                     shell_quote)
+from . import mutation, slot
+from .common import (UsageError, decode_source, target_nth, disk_spelling, git, git_status, project_python, repro_state, run_group,
+                     run_snippet, shell_quote)
+from .ledger import LEDGER
 
 MAX_RELATED_BYTES = 400_000
 # The number of related test files in one test command.
@@ -58,7 +59,8 @@ def in_scope(path: str, scope: List[str]) -> bool:
 def out_of_scope(tree: Path, scope: List[str]) -> Optional[List[str]]:
     """The changed paths that are not in the write scope. None when git cannot read the status of the worktree."""
     changed = changed_files(tree)
-    return None if changed is None else sorted(p for p in changed if not in_scope(p, scope))
+    # hpflow writes the ledger into the worktree after an accepted fix. It is not a change of the worker.
+    return None if changed is None else sorted(p for p in changed if not in_scope(p, scope) and p != LEDGER)
 
 
 def module_name(file: str) -> str:
@@ -257,6 +259,7 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
         return {"verdict": "reject", "problems": [str(e)], "large_test_files_not_run": []}
     problems = []
     skipped: List[str] = []
+    mutation_report: Optional[Dict[str, Any]] = None
     stray = out_of_scope(tree, spec["scope"]) if spec.get("scope") else []
     if stray is None:
         # No list of the changed files is no proof that the change stays in its scope.
@@ -356,6 +359,9 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
         p = run_tests(spec, tree, [spec["test_file"]], 900)
         if p.returncode != 0:
             problems.append("the new test file fails:\n" + (p.stdout + p.stderr)[-1500:])
+        elif spec.get("mutation"):
+            mutation_report = test_strength(spec, tree)
+            problems += mutation_report.pop("problems")
         related: Dict[Path, List[str]] = {}
         # The worker can change more source files than the one of the bug, so the tests of each changed module run.
         # A deleted or renamed module is in the list too (git status gives the old path): a test that still imports
@@ -382,7 +388,56 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
             if p.returncode not in (0, 5):
                 problems.append("tests of the repository fail after the change:\n" + (p.stdout + p.stderr)[-2000:])
                 break
-    return {"verdict": "accept" if not problems else "reject", "problems": problems, "large_test_files_not_run": skipped}
+    result = {"verdict": "accept" if not problems else "reject", "problems": problems, "large_test_files_not_run": skipped}
+    if mutation_report is not None:
+        result["mutation"] = mutation_report
+    return result
+
+
+def old_sources(spec: Dict[str, Any], tree: Path) -> Dict[str, Optional[str]]:
+    """The text before the fix of each changed source file of the worktree (None: the file was not there), decoded
+    with the encoding that the file declares (PEP 263). `mutation.source_bytes` gives its bytes back. The new test
+    file and the other test files stay as the fix left them."""
+    base = spec.get("base") or "HEAD"
+    old: Dict[str, Optional[str]] = {}
+    for f in changed_files(tree) or []:
+        if not f.endswith(".py") or is_test_name(f) or f == spec["test_file"]:
+            continue
+        code, text = git(tree, "show", f"{base}:{f}")
+        # `git` keeps each byte that is not UTF-8 as a surrogate escape, so this gives the bytes of the file back.
+        old[f] = mutation.source_text(text.encode("utf-8", "surrogateescape")) if code == 0 else None
+    return old
+
+
+def test_strength(spec: Dict[str, Any], tree: Path) -> Dict[str, Any]:
+    """Two checks of the new test file.
+
+    1. Red: the test must fail on the code before the fix (the changed source files put back).
+    2. Kill: for each fixed function, the test runs on each mutant of the function. The test must kill at least one
+       mutant. A survivor can be an equivalent edit, so the report lists the survivors and they do not fail the check."""
+    cfg = spec["mutation"]
+    timeout = float(cfg.get("timeout") or mutation.DEFAULT_TIMEOUT)
+    command = test_command(spec, [spec["test_file"]])
+    problems: List[str] = []
+    red = mutation.red_run(tree, command, old_sources(spec, tree), max(timeout, 120.0))
+    if not red["failed"]:
+        problems.append(f"the new test file {spec['test_file']} passes on the code before the fix, so it does not show "
+                        "the bug. Write a test that fails on the old code")
+    # A name and the number of its definition: two definitions of one name are two functions.
+    functions = list(dict.fromkeys((b["function"], target_nth(dict(b, file=spec["file"])))
+                                   for b in spec["bugs"] if b.get("function")))
+    kills = []
+    for name, nth in functions:
+        k = mutation.kill_check(tree, spec["file"], name, command, int(cfg.get("limit") or mutation.DEFAULT_LIMIT),
+                                int(cfg.get("seed", mutation.DEFAULT_SEED)), timeout, nth=nth)
+        kills.append(k)
+        valid = k["killed"] + k["survived"]
+        if k.get("error"):
+            problems.append(f"the mutation check cannot read {spec['file']}:{name} after the fix ({k['error']})")
+        elif valid and not k["killed"]:
+            problems.append(f"the new test file kills 0 of {valid} mutants of {spec['file']}:{name} (seed {k['seed']}). "
+                            "Assert each field and output that the function changes, and try boundary values")
+    return {"problems": problems, "red": red, "functions": kills}
 
 
 def main() -> int:

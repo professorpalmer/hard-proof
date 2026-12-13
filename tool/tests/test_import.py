@@ -388,7 +388,8 @@ class BriefTextTest(unittest.TestCase):
         import hashlib
         pins = {"REVIEW": "87cb1cba2c739fafd5982dbba27b5158cb075bcbb62c5a6e26802ae5eda30982",
                 "REVIEW_FILE": "04c8a93d3cb7d22cabd39663023802abbde25e3557b24197993bd1fc4be438fc",
-                "VERIFY": "cf98e6aefd85fd45786c8e86d8b6ea5e2106b29c2a2c36661a077429c48820fc"}
+                # hpflow 0.9 added the three edge rules (`briefs.EDGE_RULES`) to the verifier brief on purpose.
+                "VERIFY": "5fd04189eea412566e588c47b50db0446fb5b7fc02d1b512c9a50be3e0e74e2c"}
         for name, pin in pins.items():
             self.assertEqual(hashlib.sha256(getattr(briefs, name).encode("utf-8")).hexdigest(), pin, name)
 

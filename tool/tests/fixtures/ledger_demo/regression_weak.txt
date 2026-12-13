@@ -1,0 +1,9 @@
+import unittest
+
+from pkg.mod import clamp
+
+
+class ClampTest(unittest.TestCase):
+    def test_doc(self):
+        # Weak: it reads the docstring, not the result. It fails on the old code, but no mutant changes it.
+        self.assertIn("both ends", clamp.__doc__)
