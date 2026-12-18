@@ -42,7 +42,8 @@ function unwrap(expr) {
 }
 
 // A call that wraps a component or a handler: memo(() => ...), forwardRef(function (...) {...}), useCallback(...).
-// The function is its first argument that is a function.
+// The function is the first function in the arguments, in order, also in a call in an argument:
+// memo(forwardRef(() => ...)) gives the arrow, and so does a(b(() => 1), () => 2).
 function wrapped(expr) {
   expr = unwrap(expr);
   if (!expr) return null;
