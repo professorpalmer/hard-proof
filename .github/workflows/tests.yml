@@ -36,8 +36,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tsdeps"
           cd "$RUNNER_TEMP/tsdeps"
-          npm init -y > /dev/null
-          npm install --no-audit --no-fund typescript@6 vitest@4
+          echo '{"name": "hpflow-ts-tests", "private": true, "devDependencies": {"typescript": "6.0.3", "vitest": "4.1.12"}}' > package.json
+          # npm 10 fails on the optional peers of vitest 4 ("reading 'edgesOut'") without --legacy-peer-deps.
+          npm install --no-audit --no-fund --legacy-peer-deps
           echo "HPFLOW_TEST_NODE_MODULES=$RUNNER_TEMP/tsdeps/node_modules" >> "$GITHUB_ENV"
       - name: Tests of the audit ladder (no model call, no Lean)
         working-directory: tool
