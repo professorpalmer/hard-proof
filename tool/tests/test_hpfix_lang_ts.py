@@ -234,6 +234,10 @@ class Round2Test(unittest.TestCase):
                          ["<<A as Tr>::X as Foo>::f", "<<B as Tr>::X as Foo>::f", "<<Vec<T> as Tr<u8>>::X as Foo>::f",
                           "<Vec as Foo>::f"])
 
+    def test_a_turbofish_is_no_qualified_path_and_a_length_keeps_as(self):
+        src = "impl Foo::<A> { fn m() {} }\ntrait Tr { fn g(); }\nimpl Tr for [u8; <A as B>::N] { fn g() {} }\n"
+        self.assertEqual([f["function"] for f in rust.functions_of(src)], ["Foo::m", "<[u8;<A as B>::N] as Tr>::g"])
+
     def test_the_bars_of_a_closure_are_no_operator(self):
         text = "fn f(a: bool) -> i32 {\n    let c = || 1;\n    let d = move || 2;\n    if a || a { 0 } else { c() }\n}\n"
         descs = [m["desc"] for m in rust.mutant_files(text, "f", 20, 1)[0]]
