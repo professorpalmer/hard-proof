@@ -230,8 +230,17 @@ def _type_name(head: List[Token]) -> str:
     # The bracket depth of the length of an array type (`[u8; N - 1]`), from its `;`: 0 outside a length. Each
     # token of a length is a part of the name, as it is written, so two lengths give two names.
     length = 0
+    # The angle depth of a qualified path (`<A as Tr>::X`): a `<` that follows no name opens one. Its tokens name the
+    # type, so they are kept as they are written.
+    qualified = 0
+    prev: Optional[Token] = None
     for t in head:
-        if length and depth == 0:
+        last, prev = prev, t
+        if qualified or (depth == 0 and not length and _is(t, "punct", "<")
+                         and not (last and (last[0] == "id" or _is(last, "punct", ">")))):
+            qualified += 1 if _is(t, "punct", "<") else -1 if _is(t, "punct", ">") else 0
+            parts.append(" as " if t[0] == "id" and t[1] == "as" else t[1])
+        elif length and depth == 0:
             if t[0] == "punct" and t[1] == "[":
                 length += 1
             elif t[0] == "punct" and t[1] == "]":

@@ -227,6 +227,13 @@ class Round2Test(unittest.TestCase):
                          ["<[u8;2*3] as Tr>::g", "<[u8;23] as Tr>::g", "<[u8;N-1] as Tr>::g", "<[u8;4+1] as Tr>::g",
                           "<[u8;{N}] as Tr>::g", "<[[u8;2];3] as Tr>::g", "<([u8;2],u8) as Tr>::g"])
 
+    def test_a_qualified_path_keeps_its_type_and_trait(self):
+        src = ("trait Foo { fn f(); }\nimpl Foo for <A as Tr>::X { fn f() {} }\nimpl Foo for <B as Tr>::X { fn f() {} }\n"
+               "impl Foo for <Vec<T> as Tr<u8>>::X { fn f() {} }\nimpl<T> Foo for Vec<T> { fn f() {} }\n")
+        self.assertEqual([f["function"] for f in rust.functions_of(src)],
+                         ["<<A as Tr>::X as Foo>::f", "<<B as Tr>::X as Foo>::f", "<<Vec<T> as Tr<u8>>::X as Foo>::f",
+                          "<Vec as Foo>::f"])
+
     def test_the_bars_of_a_closure_are_no_operator(self):
         text = "fn f(a: bool) -> i32 {\n    let c = || 1;\n    let d = move || 2;\n    if a || a { 0 } else { c() }\n}\n"
         descs = [m["desc"] for m in rust.mutant_files(text, "f", 20, 1)[0]]
