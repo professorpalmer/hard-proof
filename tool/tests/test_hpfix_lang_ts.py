@@ -279,6 +279,19 @@ class BriefTest(unittest.TestCase):
                 self.assertNotIn("docstring", lang.named(name).brief(text), name)
 
 
+class GradeReasonTest(unittest.TestCase):
+    def test_a_repro_of_a_file_with_no_package_names_the_cause(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp).resolve()
+            ctx = commands.Context(out, None)
+            (ctx.src / "tool").mkdir(parents=True)
+            (ctx.src / "tool" / "helper.cjs").write_text("function f() { return 1; }\n")
+            snippet = out / "r.ts"
+            snippet.write_text("export function run() { return 1; }\n")
+            got = commands.repro_grade(ctx, snippet, sys.executable, 60, "", file="tool/helper.cjs")
+        self.assertEqual((got["grade"], got["reason"]), (0, "no package.json holds tool/helper.cjs"))
+
+
 @unittest.skipUnless(HAVE_TS, "HPFLOW_TEST_NODE_MODULES with typescript is not set")
 class HelperTest(unittest.TestCase):
     def test_a_function_of_a_dotted_namespace_is_found(self):

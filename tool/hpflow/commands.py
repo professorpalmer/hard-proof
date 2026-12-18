@@ -891,7 +891,8 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
     if got.get("error") == "time limit":
         reason = f"the repro timed out ({repro_timeout} seconds)"
     elif got.get("error") == "no run":
-        reason = "the repro file defines no run() function"
+        # The runner names the cause: no run() function, or no package or crate that holds the file.
+        reason = got.get("message") or "the repro file defines no run() function"
     elif got.get("error") == "no output":
         # The interpreter stopped (os._exit, a crash), so nothing was raised.
         reason = "the repro process ended without a result" + (f": {got.get('message')}" if got.get("message") else "")
