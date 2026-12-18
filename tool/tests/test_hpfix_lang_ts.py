@@ -245,6 +245,11 @@ class Round2Test(unittest.TestCase):
                          ["<<dyn Tr as Q>::X as A>::f", "<<&mut T as Q>::X as A>::f", "<<&'a T as Q>::X as A>::f",
                           "<[u8;N as usize] as A>::f"])
 
+    def test_two_words_of_a_type_keep_a_space(self):
+        src = 'trait Tr { fn m(); }\nimpl Tr for extern fn() { fn m() {} }\nimpl Tr for extern "C" fn() { fn m() {} }\n'
+        self.assertEqual([f["function"] for f in rust.functions_of(src)],
+                         ["<extern fn() as Tr>::m", '<extern "C" fn() as Tr>::m'])
+
     def test_the_bars_of_a_closure_are_no_operator(self):
         text = "fn f(a: bool) -> i32 {\n    let c = || 1;\n    let d = move || 2;\n    if a || a { 0 } else { c() }\n}\n"
         descs = [m["desc"] for m in rust.mutant_files(text, "f", 20, 1)[0]]

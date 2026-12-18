@@ -286,7 +286,10 @@ def _type_name(head: List[Token]) -> str:
             parts.append("::")
         elif depth == 0 and t[0] == "punct" and t[1] in ("(", ")", "[", "]", ",", ";"):
             parts.append(t[1])
-    name = "".join(parts)
+    # Two words of the name (`extern fn`, `extern "C" fn`) get one space between them.
+    name = ""
+    for part in parts:
+        name += (" " if re.search(r"[\w\"']$", name) and re.match(r"[\w\"]", part) else "") + part
     return re.sub(r"::(?=::)", "", name).strip(":").strip(" +") or "impl"
 
 
