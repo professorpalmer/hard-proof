@@ -18,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hpflow import commands  # noqa: E402
+from hpflow import commands, rust  # noqa: E402
 
 DEPS = os.environ.get("HPFLOW_TEST_NODE_MODULES")
 HAVE_TS = bool(DEPS and shutil.which("node") and (Path(DEPS) / "typescript" / "package.json").is_file())
@@ -119,6 +119,50 @@ class ReproHomeTest(unittest.TestCase):
         self.assertEqual([(x["file"], x["reason"]) for x in got["skipped"]],
                          [("tool/helper.cjs", "no repro can run for this file: no package.json holds tool/helper.cjs")])
 
+
+
+class PackageNameTest(unittest.TestCase):
+    """The answer of `no_crate` rests on `rust.package_name`, which read Cargo.toml line by line (self-audit)."""
+
+    def test_each_form_of_the_package_name(self):
+        cases = {
+            "package.name = 'demo'\n": "demo",
+            '[package]\n"name" = "demo"\n': "demo",
+            'package = { version = "1", name = "demo" }\n': "demo",
+            '[ "package" ]\nname = "demo" # c\n': "demo",
+            '[package]\ndescription = """\nname = "z"\n"""\nname = "real"\n': "real",
+            "[package]\nnotes = '''\n[x]\nname = 'q'\n'''\nname = 'real'\n": "real",
+            '[package]\nname = "a#b"\n': "a#b",
+            '[[bin]]\nname = "b"\n[package]\nname = "p"\n': "p",
+            '[package.metadata]\nname = "x"\n': None,
+            '[workspace]\nmembers = ["a"]\n': None,
+        }
+        for text, name in cases.items():
+            self.assertEqual(rust.package_name(text), name, text)
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib is in Python 3.11 and later")
+    def test_the_name_is_the_name_that_a_toml_parser_reads(self):
+        import random
+        import tomllib
+        rng = random.Random(7)
+        pieces = ['[package]', '[dependencies]', '[[bin]]', '[package.metadata]', '[workspace]', '["package"]',
+                  'description = """\nname = "fake"\n"""', "notes = '''\n[package]\nname = 'fake2'\n'''",
+                  'version = "1" # name = "c"', 'x = "#"', 'package.name = "dotted"',
+                  'package = { name = "inl", v = "1" }', 'other.name = "o"']
+        keys, values = ["name", '"name"', "'name'"], ['"n1"', "'n2'", '"a\\"b"']
+        checked = 0
+        for _ in range(3000):
+            lines = [rng.choice(keys) + " = " + rng.choice(values) if rng.random() < 0.35 else rng.choice(pieces)
+                     for _ in range(rng.randint(1, 6))]
+            text = "\n".join(lines) + "\n"
+            try:
+                table = tomllib.loads(text).get("package")
+            except tomllib.TOMLDecodeError:
+                continue
+            want = table.get("name") if isinstance(table, dict) else None
+            self.assertEqual(rust.package_name(text), want, text)
+            checked += 1
+        self.assertGreater(checked, 1000)
 
 if __name__ == "__main__":
     unittest.main()

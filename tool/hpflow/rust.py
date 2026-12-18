@@ -529,19 +529,113 @@ NO_TESTS = 5
 REPRO_TEST = "hpf_repro"
 
 
-def package_name(manifest: str) -> Optional[str]:
-    """The `name` of the `[package]` table of a Cargo.toml, or None (a workspace root with no package)."""
-    table = None
-    for raw in manifest.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        m = re.match(r"^\[\s*([^\]]+?)\s*\]$", line)
-        if m:
-            table = m.group(1)
+def toml_without_comments(text: str) -> str:
+    """`text` (TOML) with its comments removed and each multi-line string replaced by `""`, so that each line holds
+    at most one statement. Single-line strings stay as written: a `#` in them is no comment."""
+    out: List[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            quote = text[i:i + 3]
+            j = i + 3
+            while j < n and not text.startswith(quote, j):
+                j += 2 if quote == '"""' and text[j] == "\\" else 1
+            # A closing quote can have one or two quotes of the string before it (`""""`).
+            j += 3
+            while j < n and text[j] == quote[0]:
+                j += 1
+            out.append('""')
+            i = j
+        elif c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c and text[j] != "\n":
+                j += 2 if c == '"' and text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif c == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+_TOML_KEY_PART = re.compile(r"""\s*(?:([A-Za-z0-9_-]+)|"((?:[^"\\]|\\.)*)"|'([^']*)')\s*""")
+_TOML_STRING = re.compile(r"""\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')""")
+
+
+def toml_key(text: str, i: int) -> Tuple[Optional[List[str]], int]:
+    """The parts of the dotted key at `text[i:]` (`a."b".c`) and the index after it, or (None, i)."""
+    parts: List[str] = []
+    while True:
+        m = _TOML_KEY_PART.match(text, i)
+        if not m or m.end() == i:
+            return None, i
+        part = m.group(1) if m.group(1) is not None else (m.group(3) if m.group(3) is not None else m.group(2))
+        if m.group(2) is not None:
+            part = toml_basic(m.group(2))
+        parts.append(part)
+        i = m.end()
+        if i < len(text) and text[i] == ".":
+            i += 1
             continue
-        # A basic string ("name") or a literal string ('name'): TOML has both.
-        m = re.match(r"""^name\s*=\s*(?:"([^"]+)"|'([^']+)')""", line)
-        if m and table == "package":
-            return m.group(1) or m.group(2)
+        return parts, i
+
+
+def toml_basic(raw: str) -> str:
+    """The value of the inside of a TOML basic string (escapes as in JSON, which a package name does not need)."""
+    try:
+        return json.loads('"' + raw + '"')
+    except ValueError:
+        return raw
+
+
+def toml_string(text: str, i: int) -> Optional[str]:
+    """The value of the string at `text[i:]`, or None."""
+    m = _TOML_STRING.match(text, i)
+    if not m:
+        return None
+    return toml_basic(m.group(1)) if m.group(1) is not None else m.group(2)
+
+
+def package_name(manifest: str) -> Optional[str]:
+    """The `name` of the `package` table of a Cargo.toml, or None (a workspace root with no package). The table can
+    be a header (`[package]`), a dotted key (`package.name = ...`) or an inline table (`package = { name = ... }`),
+    and each key can be quoted."""
+    table: List[str] = []
+    for line in toml_without_comments(manifest).splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            array = line.startswith("[[")
+            parts, end = toml_key(line, 2 if array else 1)
+            table = (parts or []) if not array else ["[[]]"]
+            continue
+        parts, end = toml_key(line, 0)
+        if parts is None or not line[end:].startswith("="):
+            continue
+        key, value = table + parts, end + 1
+        if key == ["package", "name"]:
+            return toml_string(line, value)
+        if key == ["package"] and line[value:].strip().startswith("{"):
+            inner = line[value:].strip()[1:]
+            i = 0
+            while i < len(inner):
+                parts, end = toml_key(inner, i)
+                if parts is None or not inner[end:].startswith("="):
+                    return None
+                m = _TOML_STRING.match(inner, end + 1)
+                if parts == ["name"]:
+                    return toml_string(inner, end + 1)
+                # Another key of the inline table: go to the next one. Only a string value can be skipped here.
+                if not m:
+                    return None
+                i = m.end()
+                rest = inner[i:].lstrip()
+                if not rest.startswith(","):
+                    return None
+                i = len(inner) - len(rest) + 1
     return None
 
 
