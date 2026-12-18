@@ -56,7 +56,8 @@ def snippet_env(home: Path) -> Dict[str, str]:
     unchanged code compares equal.
 
     PATH is the PATH of hpflow after the system folders. Code under audit can start a tool such as `rg`, and a repro
-    that finds no tool shows a fallback, not the claim. The old and the new commit run with the same PATH."""
+    that finds no tool shows a fallback, not the claim. The old and the new commit run with the same PATH, and with
+    the same HPFLOW_TYPESCRIPT."""
     env = {"HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0"}
     if WINDOWS:
         root = os.environ.get("SYSTEMROOT", r"C:\Windows")
@@ -66,6 +67,9 @@ def snippet_env(home: Path) -> Dict[str, str]:
         system = ["/usr/bin", "/bin"]
     folders = system + [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and d not in system]
     env["PATH"] = os.pathsep.join(folders)
+    # The `typescript` package that hpflow uses, for the same reason: code that parses TypeScript finds it.
+    if os.environ.get("HPFLOW_TYPESCRIPT"):
+        env["HPFLOW_TYPESCRIPT"] = os.environ["HPFLOW_TYPESCRIPT"]
     return env
 
 
