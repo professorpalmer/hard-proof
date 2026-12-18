@@ -164,6 +164,10 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     # searched as a whole. Not the root: it holds each other folder of the repository (a venv also).
     # Only an import counts there: a test of the same name in another subpackage tests the module of that package.
     top = Path(file).parts[:1] if len(Path(file).parts) > 1 else ()
+    # A helper of the tests folder (`tests/helpers.py`) is no module of a top package: the tests import it by its
+    # own name (pytest puts the folder on sys.path), and a test there named for it tests it.
+    if top and tree / top[0] == dirs[0][0]:
+        top = ()
     dirs += [(tree / top[0], True)] if top else []
     by_import = {tree / top[0]} if top else set()
     # The root `tests` folder when `tests_dir` is another one (`pkg/tests`): a test there can import the module. Only

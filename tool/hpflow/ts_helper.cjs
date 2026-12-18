@@ -102,8 +102,15 @@ function functions(req) {
         const f = wrapped(s.expression);
         if (f) add(prefix + "default", s, f);
         else if (ts.isObjectLiteralExpression(s.expression)) objectMembers(s.expression, prefix + "default.");
-      } else if (ts.isModuleDeclaration(s) && s.body && ts.isModuleBlock(s.body)) {
-        statements(s.body.statements, prefix + nameText(s.name, sf) + ".");
+      } else if (ts.isModuleDeclaration(s)) {
+        // `namespace A.B { }` is a declaration of A whose body is the declaration of B.
+        let name = nameText(s.name, sf);
+        let body = s.body;
+        while (body && ts.isModuleDeclaration(body)) {
+          name += "." + nameText(body.name, sf);
+          body = body.body;
+        }
+        if (body && ts.isModuleBlock(body)) statements(body.statements, prefix + name + ".");
       }
     }
   }
@@ -120,7 +127,10 @@ function exportsOf(req) {
   const isExported = (s) => (ts.getCombinedModifierFlags(s) & ts.ModifierFlags.Export) !== 0;
   for (const s of sf.statements) {
     if (ts.isExportDeclaration(s) && s.exportClause && ts.isNamedExports(s.exportClause) && !s.moduleSpecifier) {
-      for (const e of s.exportClause.elements) exported.add((e.propertyName || e.name).text);
+      // `export { a as b }` exports the name b, not a.
+      for (const e of s.exportClause.elements) {
+        if (!e.propertyName || e.propertyName.text === e.name.text) exported.add(e.name.text);
+      }
       continue;
     }
     const names = [];
@@ -187,7 +197,10 @@ function sites(req) {
   }
   visit(sf);
   out.sort((x, y) => x.a - y.a || (x.new < y.new ? -1 : 1));
-  return out;
+  // A swap can give code that does not parse (`a-+b` becomes `a++b`). Such a mutant is not a mutant of the code.
+  if (sf.parseDiagnostics.length) return out;
+  return out.filter((m) => parse({name: req.name, text: req.text.slice(0, m.a) + m.new + req.text.slice(m.b)})
+    .parseDiagnostics.length === 0);
 }
 
 let input = "";

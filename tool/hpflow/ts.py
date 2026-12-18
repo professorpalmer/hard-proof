@@ -50,6 +50,8 @@ def find_typescript(repo: Optional[Path], file: str = "") -> Path:
     `node_modules/typescript` from the folder of the file up to the repository root."""
     env = os.environ.get("HPFLOW_TYPESCRIPT")
     if env:
+        if not (Path(env) / "package.json").is_file():
+            raise Unavailable(f"HPFLOW_TYPESCRIPT is {env}, a folder with no typescript package")
         return Path(env)
     if repo is not None:
         # A git worktree (a fix worktree) has no installed packages: then the main worktree of its repository.
@@ -288,6 +290,20 @@ function text(e: any): string {{
   return String(e && e.message !== undefined ? e.message : e).slice(0, 300);
 }}
 
+// The text of a result. JSON gives "null" for NaN and Infinity and "0" for -0, and it cannot write a bigint.
+function show(r: any): string {{
+  if (typeof r === "string") return r;
+  if (typeof r === "number") return Object.is(r, -0) ? "-0" : String(r);
+  if (typeof r === "bigint") return String(r) + "n";
+  try {{
+    const j = JSON.stringify(r);
+    if (j !== undefined) return j;
+  }} catch (e) {{
+    // A cycle or a bigint inside: the plain text form.
+  }}
+  return String(r);
+}}
+
 function kind(e: any): string {{
   return (e && e.constructor && e.constructor.name) || "Error";
 }}
@@ -321,7 +337,7 @@ test("hpflow repro", async () => {{
     if (out === null) {{
       try {{
         const r = await m.run();
-        out = {{ ok: true, result: typeof r === "string" ? r : JSON.stringify(r) ?? String(r) }};
+        out = {{ ok: true, result: show(r) }};
       }} catch (e: any) {{
         out = {{ ok: false, error: kind(e), message: text(e) }};
       }}
@@ -400,17 +416,19 @@ def run_repro(tree: Path, snippet: Path, file: Optional[str], home: Path, timeou
 # ---------------------------------------------------------------- regression tests of a fix
 
 def test_file_for(file: str) -> str:
-    """The regression test file of a fix of `file`: `<stem>.hpfix.test.ts` (`.tsx` for a JSX file) beside the
-    file. hpflow runs it with its own include, so the test folders of the package do not matter."""
+    """The regression test file of a fix of `file`: `<name>.hpfix.test.ts` (`.tsx` for a JSX file) beside the file,
+    with the full file name, so `util.ts` and `util.js` in one folder get two test files. hpflow runs it with its own
+    include, so the test folders of the package do not matter."""
     p = PurePosixPath(file)
     ext = "tsx" if p.suffix.lower() in (".tsx", ".jsx") else "ts"
-    return str(p.with_name(f"{p.stem}.hpfix.test.{ext}"))
+    return str(p.with_name(f"{p.name}.hpfix.test.{ext}"))
 
 
-def test(tree: Path, repo: Optional[Path], file: str, tests: Sequence[str], related: bool, timeout: float) -> int:
+def test(tree: Path, repo: Optional[Path], file: str, tests: Sequence[str], related: bool, timeout: float,
+         whole: bool = False) -> int:
     """Run the tests `tests` (paths from the tree root) with the vitest of the package of `file`. With `related`,
     the tests of the package that import the files `tests` (`vitest related`), with the config of the package as
-    it is. The exit code: 0, NO_TESTS, or a failure."""
+    it is. With `whole`, each test of the package. The exit code: 0, NO_TESTS, or a failure."""
     root = tree.resolve()
     pkg = package_dir(root, file)
     if pkg is None:
@@ -418,8 +436,8 @@ def test(tree: Path, repo: Optional[Path], file: str, tests: Sequence[str], rela
         return 2
     link_node_modules(root, repo, pkg)
     rel = [(root / t).relative_to(pkg).as_posix() for t in tests]
-    args = ["related", "--run", *rel] if related else ["run", *rel]
-    code, out, err = run_vitest(pkg, root, args, None if related else rel, timeout, test_env())
+    args = ["run"] if whole else ["related", "--run", *rel] if related else ["run", *rel]
+    code, out, err = run_vitest(pkg, root, args, None if related or whole else rel, timeout, test_env())
     sys.stdout.write(out[-20000:])
     sys.stderr.write(err[-20000:])
     if code is None:
@@ -428,14 +446,13 @@ def test(tree: Path, repo: Optional[Path], file: str, tests: Sequence[str], rela
     return code
 
 
-def ledger_command(tree: Path, file: str, test_file: str) -> str:
-    """A plain command that runs the regression test file in the package of `file`, for the ledger."""
-    import shlex
-    pkg = package_dir(tree, file)
-    rel_pkg = pkg.relative_to(tree.resolve()).as_posix() if pkg else "."
-    rel_test = (tree.resolve() / test_file).relative_to(pkg or tree.resolve()).as_posix()
-    run = shlex.join(["npx", "vitest", "run", rel_test])
-    return run if rel_pkg == "." else f"cd {shlex.quote(rel_pkg)} && {run}"
+def ledger_command(file: str, test_file: str) -> str:
+    """The ledger command of a fix of `file`: the test command of the fix check, with the include of hpflow, so the
+    regression test file runs also when the vitest config of the package does not include it. `hpf ledger run`
+    puts its own Python in place of `{hpflow_python}` and runs it in the repository."""
+    from .common import shell_quote
+    return " ".join(["{hpflow_python}", "-m", "hpflow.ts", "test", "--repo", ".", shell_quote(file),
+                     shell_quote(test_file)])
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -446,12 +463,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     t = sub.add_parser("test")
     t.add_argument("--repo")
     t.add_argument("--related", action="store_true")
+    t.add_argument("--all", action="store_true", help="run each test of the package of FILE")
     t.add_argument("--timeout", type=float, default=1500)
     t.add_argument("file")
     t.add_argument("tests", nargs="*")
     a = ap.parse_args(argv)
     tests = a.tests or ([] if not a.related else [a.file])
-    return test(Path.cwd(), Path(a.repo) if a.repo else None, a.file, tests, a.related, a.timeout + START_TIMEOUT)
+    return test(Path.cwd(), Path(a.repo) if a.repo else None, a.file, tests, a.related, a.timeout + START_TIMEOUT,
+                whole=a.all)
 
 
 if __name__ == "__main__":

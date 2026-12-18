@@ -19,7 +19,7 @@
   export is there as `__hpflow_<name>` for the run. A named import that the
   module does not export is a failed import. Each tree of an audit gets a
   `node_modules` folder of links to the repository. A fix writes its tests in
-  `<stem>.hpfix.test.ts`. The fix check runs the red run, `vitest related`
+  `<name>.hpfix.test.ts` (`util.ts.hpfix.test.ts`). The fix check runs the red run, `vitest related`
   and up to 12 mutants from the syntax tree. `init` adds the top-level node
   packages to the review paths and the build files of each package to the
   snapshot. hpflow runs tests with vitest only.

@@ -780,6 +780,10 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             if not path.is_file():
                 raise UsageError(f"{file} is not in the snapshot {ctx.src}")
             text = source_text(path)
+            if lang.reader(file) is None:
+                skipped.append({"file": file, "function": None,
+                                "reason": f"not a file in a language that hpflow reads ({lang.read_titles()})"})
+                continue
             missing = lang.of(file).unavailable(file, repo) if lang.of(file) else None
             if missing:
                 raise UsageError(f"hpflow cannot read {file} on this machine: {missing}")
@@ -1696,8 +1700,12 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
         # A claim is confirmed only when each verifier says `real`. So the later verifiers run only for a
         # group in which the first verifier said `real` for one claim or more.
         results = pool_map(ctx, one, [(g, mids[0]) for g in groups.values()])
-        first_real = {r["group"] for r, _ in results
-                      if any(isinstance(v, dict) and v.get("verdict") == "real" for v in (r.get("verdicts") or []))}
+        # The verdicts as the result reads them (`given_verdicts`), and only for the claims of the group: a stray
+        # entry, a `k` of `true` or a claim of another group does not start the later verifiers.
+        by_key = {g["key"]: g for g in groups.values()}
+        first_real = {r["group"] for r, _ in results if r.get("group") in by_key
+                      and any((given_verdicts(r).get(c["k"]) or {}).get("verdict") == "real"
+                              for c in by_key[r["group"]]["claims"])}
         results += pool_map(ctx, one, [(g, m) for g in groups.values() if g["key"] in first_real for m in mids[1:]])
     else:
         results = pool_map(ctx, one, [(g, m) for g in groups.values() for m in mids])
@@ -2053,6 +2061,16 @@ def waived(waivers: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return waiver_of(waivers, b) is not None
 
 
+def numbered_test_file(name: str, n: int) -> str:
+    """The test file `name` with the number `n`: before `.test.` of a name such as `a.ts.hpfix.test.tsx`
+    (`a.ts.hpfix_2.test.tsx`, still a test file name), else before the suffix (`test_m_hpfix_2.py`)."""
+    p = PurePosixPath(name)
+    if ".test." in p.name:
+        i = p.name.rindex(".test.")
+        return str(p.with_name(f"{p.name[:i]}_{n}{p.name[i:]}"))
+    return str(p.with_name(f"{p.stem}_{n}{p.suffix}"))
+
+
 def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, Any]], tree: Path) -> List[Dict[str, Any]]:
     """The ledger rows of an accepted fix: one for each fixed bug, with the hash of the fixed function, the test
     command, the red evidence and the counts of the mutation check. The time is the end of the fix run, so a second
@@ -2062,8 +2080,9 @@ def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, A
     kills = {(k.get("function"), k.get("nth") or 1): k for k in report.get("functions") or []}
     command = (lang.of(r["file"]) or lang.named(None)).ledger_command(audit, r["file"], r["test_file"], tree)
     try:
-        text = (tree / r["file"]).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        # In the encoding that the file declares, as the mutation check reads it.
+        text = mutation.source_text((tree / r["file"]).read_bytes())
+    except OSError:
         return []
     rows = []
     for b in bugs:
@@ -2156,7 +2175,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         # A committed earlier fix of the file holds the plain name: the new tests must go into a new file.
         name, n = g["test_file"], 2
         while git(repo, "cat-file", "-e", f"{base_commit}:{name}")[0] == 0 or (name != g["test_file"] and name in taken):
-            name, n = f"{g['test_file'][:-3]}_{n}{g['test_file'][-3:]}", n + 1
+            name, n = numbered_test_file(g["test_file"], n), n + 1
         taken.add(name)
         g["test_file"] = name
     findings = all_findings(ctx)

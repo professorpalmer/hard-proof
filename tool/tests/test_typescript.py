@@ -184,7 +184,7 @@ class TsRunner(Runner):
             kind = "fix"
             calc = folder / "src" / "calc.ts"
             calc.write_text(calc.read_text().replace("x > hi ? lo : x", "x > hi ? hi : x"))
-            (folder / "src" / "calc.hpfix.test.ts").write_text(NEW_TEST)
+            (folder / "src" / "calc.ts.hpfix.test.ts").write_text(NEW_TEST)
             steps = [{"node": "build", "ok": True, "verdict": "PASS"}, {"node": "check", "ok": True},
                      {"node": "review", "ok": True, "verdict": "PASS"}]
         elif (folder / "claims.json").exists():
@@ -295,6 +295,14 @@ class TsRunTest(unittest.TestCase):
         r = self.repro('import { nothing } from "./missing";\nexport function run() { return nothing; }\n')
         self.assertEqual((r["ok"], r.get("before_run"), r.get("not_imported")), (False, True, "./missing"), r)
 
+    def test_a_number_result_keeps_its_value(self):
+        # JSON gives "null" for NaN and Infinity and "0" for -0.
+        r = self.repro('export function run() { return [NaN, -Infinity, -0, 3n].map((x) => x); }\n')
+        self.assertEqual(r, {"ok": True, "result": "NaN,-Infinity,0,3"}, r)
+        for value, text in (("NaN", "NaN"), ("-0", "-0"), ("Infinity", "Infinity"), ("3n", "3n")):
+            r = self.repro(f"export function run() {{ return {value}; }}\n")
+            self.assertEqual(r, {"ok": True, "result": text}, r)
+
     def test_a_name_that_the_file_does_not_export_is_a_failed_import(self):
         # After a rename the transform gives `undefined` for the old name: that is no result of the code.
         r = self.repro('import { gone } from "./calc";\nexport function run() { return String(gone(1)); }\n')
@@ -334,9 +342,14 @@ class TsRunTest(unittest.TestCase):
         self.assertGreaterEqual(k["killed"], 1, k)
         self.assertEqual(k["invalid"], 0, k)
 
-    def test_the_ledger_command_runs_vitest_in_the_package(self):
-        self.assertEqual(ts.ledger_command(self.tree, "src/calc.ts", "src/calc.hpfix.test.ts"),
-                         "npx vitest run src/calc.hpfix.test.ts")
+    def test_the_ledger_command_runs_the_regression_test_in_the_repository(self):
+        # The ledger runs the command in the repository: here the tree has the packages through its links.
+        (self.tree / "src" / "calc.hpfix.test.ts").write_text(NEW_TEST)
+        command = ts.ledger_command("src/calc.ts", "src/calc.hpfix.test.ts").replace("{hpflow_python}", sys.executable)
+        command = command.replace("--repo .", "--repo " + str(self.repo))
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+        p = subprocess.run(command, shell=True, cwd=self.tree, capture_output=True, text=True, env=env, timeout=600)
+        self.assertEqual(p.returncode, 0, p.stdout[-2000:] + p.stderr[-2000:])
 
 
 @unittest.skipUnless(HAVE_VITEST, "HPFLOW_TEST_NODE_MODULES with typescript and vitest is not set")
@@ -367,9 +380,10 @@ class TsLadderTest(TsCase):
         self.assertNotEqual(strength["red_exit_code"], 0)
         self.assertGreaterEqual(strength["functions"][0]["killed"], 1, strength)
         spec = json.loads((self.out / "fixinfo" / Path(w["worktree"]).name / "spec.json").read_text())
-        self.assertEqual((spec["language"], spec["test_file"]), ("typescript", "src/calc.hpfix.test.ts"))
+        self.assertEqual((spec["language"], spec["test_file"]), ("typescript", "src/calc.ts.hpfix.test.ts"))
         ledger = json.loads((Path(w["worktree"]) / ".hpflow" / "ledger.json").read_text())
-        self.assertEqual(ledger["rows"][0]["test_command"], "npx vitest run src/calc.hpfix.test.ts")
+        self.assertEqual(ledger["rows"][0]["test_command"],
+                         "{hpflow_python} -m hpflow.ts test --repo . src/calc.ts src/calc.ts.hpfix.test.ts")
         tree = Path(w["worktree"])
         git(tree, "add", "-A")
         git(tree, "commit", "-q", "-m", "fix clamp")

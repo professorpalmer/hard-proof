@@ -304,13 +304,18 @@ the build files of each package (`package.json`, the lock file, `tsconfig*`,
 the vitest and vite config) to the snapshot, also when `--paths` names only a
 `src` folder.
 
-A fix writes its tests in `<stem>.hpfix.test.ts` (`.tsx` for a JSX file)
+A fix writes its tests in `<name>.hpfix.test.ts` (`.tsx` for a JSX file),
+for example `util.ts.hpfix.test.ts`,
 beside the file. hpflow runs that file with its own include, so the test
 folders of the package config do not matter. The fix check runs the red run
 on the old code, the tests of the package that import a changed file
-(`vitest related`), and up to 12 mutants of each fixed function. The mutants
-come from the syntax tree, so the `<` of a type is not a site. A ledger row
-has the command `npx vitest run <test file>` in the package folder.
+(`vitest related`; each test of the package when the fix deleted or renamed a
+file), and up to 12 mutants of each fixed function. The mutants come from the
+syntax tree, so the `<` of a type is not a site, and a mutant that does not
+parse is left out. A ledger row has the command
+`{hpflow_python} -m hpflow.ts test --repo . <file> <test file>`: the test run of
+the fix check, with the include of hpflow. `hpf ledger run` puts its own Python
+in place of `{hpflow_python}`.
 
 hpflow runs tests with vitest only. A package with no vitest gives a repro
 result `no build`, so its findings do not get grade 1.

@@ -311,8 +311,8 @@ def _items(toks: List[Token], lo: int, hi: int, prefix: str, test: bool, out: Li
             j = i + 2
             while j < hi and not (toks[j][0] == "punct" and toks[j][1] in CLOSE):
                 j += 1
-            if j < hi:
-                i = _match(toks, j) + 1
+            # With no bracket after the name the rest of the range is the broken macro: stop, do not loop on it.
+            i = _match(toks, j) + 1 if j < hi else hi
             first, attrs_test = None, False
             continue
         if t[0] == "id" and t[1] in ("fn", "mod", "impl", "trait"):
@@ -436,7 +436,7 @@ def mutant_files(source: str, name: str, limit: int, seed: int, nth: int = 1) ->
     sites: List[Tuple[int, int, str, str]] = []
     for t in _body_tokens(source, fn):
         kind, text, line, a, b = t
-        if kind == "punct" and text in SWAPS and source[a - 1:a] == " " and source[b:b + 1] in (" ", "\n"):
+        if kind == "punct" and text in SWAPS and source[a - 1:a] == " " and source[b:b + 1] in (" ", "\n", "\r"):
             sites += [(a, b, text, new) for new in SWAPS[text]]
         elif kind == "id" and text in WORDS:
             sites.append((a, b, text, WORDS[text]))

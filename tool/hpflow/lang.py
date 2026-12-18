@@ -212,7 +212,7 @@ class Python(Language):
 
     def is_source(self, path: str) -> bool:
         from .fixcheck import is_test_name
-        return path.endswith(".py") and not is_test_name(path)
+        return language_of(path) == self.name and not is_test_name(path)
 
     def test_command(self, spec, file, tests):
         from .common import shell_quote
@@ -285,7 +285,7 @@ class Rust(Language):
         return {"test_run": self.test_command(spec, file, [test_file]), "module_line": rust.module_line(file, test_file)}
 
     def is_source(self, path):
-        return path.endswith(".rs") and not is_test_path(path)
+        return language_of(path) == self.name and not is_test_path(path)
 
     def test_command(self, spec, file, tests):
         """Build the crate of `file` and run its tests: with a test file, only the tests of that regression test file
@@ -324,8 +324,11 @@ class Rust(Language):
             fixed = (tree / spec["file"]).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             fixed = ""
-        if line.strip() in fixed and old.get(spec["file"]) is not None and line.strip() not in old[spec["file"]]:
-            old[spec["file"]] = old[spec["file"]].rstrip("\n") + "\n\n" + line
+        # Compare with plain line ends: a file with CRLF line ends holds the lines with "\r\n".
+        plain = line.strip()
+        before = old.get(spec["file"])
+        if plain in fixed.replace("\r\n", "\n") and before is not None and plain not in before.replace("\r\n", "\n"):
+            old[spec["file"]] = before.rstrip("\r\n") + ("\r\n\r\n" if "\r\n" in before else "\n\n") + line
 
     def ledger_command(self, audit, file, test_file, tree):
         # A plain cargo command: the ledger runs it in the repository later, with the build settings of the user.
@@ -424,9 +427,7 @@ class TypeScript(Language):
         return {"test_run": self.test_command(spec, file, [test_file]), "module_line": ""}
 
     def is_source(self, path):
-        from . import ts
-        low = path.lower()
-        return low.endswith(ts.SUFFIXES) and not low.endswith(DECLARATION_SUFFIXES) and not is_test_path(path)
+        return language_of(path) == self.name and not is_test_path(path)
 
     def test_command(self, spec, file, tests):
         from .common import shell_quote
@@ -441,10 +442,17 @@ class TypeScript(Language):
         """Run the tests of the package that import a changed file (`vitest related`). No such test is no failure."""
         from . import ts
         from .common import run_group, shell_quote
-        sources = [f for f in dict.fromkeys(files) if (tree / f).is_file()]
-        if not sources:
+        changed = list(dict.fromkeys(files))
+        sources = [f for f in changed if (tree / f).is_file()]
+        if not changed:
             return [], []
-        command = " ".join([spec["ts_test"], "--related", shell_quote(spec["file"]), *(shell_quote(f) for f in sources)])
+        if len(sources) < len(changed):
+            # A deleted or renamed file is in no module graph, so `vitest related` cannot find the tests that still
+            # import it: each test of the package runs.
+            command = " ".join([spec["ts_test"], "--all", shell_quote(spec["file"])])
+        else:
+            command = " ".join([spec["ts_test"], "--related", shell_quote(spec["file"]),
+                                *(shell_quote(f) for f in sources)])
         code, out, err = run_group(command, tree, int(1500 + ts.START_TIMEOUT), shell=True)
         if code not in (0, ts.NO_TESTS):
             return ["tests of the repository fail after the change:\n" + (out + err)[-2000:]], []
@@ -452,7 +460,7 @@ class TypeScript(Language):
 
     def ledger_command(self, audit, file, test_file, tree):
         from . import ts
-        return ts.ledger_command(tree, file, test_file)
+        return ts.ledger_command(file, test_file)
 
 
 LANGUAGES: Dict[str, Language] = {"python": Python(), "rust": Rust(), "typescript": TypeScript()}
@@ -473,16 +481,30 @@ def read_titles() -> str:
     return ", ".join(lang.title for lang in LANGUAGES.values())
 
 
+def reader(path: str) -> Optional[Language]:
+    """The `Language` that reads `path`: its own, Python for a name with no suffix, and None for a file in a language
+    that hpflow does not read (a `.d.ts` file, a Go file), which holds no code for hpflow."""
+    language = of(path)
+    if language is None and not suffix(path) and not PurePosixPath(path).name.lower().endswith(DECLARATION_SUFFIXES):
+        return LANGUAGES["python"]
+    return language
+
+
 def functions_of(path: str, text: str, repo: Any = None) -> List[Dict[str, Any]]:
-    return (of(path) or LANGUAGES["python"]).functions_of(path, text, repo)
+    language = reader(path)
+    return language.functions_of(path, text, repo) if language else []
 
 
 def parses(path: str, text: str, repo: Any = None) -> bool:
-    return (of(path) or LANGUAGES["python"]).parses(path, text, repo)
+    """True when the file parses. A file that hpflow does not read holds no code for hpflow, which is no parse
+    failure."""
+    language = reader(path)
+    return language.parses(path, text, repo) if language else True
 
 
 def function_source(path: str, text: str, name: str, nth: int = 1, repo: Any = None) -> Optional[str]:
-    return (of(path) or LANGUAGES["python"]).function_source(path, text, name, nth, repo)
+    language = reader(path)
+    return language.function_source(path, text, name, nth, repo) if language else None
 
 
 def repro_suffix(path: str) -> str:

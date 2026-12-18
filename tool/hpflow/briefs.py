@@ -222,6 +222,9 @@ RUST_PARTS = [
      "the file `{info}/<id>_claim_<k>.rs` defines `fn run() -> String`, which shows the wrong result on this source when hpflow adds it as a test module at the end of `{file}`"),
     ("3. Write regression tests in the new file `{test_file}`:",
      "3. Write regression tests in the new file `{test_file}`. It is a test module of `{file}` (start it with `use super::*;`): add these three lines at the end of `{file}`, as they are:\n\n{module_line}\n   The tests:"),
+    ("Comments and docstrings in short plain sentences", "Comments and doc comments in short plain sentences"),
+    ("conflicts with the docstring, the documentation", "conflicts with the doc comments, the documentation"),
+    ("the docstrings, the comments", "the doc comments, the comments"),
 ]
 
 # ---------------------------------------------------------------- TypeScript and JavaScript
@@ -256,4 +259,6 @@ TS_PARTS = [
     ("3. Write regression tests in the new file `{test_file}`:",
      "3. Write regression tests with vitest (`import {{ describe, expect, it }} from \"vitest\"`) in the new file `{test_file}`. Import the function from its file. If the function is not exported, add `export` to it, and say so in your report:"),
     ("Comments and docstrings in short plain sentences", "Comments and doc comments in short plain sentences"),
+    ("conflicts with the docstring, the documentation", "conflicts with the doc comments, the documentation"),
+    ("the docstrings, the comments", "the doc comments, the comments"),
 ]

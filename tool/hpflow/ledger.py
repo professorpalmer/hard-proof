@@ -164,7 +164,9 @@ def cmd_run(repo: Path, stale_only: bool, python: Optional[str], timeout: float 
         state = effective(row, read)
         if stale_only and state["status"] == "holds":
             continue
-        command = str(row.get("test_command") or "").replace("{python}", py)
+        # `{hpflow_python}`: the Python of hpflow, for a command of hpflow itself (the test runner of TypeScript).
+        command = str(row.get("test_command") or "").replace("{python}", py).replace(
+            "{hpflow_python}", shell_quote(sys.executable))
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         code, out, err = run_group(command, repo, timeout, shell=True, env=env)
         passed = code == 0
