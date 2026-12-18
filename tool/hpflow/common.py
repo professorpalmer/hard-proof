@@ -505,10 +505,10 @@ if sys.path and sys.path[0] == "":
 # The modules of the interpreter start. The runner then imports more (json loads `token`, for example).
 started = set(sys.modules)
 import dis, inspect, os, re, json, threading, traceback
-root, path, result_file = sys.argv[1:4]
+root, path, result_file, tree = sys.argv[1:5]
 # Other import roots (the new source, for a run on the source before a change): a module that only they have is a
 # module of the code too.
-also = sys.argv[4:]
+also = sys.argv[5:]
 # The snippet and the code under test see the command line of `python <snippet>`, not the arguments of the runner:
 # code that reads its command line (argparse) must not get them.
 sys.argv = [path]
@@ -517,6 +517,27 @@ sys.argv = [path]
 if hasattr(sys, "orig_argv"):
     sys.orig_argv = [sys.orig_argv[0], path]
 sys.path.insert(0, root)
+# The run folder of a worker has a copy of the audited source beside the repro: `project`, and `base` in a change
+# review (see `prepare_folder`). A repro can put such a copy first on sys.path, in any form. The run checks `tree`, so
+# an entry at or below a copy is read as the same entry below `tree`. Else the repro reads the old source on each tree,
+# and the gate shows a fixed bug as open. A copy inside the tree is a folder of the project, so it stays.
+tree = os.path.realpath(tree)
+copies = [c for c in (os.path.join(os.path.realpath(os.path.dirname(path)), n) for n in ("project", "base"))
+          if not (c + os.sep).startswith(os.path.join(tree, ""))]
+def copy_hook(entry):
+    full = os.path.realpath(entry) if isinstance(entry, str) else None
+    for copy in copies if full else ():
+        if full == copy or full.startswith(copy + os.sep):
+            mapped = tree + full[len(copy):]
+            for hook in sys.path_hooks:
+                if hook is not copy_hook:
+                    try:
+                        return hook(mapped)
+                    except ImportError:
+                        pass
+    raise ImportError("not a copy of the source beside the repro")
+sys.path_hooks.insert(0, copy_hook)
+sys.path_importer_cache.clear()
 # A module that only the runner imported, and that the tree also has at its import root, must come from the tree
 # for the snippet, as in `python <snippet>`. The runner keeps its own references.
 for name in [n for n in sys.modules if n.split(".")[0] not in started]:
@@ -734,7 +755,7 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
             # The child runs in `tree`, so each path that it gets is absolute.
             # -s instead of -I: the environment is the small one of snippet_env, and its hash seed must take effect.
             cmd = [python, "-s", "-c", RUNNER, str((tree / import_root).resolve()), str(snippet.resolve()),
-                   str(result_file), *(str(Path(a).resolve()) for a in also)]
+                   str(result_file), str(tree.resolve()), *(str(Path(a).resolve()) for a in also)]
             group_file = Path(tmp) / "group"
             env = snippet_env(home)
             if watch:
