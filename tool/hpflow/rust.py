@@ -768,7 +768,9 @@ def build_tests(tree: Path, crate: str, args: List[str], target_dir: Path, timeo
     locked = ["--locked"] if has_lock_file(tree, crate_dir or tree) else []
     cmd = ["cargo", "test", "-p", crate, *args, "--no-run", *locked, "--message-format=json-diagnostic-short"]
     sync_times(tree, target_dir)
-    code, out, err = run_group(cmd, tree, timeout, env=cargo_env(target_dir))
+    # From the crate folder: cargo finds the manifest of the crate, or its workspace, above the folder it runs in. The
+    # root of the tree can have no Cargo.toml (a crate in a folder of a repository in another language).
+    code, out, err = run_group(cmd, crate_dir or tree, timeout, env=cargo_env(target_dir))
     exes, messages = [], []
     for line in out.splitlines():
         try:

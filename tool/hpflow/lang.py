@@ -104,6 +104,12 @@ class Language:
         show, so the file is not reviewed."""
         return None
 
+    def probe_snippet(self, path: str, import_root: str) -> Optional[str]:
+        """A repro whose `run()` only loads the file `path` (its suffix is `repro_suffix`), or None when no repro of
+        this language can name the file. `targets` runs it once for each file with a target: when it does not run,
+        no repro of a function of the file can run, so the file is not reviewed."""
+        return None
+
     def functions_of(self, path: str, text: str, repo: Any = None) -> List[Dict[str, Any]]:
         raise NotImplementedError
 
@@ -182,6 +188,22 @@ class Language:
 class Python(Language):
     name, title, repro_suffix = "python", "Python", ".py"
 
+    def probe_snippet(self, path, import_root):
+        # A repro imports the module by its dotted name from the import root. A file outside the import root, or with
+        # a folder or a name that is no identifier (`my-tool.py`), has no such name: then there is no probe.
+        rel = PurePosixPath(path)
+        if import_root:
+            root = PurePosixPath(import_root)
+            if root not in rel.parents:
+                return None
+            rel = rel.relative_to(root)
+        parts = list(rel.with_suffix("").parts)
+        if parts and parts[-1] == "__init__":
+            parts.pop()
+        if not parts or not all(p.isidentifier() for p in parts):
+            return None
+        return f"import importlib\n\n\ndef run():\n    importlib.import_module({'.'.join(parts)!r})\n    return 'loaded'\n"
+
     def functions_of(self, path, text, repo=None):
         from .commands import functions_of
         return functions_of(text)
@@ -231,6 +253,10 @@ class Python(Language):
 
 class Rust(Language):
     name, title, repro_suffix = "rust", "Rust", ".rs"
+
+    def probe_snippet(self, path, import_root):
+        # The repro is a test module of the file: when it builds and runs, the file is a module of a test target.
+        return "fn run() -> String {\n    String::from(\"loaded\")\n}\n"
 
     def repro_home_missing(self, path, tree, repo=None):
         from . import rust
@@ -356,6 +382,11 @@ class TypeScript(Language):
     `hpflow/ts.py`."""
 
     name, title, repro_suffix = "typescript", "TypeScript, JavaScript", ".ts"
+
+    def probe_snippet(self, path, import_root):
+        import json
+        return (f"import * as m from {json.dumps('./' + PurePosixPath(path).name)};\n\n"
+                "export function run() {\n  return typeof m;\n}\n")
 
     @property
     def build_timeout(self) -> float:  # type: ignore[override]

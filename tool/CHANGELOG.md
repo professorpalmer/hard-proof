@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `targets` runs one probe repro for each file with a target: a repro that
+  only loads the file, in the same slot and runner as the repros of the
+  review. When it does not run, the file is a not-reviewed row with the
+  error of the probe, so the gate fails on it. Before, a function whose
+  repros could not run (a missing package of the project, a crate that does
+  not build, a Rust file that is no module, an import that does not
+  resolve) counted as reviewed. `--function` and `--file` refuse such a
+  file.
+- A Rust repro builds from the folder of its crate. Before, cargo ran in the
+  root of the tree, so in a repository whose root has no `Cargo.toml` (a
+  crate in a folder) each Rust repro failed to build. Found by the probe.
+
 - A repro runs for each TypeScript or JavaScript file that hpflow reads. A
   package with no vitest of its own (a jest package) and a file that no
   `package.json` holds use the vitest of hpflow: `HPFLOW_VITEST`, else the
