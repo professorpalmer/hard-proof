@@ -26,7 +26,7 @@
 - The ledger reads a TypeScript function with the `typescript` package of
   the repository, also in a git worktree with no `node_modules`.
 - A repro gets `HPFLOW_TYPESCRIPT`, as it gets `PATH`.
-- Fixes from the self-audit of this change (11 rounds until 0 confirmed;
+- Fixes from the self-audit of this change (16 rounds until 0 confirmed;
   tests in `tests/test_hpfix_lang_ts.py`). Older faults that the audit found:
   - `verify`: a staged run reads only the verdicts of the claims of its
     group, and a `duplicate_of` of JSON `true` is no claim number.
@@ -44,6 +44,18 @@
     expression in braces as written, a turbofish and a `for<'a>` bound are
     read correctly, and two words keep a space (`extern fn()`).
   - The briefs of Rust and TypeScript name doc comments, not docstrings.
+  - The grade text of a repro that cannot run gives the cause of the runner
+    (`no package.json holds FILE`), not "defines no run() function".
+- Faults of the TypeScript helper from the same self-audit:
+  - A method with a number name keeps the name as written (`A.0x10`).
+  - An object in parentheses, `as` or `satisfies` is read for its methods.
+  - Each name of a destructured constant, a name that only a type-only
+    export names, and the name of `export default function foo` get an
+    `__hpflow_<name>` line. A `declare` statement gets none.
+  - Mutants: a type gives no mutant, the sites of a wrapped function end at
+    its body (not in `useCallback(f, [deps])`), and a swapped operator or a
+    removed `!` gets a space beside a word or an operator (`a*/x/` does not
+    become a comment).
 
 ## 0.10.1 (2026-12-18)
 
