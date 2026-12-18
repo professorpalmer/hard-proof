@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hpflow import briefs, commands, fixcheck, lang, ledger, rust, ts  # noqa: E402
-from hpflow.common import write_json  # noqa: E402
+from hpflow.common import shell_quote, write_json  # noqa: E402
 
 DEPS = os.environ.get("HPFLOW_TEST_NODE_MODULES")
 HAVE_TS = bool(DEPS and shutil.which("node") and (Path(DEPS) / "typescript" / "package.json").is_file())
@@ -119,12 +119,14 @@ class TypeScriptEnvTest(unittest.TestCase):
 
 class SuiteTest(unittest.TestCase):
     def test_a_deleted_typescript_file_runs_the_whole_package(self):
+        # A command that records its arguments and fails, in each shell (sh and cmd.exe).
+        record = "import sys; open('args.txt', 'w').write(' '.join(sys.argv[1:])); sys.exit(1)"
         with tempfile.TemporaryDirectory() as d:
             tree = Path(d)
-            spec = {"ts_test": "echo", "file": "src/a.ts"}
-            problems, _ = lang.named("typescript").suite_problems(
-                dict(spec, ts_test="echo \"$@\" > args.txt; exit 1 #"), tree, ["src/a.ts"], None, None)
-        self.assertEqual(len(problems), 1)
+            spec = {"ts_test": f'{shell_quote(sys.executable)} -c "{record}"', "file": "src/a.ts"}
+            problems, _ = lang.named("typescript").suite_problems(spec, tree, ["src/a.ts"], None, None)
+            args = (tree / "args.txt").read_text()
+        self.assertEqual((len(problems), args), (1, "--all src/a.ts"))
 
     def test_a_helper_of_the_tests_folder_runs_the_tests_that_import_it(self):
         with tempfile.TemporaryDirectory() as d:

@@ -474,6 +474,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     t.add_argument("file")
     t.add_argument("tests", nargs="*")
     a = ap.parse_args(argv)
+    # The vitest output has characters such as U+2713. A Windows console code page cannot write them, and a ledger
+    # row runs this command with no `-X utf8`.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     tests = a.tests or ([] if not a.related else [a.file])
     return test(Path.cwd(), Path(a.repo) if a.repo else None, a.file, tests, a.related, a.timeout + START_TIMEOUT,
                 whole=a.all)
