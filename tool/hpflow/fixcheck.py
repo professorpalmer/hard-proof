@@ -212,13 +212,14 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
             # A link whose target is missing is no test file.
             if t == test_file or t in seen or not t.is_file():
                 continue
-            seen.add(t)
             # As Python decodes it: a PEP 263 line can name another encoding.
             text = decode_source(t.read_bytes())
             strict = exact if (tests_dir, deep) in [(d, True) for d in by_import] else ()
             if stem and ((by_name and part in f"_{test_name(t.stem)}_")
                          or imports_module(text, stem, t.relative_to(tree).parent.parts, module, stdlib, strict)):
                 found.append(t)
+                # Only a found file is done: a folder with stricter rules does not hide it from a later folder.
+                seen.add(t)
     return found
 
 

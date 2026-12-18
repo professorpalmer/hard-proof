@@ -1718,7 +1718,9 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
         root: Dict[int, int] = {}
         for c in g["claims"]:
             d = (first.get(c["k"]) or {}).get("duplicate_of")
-            root[c["k"]] = root.get(d, d) if isinstance(d, int) and d < c["k"] and d in root else c["k"]
+            # JSON `true` is no claim number, although Python reads it as 1.
+            number = isinstance(d, int) and not isinstance(d, bool)
+            root[c["k"]] = root.get(d, d) if number and d < c["k"] and d in root else c["k"]
         rows = []
         for c in g["claims"]:
             details = {m: mine.get(m, {}).get(c["k"]) for m in mids}
@@ -2079,10 +2081,9 @@ def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, A
     red = report.get("red") or {}
     kills = {(k.get("function"), k.get("nth") or 1): k for k in report.get("functions") or []}
     command = (lang.of(r["file"]) or lang.named(None)).ledger_command(audit, r["file"], r["test_file"], tree)
-    try:
-        # In the encoding that the file declares, as the mutation check reads it.
-        text = mutation.source_text((tree / r["file"]).read_bytes())
-    except OSError:
+    # As the ledger reads the file later (`ledger.tree_reader`), so that the hash of a new row holds.
+    text = ledger.tree_reader(tree)(r["file"])
+    if text is None:
         return []
     rows = []
     for b in bugs:
@@ -2184,8 +2185,10 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
 
     def run_id(g: Dict[str, Any]) -> str:
         # The models and the rules change the fix, so a run with others does not reuse the stored one.
+        # The mutation check is a part of the result (red run, mutants, ledger rows), so its options are too.
         return digest("fix", audit["commit"], base_commit, g["slug"], *adapter_key(adapter, template, ctx.effort),
-                      *sorted(b["id"] for b in g["bugs"]), *fix_key(adapter, model, judge_model, rules_text))
+                      *sorted(b["id"] for b in g["bugs"]), *fix_key(adapter, model, judge_model, rules_text),
+                      "mutation", str(mutants), str(seed), str(mutant_timeout))
 
     def one(g: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[bool]]:
         tree = ctx.out / "fix" / g["slug"]

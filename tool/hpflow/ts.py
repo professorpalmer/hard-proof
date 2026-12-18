@@ -290,13 +290,19 @@ function text(e: any): string {{
   return String(e && e.message !== undefined ? e.message : e).slice(0, 300);
 }}
 
-// The text of a result. JSON gives "null" for NaN and Infinity and "0" for -0, and it cannot write a bigint.
+// A value that JSON loses: it gives "null" for NaN and Infinity and "0" for -0, and it cannot write a bigint.
+function keep(v: any): any {{
+  if (typeof v === "number" && (!Number.isFinite(v) || Object.is(v, -0))) return Object.is(v, -0) ? "-0" : String(v);
+  if (typeof v === "bigint") return String(v) + "n";
+  return v;
+}}
+
+// The text of a result. Each number that JSON loses keeps its text, also inside an array or an object.
 function show(r: any): string {{
   if (typeof r === "string") return r;
-  if (typeof r === "number") return Object.is(r, -0) ? "-0" : String(r);
-  if (typeof r === "bigint") return String(r) + "n";
+  if (typeof r === "number" || typeof r === "bigint") return String(keep(r));
   try {{
-    const j = JSON.stringify(r);
+    const j = JSON.stringify(r, (_k, v) => keep(v));
     if (j !== undefined) return j;
   }} catch (e) {{
     // A cycle or a bigint inside: the plain text form.

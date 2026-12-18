@@ -297,8 +297,8 @@ class TsRunTest(unittest.TestCase):
 
     def test_a_number_result_keeps_its_value(self):
         # JSON gives "null" for NaN and Infinity and "0" for -0.
-        r = self.repro('export function run() { return [NaN, -Infinity, -0, 3n].map((x) => x); }\n')
-        self.assertEqual(r, {"ok": True, "result": "NaN,-Infinity,0,3"}, r)
+        r = self.repro('export function run() { return [NaN, -Infinity, -0, 3n, { a: NaN }, null]; }\n')
+        self.assertEqual(r, {"ok": True, "result": '["NaN","-Infinity","-0","3n",{"a":"NaN"},null]'}, r)
         for value, text in (("NaN", "NaN"), ("-0", "-0"), ("Infinity", "Infinity"), ("3n", "3n")):
             r = self.repro(f"export function run() {{ return {value}; }}\n")
             self.assertEqual(r, {"ok": True, "result": text}, r)

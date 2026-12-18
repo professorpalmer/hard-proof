@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hpflow import briefs, commands, lang, ledger, rust, ts  # noqa: E402
+from hpflow import briefs, commands, fixcheck, lang, ledger, rust, ts  # noqa: E402
 from hpflow.common import write_json  # noqa: E402
 
 DEPS = os.environ.get("HPFLOW_TEST_NODE_MODULES")
@@ -167,6 +167,58 @@ class RustTest(unittest.TestCase):
         _, lf = rust.mutant_files(text, "f", 10, 1)
         _, crlf = rust.mutant_files(text.replace("\n", "\r\n"), "f", 10, 1)
         self.assertEqual((lf, crlf), (1, 1))
+
+
+class Round2Test(unittest.TestCase):
+    """The faults that the audit of the round 1 fixes confirmed."""
+
+    def test_a_duplicate_of_true_is_no_claim_number(self):
+        class Runner:
+            def run(self, graph, folder):
+                v = [{"k": 1, "verdict": "real"}, {"k": 2, "verdict": "real", "duplicate_of": True}]
+                (folder / "verdicts.json").write_text(json.dumps(v))
+                return {"status": "done"}
+
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t).resolve()
+            write_json(out / "audit.json", {"commit": "c0", "repo": str(out / "repo"), "python": sys.executable})
+            (out / "snapshot").mkdir()
+            (out / "r.py").write_text("def run():\n    return '1'\n", encoding="utf-8")
+            findings = [{"id": f"100-{k}", "run": "100", "n": k, "target": "t", "file": "a.py", "function": "f",
+                         "claim": "c", "expected": "2", "result": "'1'", "grade": 1, "repro": str(out / "r.py")}
+                        for k in (1, 2)]
+            write_json(out / "review.json", {"group": "function", "findings": findings})
+            commands.cmd_verify(commands.Context(out, Runner()), None)
+            rows = json.loads((out / "verify.json").read_text())["claims"]
+        self.assertEqual([r["duplicate_of"] for r in rows], [None, None])
+
+    def test_the_ledger_row_of_a_file_in_a_declared_encoding_holds(self):
+        with tempfile.TemporaryDirectory() as d:
+            tree = Path(d)
+            (tree / "m.py").write_bytes(b"# -*- coding: latin-1 -*-\ndef f():\n    return '\xe9'\n")
+            audit = {"commit": "a" * 40, "repo": d, "test_cmd": "{python} -m pytest {tests}"}
+            r = {"file": "m.py", "test_file": "tests/test_m.py", "base": "b" * 40, "finished": "2026-01-01T00:00:00Z"}
+            row = commands.ledger_rows(audit, r, [{"id": "b1", "file": "m.py", "function": "f"}], tree)[0]
+            self.assertEqual(ledger.current_hash(row, ledger.tree_reader(tree)), row["source_hash"])
+
+    def test_a_test_beside_a_module_of_a_testing_folder_is_found(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d)
+            (t / "testing").mkdir()
+            (t / "testing" / "util.py").write_text("")
+            (t / "testing" / "test_util.py").write_text("def test_x():\n    pass\n")
+            found = fixcheck.related_tests({}, t, "testing/util.py", t / "tests" / "test_new.py")
+        self.assertEqual([p.relative_to(t).as_posix() for p in found], ["testing/test_util.py"])
+
+    def test_a_const_argument_with_a_greater_than_keeps_the_type_name(self):
+        src = ("struct Bar<const N: bool>;\nimpl Bar<{ A > B }> { fn m(&self) {} }\n"
+               "trait Foo { fn m(&self); }\nimpl Foo for Bar<{ A > B }> { fn m(&self) {} }\n")
+        self.assertEqual([f["function"] for f in rust.functions_of(src)], ["Bar::m", "<Bar as Foo>::m"])
+
+    def test_the_bars_of_a_closure_are_no_operator(self):
+        text = "fn f(a: bool) -> i32 {\n    let c = || 1;\n    let d = move || 2;\n    if a || a { 0 } else { c() }\n}\n"
+        descs = [m["desc"] for m in rust.mutant_files(text, "f", 20, 1)[0]]
+        self.assertEqual([x for x in descs if "||" in x], ["line 4: || -> &&"])
 
 
 class BriefTest(unittest.TestCase):

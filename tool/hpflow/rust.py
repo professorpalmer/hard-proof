@@ -160,6 +160,8 @@ def lex(source: str) -> List[Token]:
 
 
 CLOSE = {"{": "}", "(": ")", "[": "]"}
+# Keywords that a closure can follow (`move || x`, `return || x`): a `||` after one is no operator.
+CLOSURE_LEAD = {"move", "return", "in", "else", "if", "match", "while", "let", "mut", "async", "break", "yield"}
 
 
 def _match(toks: List[Token], i: int) -> int:
@@ -226,7 +228,12 @@ def _type_name(head: List[Token]) -> str:
     parts: List[str] = []
     depth = 0
     for t in head:
-        if _is(t, "punct", "<"):
+        if t[0] == "punct" and t[1] == "{":
+            # A const argument in braces (`B<{ A > B }>`): its `<` and `>` are no brackets.
+            depth += 1000
+        elif t[0] == "punct" and t[1] == "}":
+            depth -= 1000
+        elif _is(t, "punct", "<"):
             depth += 1
         elif _is(t, "punct", ">"):
             depth -= 1
@@ -434,8 +441,15 @@ def mutant_files(source: str, name: str, limit: int, seed: int, nth: int = 1) ->
     if fn is None:
         raise ValueError(f"no function {name}" + (f" (definition {nth})" if nth != 1 else ""))
     sites: List[Tuple[int, int, str, str]] = []
-    for t in _body_tokens(source, fn):
+    body = list(_body_tokens(source, fn))
+    for i, t in enumerate(body):
         kind, text, line, a, b = t
+        # A binary operator follows an operand. The `||` of a closure with no parameters follows `(`, `,`, `=`, ...
+        prev = body[i - 1] if i > 0 else None
+        after_operand = prev is not None and (
+            (prev[0] in ("id", "lit") and prev[1] not in CLOSURE_LEAD) or prev[1] in (")", "]", "}", "?"))
+        if text == "||" and not after_operand:
+            continue
         if kind == "punct" and text in SWAPS and source[a - 1:a] == " " and source[b:b + 1] in (" ", "\n", "\r"):
             sites += [(a, b, text, new) for new in SWAPS[text]]
         elif kind == "id" and text in WORDS:
