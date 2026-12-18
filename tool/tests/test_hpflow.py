@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, Dict, List
@@ -539,6 +540,18 @@ class LadderTest(FlowCase):
         self.assertEqual((code, r["verdict"], r["closed"]), (0, "pass", 1), r)
         self.assertNotEqual(r["checked_commit"], r["audited_commit"])
 
+    def test_a_repro_that_puts_its_own_project_copy_first_sees_the_ref(self):
+        # A worker can write a repro that puts the folder `project` beside it (a copy of the audited source) first on
+        # sys.path. The gate must still run it on the checked commit, else a fixed bug stays open.
+        own = "import os, sys\nsys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'project'))\n"
+        with mock.patch.dict(REPROS, {n: own + text for n, text in REPROS.items()}):
+            self.through_verify()
+        mod = self.repo / "pkg" / "mod.py"
+        mod.write_text(mod.read_text().replace("return a - b", "return a + b", 1))
+        git(self.repo, "commit", "-q", "-am", "fix add")
+        code, r = self.hpf("gate", "--ref", "HEAD", "--repro-timeout", "5", "--allow-partial")
+        self.assertEqual((code, r["verdict"], r["closed"]), (0, "pass", 1), r)
+
     def test_a_repro_that_does_not_run_on_the_ref_keeps_the_bug_open(self):
         self.through_verify()
         mod = self.repo / "pkg" / "mod.py"
@@ -913,6 +926,32 @@ class ProcessGroupTest(unittest.TestCase):
             got = run_snippet(root, snippet, root / "home", sys.executable, timeout=3)
             self.assertEqual(got["error"], "time limit", got)
             self.assertTrue(gone(int(pidfile.read_text())))
+
+
+    def test_a_copy_of_the_source_beside_the_repro_is_the_tree(self):
+        # `<run>/project` (and `<run>/base` of a change review) is a copy of the audited source. A repro that puts it
+        # first on sys.path, in any form, must import the tree that the run checks.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree, run_dir = root / "tree", root / "run"
+            for where, value in ((tree, "new"), (run_dir / "project", "old"), (run_dir / "base", "old")):
+                (where / "pkg").mkdir(parents=True)
+                (where / "pkg" / "__init__.py").write_text("")
+                (where / "pkg" / "mod.py").write_text(f"VALUE = {value!r}\n")
+            here = "os.path.dirname(os.path.abspath(__file__))"
+            forms = [f"sys.path.insert(0, os.path.join({here}, 'project'))",
+                     f"sys.path.insert(0, os.path.join({here}, 'project', ''))",
+                     f"sys.path.append(os.path.join({here}, 'base'))\nsys.path[:] = sys.path[-1:] + sys.path[:-1]",
+                     f"sys.path = [os.path.join({here}, 'project', 'pkg', '..')] + sys.path"]
+            for n, form in enumerate(forms):
+                snippet = run_dir / f"finding_{n}.py"
+                snippet.write_text(f"import os, sys\n{form}\nfrom pkg.mod import VALUE\n\n\n"
+                                   "def run():\n    import pkg.mod\n    return VALUE + ' ' + pkg.mod.__file__\n")
+                got = run_snippet(tree, snippet, root / "home", sys.executable, timeout=10)
+                self.assertTrue(got.get("ok"), (form, got))
+                value, where = got["result"].split(" ", 1)
+                self.assertEqual(value, "new", (form, got))
+                self.assertTrue(os.path.realpath(where).startswith(os.path.realpath(tree)), (form, got))
 
 
 class ConcurrencyTest(unittest.TestCase):
