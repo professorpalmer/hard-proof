@@ -1,5 +1,15 @@
 # Changelog of hpflow
 
+## Unreleased
+
+- A changed file in which no repro can run is a not-reviewed row, so the gate
+  fails on it: a TypeScript or JavaScript file that no `package.json` holds,
+  or a Rust file that no crate holds. Before, `targets` made a target of each
+  of its functions, each repro failed before `run()`, no claim could reach
+  grade 1, and the gate counted the code as reviewed. `targets --function` or
+  `--file` on such a file is a usage error. The owner can accept a row with
+  `waive --skipped`. Found on hpflow itself (`hpflow/ts_helper.cjs`).
+
 ## 0.11.0 (2026-12-18)
 
 - One `Language` interface in `hpflow/lang.py` for each language that hpflow
