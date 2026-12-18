@@ -238,6 +238,13 @@ class Round2Test(unittest.TestCase):
         src = "impl Foo::<A> { fn m() {} }\ntrait Tr { fn g(); }\nimpl Tr for [u8; <A as B>::N] { fn g() {} }\n"
         self.assertEqual([f["function"] for f in rust.functions_of(src)], ["Foo::m", "<[u8;<A as B>::N] as Tr>::g"])
 
+    def test_two_kept_words_keep_a_space(self):
+        src = ("trait A { fn f(); }\nimpl A for <dyn Tr as Q>::X { fn f() {} }\nimpl A for <&mut T as Q>::X { fn f() {} }\n"
+               "impl A for <&'a T as Q>::X { fn f() {} }\nimpl A for [u8; N as usize] { fn f() {} }\n")
+        self.assertEqual([f["function"] for f in rust.functions_of(src)],
+                         ["<<dyn Tr as Q>::X as A>::f", "<<&mut T as Q>::X as A>::f", "<<&'a T as Q>::X as A>::f",
+                          "<[u8;N as usize] as A>::f"])
+
     def test_the_bars_of_a_closure_are_no_operator(self):
         text = "fn f(a: bool) -> i32 {\n    let c = || 1;\n    let d = move || 2;\n    if a || a { 0 } else { c() }\n}\n"
         descs = [m["desc"] for m in rust.mutant_files(text, "f", 20, 1)[0]]

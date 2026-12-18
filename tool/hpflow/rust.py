@@ -222,10 +222,13 @@ def _test_attr(attr: str) -> bool:
     return bool(m) and _needs_test(m.group(1))
 
 
-def _as_written(t: Token) -> str:
-    """The text of a token in a part of a type name that is kept as written. The tokens join with no space, so the
-    keyword `as` gets its spaces back."""
-    return " as " if t[0] == "id" and t[1] == "as" else t[1]
+def _as_written(t: Token, last: Optional[Token]) -> str:
+    """The text of the token `t` in a part of a type name that is kept as written, after the token `last`. The
+    tokens join with no space, so two words (`dyn Tr`, `A as Tr`, `&'a T`) get one space between them, and so does
+    the keyword `as` after a type (`<Vec<T> as Tr>`)."""
+    words = ("id", "lit", "lifetime")
+    space = last is not None and ((last[0] in words and t[0] in words) or (t[0] == "id" and t[1] == "as"))
+    return (" " if space else "") + t[1]
 
 
 def _type_name(head: List[Token]) -> str:
@@ -245,13 +248,13 @@ def _type_name(head: List[Token]) -> str:
         if qualified or (depth == 0 and not length and _is(t, "punct", "<")
                          and not (last and (last[0] == "id" or _is(last, "punct", ">") or _is(last, "punct", "::")))):
             qualified += 1 if _is(t, "punct", "<") else -1 if _is(t, "punct", ">") else 0
-            parts.append(_as_written(t))
+            parts.append(_as_written(t, last))
         elif length and depth == 0:
             if t[0] == "punct" and t[1] == "[":
                 length += 1
             elif t[0] == "punct" and t[1] == "]":
                 length -= 1
-            parts.append(_as_written(t))
+            parts.append(_as_written(t, last))
         elif depth == 0 and _is(t, "punct", ";") and parts.count("[") > parts.count("]"):
             parts.append(";")
             length = 1
