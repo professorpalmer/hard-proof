@@ -321,6 +321,14 @@ class HelperTest(unittest.TestCase):
                          "\nexport { a as __hpflow_a, c as __hpflow_c, d as __hpflow_d, r as __hpflow_r, "
                          "e as __hpflow_e };\n")
 
+    def test_a_type_only_export_leaves_the_value_private(self):
+        text = "class A {}\nclass B {}\nexport type { A };\nexport { type B };\n"
+        self.assertEqual(ts.export_line(text, "m.ts", TS_DIR), "\nexport { A as __hpflow_A, B as __hpflow_B };\n")
+
+    def test_a_not_after_a_keyword_keeps_the_keyword(self):
+        mutants, _ = ts.mutant_files("export function f(x) {\n  return!x;\n}\n", "a.ts", "f", 10, 0, 1, TS_DIR)
+        self.assertEqual([m["source"].splitlines()[1] for m in mutants], ["  return x;"])
+
     def test_a_type_gives_no_mutant(self):
         text = "export function f(x: number) {\n  const y: 0 = 0;\n  const z = x as unknown as true;\n  return y > z;\n}\n"
         mutants, _ = ts.mutant_files(text, "a.ts", "f", 50, 0, 1, TS_DIR)

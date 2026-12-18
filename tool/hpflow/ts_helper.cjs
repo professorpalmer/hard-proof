@@ -135,8 +135,9 @@ function exportsOf(req) {
   const isExported = (s) => (ts.getCombinedModifierFlags(s) & ts.ModifierFlags.Export) !== 0;
   for (const s of sf.statements) {
     if (ts.isExportDeclaration(s) && s.exportClause && ts.isNamedExports(s.exportClause) && !s.moduleSpecifier) {
-      // `export { a as b }` exports the name b, not a.
+      // `export { a as b }` exports the name b, not a. `export type { a }` exports no value.
       for (const e of s.exportClause.elements) {
+        if (s.isTypeOnly || e.isTypeOnly) continue;
         if (!e.propertyName || e.propertyName.text === e.name.text) exported.add(e.name.text);
       }
       continue;
@@ -200,8 +201,8 @@ function sites(req) {
       } else if (ts.isNumericLiteral(node) && /^[0-9]+$/.test(node.text)) {
         out.push({a, b: node.getEnd(), old: node.getText(sf), new: node.text === "0" ? "1" : "0"});
       } else if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
-        // `!x` becomes `x`: the `!` goes.
-        out.push({a, b: a + 1, old: "!", new: ""});
+        // `!x` becomes `x`: the `!` goes. After a word (`return!x`) a space keeps the two words apart.
+        out.push({a, b: a + 1, old: "!", new: /[\w$]/.test(req.text[a - 1] || "") ? " " : ""});
       }
     }
     ts.forEachChild(node, visit);
