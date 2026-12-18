@@ -340,6 +340,19 @@ class HelperTest(unittest.TestCase):
         text = "declare const x: number;\ndeclare class K {}\nconst y = 1;\nexport function f() { return y; }\n"
         self.assertEqual(ts.export_line(text, "m.ts", TS_DIR), "\nexport { y as __hpflow_y };\n")
 
+    def test_the_arguments_beside_a_wrapped_function_give_no_mutant(self):
+        text = "const f = useCallback((a, b) => {\n  return a + b;\n}, [1 + 2]);\n"
+        mutants, sites = ts.mutant_files(text, "a.ts", "f", 10, 0, 1, TS_DIR)
+        self.assertEqual(([m["desc"] for m in mutants], sites), (["line 2: + -> -"], 1))
+
+    def test_a_named_default_export_leaves_its_name_private(self):
+        text = "export default function foo() { return 1; }\n"
+        self.assertEqual(ts.export_line(text, "m.ts", TS_DIR), "\nexport { foo as __hpflow_foo };\n")
+
+    def test_a_not_after_an_operator_keeps_the_operators_apart(self):
+        mutants, _ = ts.mutant_files("export function f(a, b) {\n  return a-!--b;\n}\n", "a.ts", "f", 10, 0, 1, TS_DIR)
+        self.assertEqual([m["source"].splitlines()[1] for m in mutants], ["  return a+ !--b;", "  return a- --b;"])
+
     def test_a_type_gives_no_mutant(self):
         text = "export function f(x: number) {\n  const y: 0 = 0;\n  const z = x as unknown as true;\n  return y > z;\n}\n"
         mutants, _ = ts.mutant_files(text, "a.ts", "f", 50, 0, 1, TS_DIR)

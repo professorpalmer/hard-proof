@@ -117,13 +117,14 @@ def to_offset(text: str, index: int) -> int:
 def functions_of(text: str, name: str, ts_dir: Path) -> List[Dict[str, Any]]:
     """The functions of a TypeScript or JavaScript file, as `commands.functions_of` gives them for Python: name
     (`f`, `Cls.m`, `obj.m`, `ns.f`, `default`), first and last line (lines of git), `nth` and `of`, plus the offsets
-    `at`, `to` and `body` (Python indexes). A function in a function is a part of the outer function."""
+    `at`, `to`, `body` and `body_end` (Python indexes). A function in a function is a part of the outer function."""
     index = to_index(text)
     out = []
     for fn in helper({"cmd": "functions", "name": name, "text": text}, ts_dir):
         at, to, body = index[fn["at"]], index[fn["to"]], index[fn["body"]]
         out.append({"function": fn["function"], "start": text.count("\n", 0, at) + 1,
-                    "end": text.count("\n", 0, max(at, to - 1)) + 1, "at": at, "to": to, "body": body, "test": False})
+                    "end": text.count("\n", 0, max(at, to - 1)) + 1, "at": at, "to": to, "body": body,
+                    "body_end": index[fn["bodyEnd"]], "test": False})
     out.sort(key=lambda fn: fn["at"])
     count: Dict[str, int] = {}
     for fn in out:
@@ -153,14 +154,15 @@ def function_source(text: str, name: str, fn_name: str, nth: int, ts_dir: Path) 
 def mutant_files(text: str, name: str, fn_name: str, limit: int, seed: int, nth: int,
                  ts_dir: Path) -> Tuple[List[Dict[str, Any]], int]:
     """The mutants of a function: (mutants, number of sites), as `mutation.mutant_files` gives them. The sites come
-    from the syntax tree, so each mutant parses: `<` of a type is no site."""
+    from the syntax tree, so each mutant parses: `<` of a type is no site. The sites are in the body of the function,
+    not in the other arguments of a call that wraps it (`useCallback(f, [deps])`)."""
     fn = find(text, name, fn_name, nth, ts_dir)
     if fn is None:
         raise ValueError(f"no function {fn_name}" + (f" (definition {nth})" if nth != 1 else ""))
     index = to_index(text)
     sites = [(index[s["a"]], index[s["b"]], s["old"], s["new"]) for s in
              helper({"cmd": "sites", "name": name, "text": text, "at": to_offset(text, fn["body"]),
-                     "to": to_offset(text, fn["to"])}, ts_dir)]
+                     "to": to_offset(text, fn["body_end"])}, ts_dir)]
     rng = random.Random(seed)
     chosen = sites if len(sites) <= limit else rng.sample(sites, limit)
     chosen.sort()

@@ -56,7 +56,8 @@ function functions(req) {
   // `span` is the node whose text is the definition (with `export` and decorators), `fn` the function with the body.
   function add(name, span, fn) {
     if (!fn.body) return; // An overload or an abstract method has no body.
-    out.push({function: name, at: span.getStart(sf), to: span.getEnd(), body: fn.body.getStart(sf)});
+    out.push({function: name, at: span.getStart(sf), to: span.getEnd(), body: fn.body.getStart(sf),
+              bodyEnd: fn.body.getEnd()});
   }
   function members(cls, prefix) {
     for (const m of cls.members) {
@@ -132,7 +133,9 @@ function exportsOf(req) {
   const sf = parse(req);
   const exported = new Set();
   const local = [];
-  const isExported = (s) => (ts.getCombinedModifierFlags(s) & ts.ModifierFlags.Export) !== 0;
+  // `export default function foo` exports the name default, not foo.
+  const isExported = (s) => (ts.getCombinedModifierFlags(s) & (ts.ModifierFlags.Export | ts.ModifierFlags.Default))
+    === ts.ModifierFlags.Export;
   for (const s of sf.statements) {
     if (ts.isExportDeclaration(s) && s.exportClause && ts.isNamedExports(s.exportClause) && !s.moduleSpecifier) {
       // `export { a as b }` exports the name b, not a. `export type { a }` exports no value.
@@ -211,8 +214,10 @@ function sites(req) {
       } else if (ts.isNumericLiteral(node) && /^[0-9]+$/.test(node.text)) {
         out.push({a, b: node.getEnd(), old: node.getText(sf), new: node.text === "0" ? "1" : "0"});
       } else if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
-        // `!x` becomes `x`: the `!` goes. After a word (`return!x`) a space keeps the two words apart.
-        out.push({a, b: a + 1, old: "!", new: /[\w$]/.test(req.text[a - 1] || "") ? " " : ""});
+        // `!x` becomes `x`: the `!` goes. A space keeps the words or operators beside it apart (`return!x`,
+        // `a-!-b`).
+        const before = req.text[a - 1] || " ";
+        out.push({a, b: a + 1, old: "!", new: /[\w$]/.test(before) || OPERATOR_CHARS.includes(before) ? " " : ""});
       }
     }
     ts.forEachChild(node, visit);
