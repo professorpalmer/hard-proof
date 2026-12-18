@@ -26,6 +26,22 @@
 - The ledger reads a TypeScript function with the `typescript` package of
   the repository, also in a git worktree with no `node_modules`.
 
+## 0.10.1 (2026-12-18)
+
+- A repro that puts the copy of the audited source beside it first on
+  `sys.path` now runs on the tree under check. A worker can write
+  `sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "project"))`.
+  `<out>/runs/<id>/project` is a copy of the audited commit, so before, such a
+  repro read the old source on each tree: `hpf gate --ref` showed a fixed bug
+  as open ("the repro gives the old result"), and a fix check could not see a
+  fix. The repro runner now reads a `sys.path` entry at or below `project` (or
+  `base` of a change review) beside the repro as the same entry below the
+  tree. This holds for each form of the change (`insert`, `append`, a new
+  list). Found on the Marionette v0.9.715 release: 2 of 11 repros had the line.
+  Limit: a repro that puts its own folder on `sys.path` and imports
+  `project.<module>`, or that reads a file of the copy with `open`, still
+  reads the copy.
+
 ## 0.10.0 (2026-12-13)
 
 - No pass on code that hpflow does not read. Before, `targets --changed`
