@@ -310,6 +310,23 @@ class HelperTest(unittest.TestCase):
         mutants, sites = ts.mutant_files("function f(a, b) {\n  return a - b;\n}\n", "a.ts", "f", 10, 0, 1, TS_DIR)
         self.assertEqual(sites, 1)
 
+    def test_a_number_name_is_the_name_in_the_source(self):
+        text = "class A {\n  0x10() { return 1; }\n}\n"
+        self.assertEqual([f["function"] for f in ts.functions_of(text, "a.ts", TS_DIR)], ["A.0x10"])
+        self.assertIn("return 1", ts.function_source(text, "a.ts", "A.0x10", 1, TS_DIR))
+
+    def test_each_name_of_a_destructured_constant_gets_an_export(self):
+        text = "const { a, b: [c, , d], ...r } = obj;\nconst [e = 1] = arr;\nexport function f() { return a; }\n"
+        self.assertEqual(ts.export_line(text, "m.ts", TS_DIR),
+                         "\nexport { a as __hpflow_a, c as __hpflow_c, d as __hpflow_d, r as __hpflow_r, "
+                         "e as __hpflow_e };\n")
+
+    def test_a_type_gives_no_mutant(self):
+        text = "export function f(x: number) {\n  const y: 0 = 0;\n  const z = x as unknown as true;\n  return y > z;\n}\n"
+        mutants, _ = ts.mutant_files(text, "a.ts", "f", 50, 0, 1, TS_DIR)
+        self.assertEqual([m["desc"] for m in mutants],
+                         ["line 2: 0 -> 1", "line 4: > -> <=", "line 4: > -> >="])
+
 
 if __name__ == "__main__":
     unittest.main()

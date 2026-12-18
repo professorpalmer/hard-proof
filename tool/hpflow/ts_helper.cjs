@@ -21,7 +21,9 @@ function parse(req) {
 function nameText(node, sf) {
   if (!node) return null;
   if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) return node.text;
-  if (ts.isStringLiteral(node) || ts.isNumericLiteral(node)) return node.text;
+  if (ts.isStringLiteral(node)) return node.text;
+  // The text of a number is its value (`0x10` is "16"): the name is the number as the source writes it.
+  if (ts.isNumericLiteral(node)) return node.getText(sf);
   if (ts.isComputedPropertyName(node)) return "[" + node.expression.getText(sf) + "]";
   return node.getText(sf);
 }
@@ -120,6 +122,12 @@ function functions(req) {
 
 // The names of the top-level declarations that the file does not export. A repro imports one of them as
 // `__hpflow_<name>` after hpflow adds an export line for it.
+// The names that a binding gives: `a`, or each name of `{ a, b: [c] }`.
+function bound(name, names) {
+  if (ts.isIdentifier(name)) names.push(name.text);
+  else for (const e of name.elements) if (!ts.isOmittedExpression(e)) bound(e.name, names);
+}
+
 function exportsOf(req) {
   const sf = parse(req);
   const exported = new Set();
@@ -137,7 +145,7 @@ function exportsOf(req) {
     if ((ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s) || ts.isEnumDeclaration(s)) && s.name) {
       if (!isExported(s) && !(ts.isFunctionDeclaration(s) && !s.body)) names.push(s.name.text);
     } else if (ts.isVariableStatement(s) && !isExported(s)) {
-      for (const d of s.declarationList.declarations) if (ts.isIdentifier(d.name)) names.push(d.name.text);
+      for (const d of s.declarationList.declarations) bound(d.name, names);
     }
     local.push(...names);
   }
@@ -178,6 +186,9 @@ function sites(req) {
   function visit(node) {
     const a = node.getStart(sf);
     if (node.getEnd() <= req.at || a >= req.to) return;
+    // A type is gone when the code runs, so a change in it (`x: 0`, `as true`) is no mutant. The expression of
+    // `extends B(1)` is code.
+    if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
     if (a >= req.at && node.getEnd() <= req.to) {
       if (ts.isBinaryExpression(node)) {
         const op = node.operatorToken;
