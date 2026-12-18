@@ -1,6 +1,6 @@
 # Changelog of hpflow
 
-## Unreleased
+## 0.11.1 (2026-12-18)
 
 - `targets` runs one probe repro for each file with a target: a repro that
   only loads the file, in the same slot and runner as the repros of the
