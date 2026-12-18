@@ -98,9 +98,10 @@ class Language:
         """Why hpflow cannot read `path` on this machine (a missing tool), or None."""
         return None
 
-    def repro_home_missing(self, path: str, tree: Any) -> Optional[str]:
-        """Why no repro can run for a function of `path` in the tree `tree` (the file is in no package or crate), or
-        None. A reviewer of such a file gives no claim that a repro can show, so the file is not reviewed."""
+    def repro_home_missing(self, path: str, tree: Any, repo: Any = None) -> Optional[str]:
+        """Why no repro can run for a function of `path` in the tree `tree` of the repository `repo` (no crate holds
+        the file, or no test runner is there), or None. A reviewer of such a file gives no claim that a repro can
+        show, so the file is not reviewed."""
         return None
 
     def functions_of(self, path: str, text: str, repo: Any = None) -> List[Dict[str, Any]]:
@@ -231,7 +232,7 @@ class Python(Language):
 class Rust(Language):
     name, title, repro_suffix = "rust", "Rust", ".rs"
 
-    def repro_home_missing(self, path, tree):
+    def repro_home_missing(self, path, tree, repo=None):
         from . import rust
         return rust.no_crate(tree, path)
 
@@ -365,9 +366,9 @@ class TypeScript(Language):
         from . import ts
         return ts.find_typescript(repo, path)
 
-    def repro_home_missing(self, path, tree):
+    def repro_home_missing(self, path, tree, repo=None):
         from . import ts
-        return ts.no_package(tree, path)
+        return ts.no_runner(tree, repo, path)
 
     def unavailable(self, path, repo):
         from . import ts

@@ -1,8 +1,8 @@
 """A changed file in which no repro can run is code with no review: the gate must fail on it.
 
-hpflow 0.11.0 made a target of each function of a TypeScript or Rust file, also when no package.json or crate held
-the file. Each repro of such a target fails before run() ("no package.json holds FILE"), so no claim can reach grade
-1, and the gate counted the function as reviewed. Found on hpflow itself: `tool/hpflow/ts_helper.cjs`. No model call.
+hpflow 0.11.0 made a target of each function of a Rust file also when no crate held the file. Each repro of such a
+target fails before run(), so no claim can reach grade 1, and the gate counted the function as reviewed. (A
+TypeScript file in no package now runs with the vitest of hpflow: see test_scratch_runner.py.) No model call.
 """
 from __future__ import annotations
 
@@ -108,18 +108,16 @@ class ReproHomeTest(unittest.TestCase):
         self.assertEqual([x["reason"] for x in got["skipped"]], ["removed"])
 
     @unittest.skipUnless(HAVE_TS, "HPFLOW_TEST_NODE_MODULES with typescript is not set")
-    def test_a_javascript_file_in_no_package_is_not_reviewed(self):
+    def test_a_javascript_file_in_no_package_is_a_target(self):
+        # The repros of a file in no package run with the vitest of hpflow (see test_scratch_runner.py).
         self.write("tool/helper.cjs", "function h(x) {\n  return x + 1;\n}\n")
         self.write("web/app.ts", "export function g(x: number): number {\n  return x + 1;\n}\n")
         self.commit("change")
         with mock.patch.dict(os.environ, {"HPFLOW_TYPESCRIPT": str(Path(DEPS) / "typescript")}):
             self.init(["tool", "web"])
             got = commands.cmd_targets(self.ctx(), f"{self.base}..HEAD", None, None, 150, None)
-        self.assertEqual(got["targets"], ["web/app.ts:g"])
-        self.assertEqual([(x["file"], x["reason"]) for x in got["skipped"]],
-                         [("tool/helper.cjs", "no repro can run for this file: no package.json holds tool/helper.cjs")])
-
-
+        self.assertEqual(sorted(got["targets"]), ["tool/helper.cjs:h", "web/app.ts:g"])
+        self.assertEqual(got["skipped"], [])
 
 class PackageNameTest(unittest.TestCase):
     """The answer of `no_crate` rests on `rust.package_name`, which read Cargo.toml line by line (self-audit)."""

@@ -36,6 +36,17 @@ jobs:
           python -m pip install pytest ./tool
           claude --version
           hpf --help > /dev/null
+      # hpflow reads its JavaScript helper (tool/hpflow/ts_helper.cjs) with typescript, and runs its repros with this
+      # vitest: no package.json of the repository holds the helper.
+      - name: Install typescript and vitest for hpflow
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tsdeps"
+          cd "$RUNNER_TEMP/tsdeps"
+          echo '{"name": "hpflow-ts", "private": true, "devDependencies": {"typescript": "6.0.3", "vitest": "4.1.12"}}' > package.json
+          # npm 10 fails on the optional peers of vitest 4 ("reading 'edgesOut'") without --legacy-peer-deps.
+          npm install --no-audit --no-fund --legacy-peer-deps
+          echo "HPFLOW_TYPESCRIPT=$RUNNER_TEMP/tsdeps/node_modules/typescript" >> "$GITHUB_ENV"
       - name: Check the agent login
         run: |
           claude -p "Reply with the one word: ready" --model claude-haiku-5-5 --output-format json > "$RUNNER_TEMP/login.json" || true

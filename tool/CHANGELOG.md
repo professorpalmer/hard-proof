@@ -2,8 +2,16 @@
 
 ## Unreleased
 
+- A repro runs for each TypeScript or JavaScript file that hpflow reads. A
+  package with no vitest of its own (a jest package) and a file that no
+  `package.json` holds use the vitest of hpflow: `HPFLOW_VITEST`, else the
+  vitest beside the `typescript` package that hpflow uses. Before, each repro
+  of such a file failed before `run()`. The fix check and `hpf ledger run`
+  use the same runner. `ts_helper.cjs` reads stdin only when node runs it as a
+  program, so a repro can load it. The CI audit job of this repository
+  installs typescript and vitest for it.
 - A changed file in which no repro can run is a not-reviewed row, so the gate
-  fails on it: a TypeScript or JavaScript file that no `package.json` holds,
+  fails on it: a TypeScript or JavaScript file when there is no vitest at all,
   or a Rust file that no crate holds. Before, `targets` made a target of each
   of its functions, each repro failed before `run()`, no claim could reach
   grade 1, and the gate counted the code as reviewed. `targets --function` or

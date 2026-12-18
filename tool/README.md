@@ -285,13 +285,18 @@ React component is a target), a method of an object literal (`obj.m`), a
 function of a namespace (`ns.f`) or a default export (`default`). A function
 in a function is a part of the outer function. A `.d.ts` file holds no code.
 When `node` or `typescript` is not there, a changed file is a not-reviewed
-row, and the gate fails on it. A changed file that no `package.json` holds
-is a not-reviewed row too, because no repro can run for it.
+row, and the gate fails on it.
 
 A repro is a file `finding_<n>.ts` that exports `run()` (it can be `async`).
 hpflow copies it into the folder of the file of the function and runs it with
 the vitest of the package of that file, with the vitest config of the package
-(path aliases, JSX, the test environment). The repro imports the file as
+(path aliases, JSX, the test environment). A package with no vitest (a jest
+package) and a file that no `package.json` holds (a script, a `.cjs` helper of
+a Python project) use the vitest of hpflow: `HPFLOW_VITEST` (the folder of a
+vitest package), else the vitest beside the `typescript` package that hpflow
+uses. A file in no package runs from the root of the tree. When there is no
+vitest at all, a changed file is a not-reviewed row, because no repro can run
+for it. The repro imports the file as
 `./<name>`. A top-level name that the file does not export is there as
 `__hpflow_<name>`: hpflow adds one export line at the end of the file for the
 run, and puts the file back. hpflow checks each named import of the repro

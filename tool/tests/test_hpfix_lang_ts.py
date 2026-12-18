@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -280,7 +281,7 @@ class BriefTest(unittest.TestCase):
 
 
 class GradeReasonTest(unittest.TestCase):
-    def test_a_repro_of_a_file_with_no_package_names_the_cause(self):
+    def test_a_repro_that_cannot_run_names_the_cause(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp).resolve()
             ctx = commands.Context(out, None)
@@ -288,8 +289,10 @@ class GradeReasonTest(unittest.TestCase):
             (ctx.src / "tool" / "helper.cjs").write_text("function f() { return 1; }\n")
             snippet = out / "r.ts"
             snippet.write_text("export function run() { return 1; }\n")
-            got = commands.repro_grade(ctx, snippet, sys.executable, 60, "", file="tool/helper.cjs")
-        self.assertEqual((got["grade"], got["reason"]), (0, "no package.json holds tool/helper.cjs"))
+            with mock.patch.dict(os.environ, {"HPFLOW_TYPESCRIPT": str(out / "none")}):
+                got = commands.repro_grade(ctx, snippet, sys.executable, 60, "", file="tool/helper.cjs")
+        self.assertEqual((got["grade"], got["reason"]),
+                         (0, f"tool/helper.cjs: HPFLOW_TYPESCRIPT is {out / 'none'}, a folder with no typescript package"))
 
 
 @unittest.skipUnless(HAVE_TS, "HPFLOW_TEST_NODE_MODULES with typescript is not set")
