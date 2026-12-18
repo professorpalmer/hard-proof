@@ -227,8 +227,20 @@ def _type_name(head: List[Token]) -> str:
     or `dyn`."""
     parts: List[str] = []
     depth = braces = 0
+    # The bracket depth of the length of an array type (`[u8; N - 1]`), from its `;`: 0 outside a length. Each
+    # token of a length is a part of the name, as it is written, so two lengths give two names.
+    length = 0
     for t in head:
-        if t[0] == "punct" and t[1] in ("{", "}"):
+        if length and depth == 0:
+            if t[0] == "punct" and t[1] == "[":
+                length += 1
+            elif t[0] == "punct" and t[1] == "]":
+                length -= 1
+            parts.append(t[1])
+        elif depth == 0 and _is(t, "punct", ";") and parts.count("[") > parts.count("]"):
+            parts.append(";")
+            length = 1
+        elif t[0] == "punct" and t[1] in ("{", "}"):
             # A const expression in braces (`B<{ A > B }>`, `[u8; {N}]`): its `<` and `>` are no brackets, and
             # outside the generic arguments its tokens are a part of the name, as they are written.
             braces += 1 if t[1] == "{" else -1

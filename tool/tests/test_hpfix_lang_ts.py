@@ -219,6 +219,14 @@ class Round2Test(unittest.TestCase):
         src = "trait Tr { fn g(); }\nimpl Tr for [u8; {N}] { fn g() {} }\nimpl Tr for [u8; {M}] { fn g() {} }\n"
         self.assertEqual([f["function"] for f in rust.functions_of(src)], ["<[u8;{N}] as Tr>::g", "<[u8;{M}] as Tr>::g"])
 
+    def test_each_array_length_gives_its_own_name(self):
+        lengths = ["2 * 3", "23", "N - 1", "4 + 1", "{N}"]
+        src = "trait Tr { fn g(); }\n" + "".join(f"impl Tr for [u8; {n}] {{ fn g() {{}} }}\n" for n in lengths)
+        src += "impl Tr for [[u8; 2]; 3] { fn g() {} }\nimpl Tr for ([u8; 2], u8) { fn g() {} }\n"
+        self.assertEqual([f["function"] for f in rust.functions_of(src)],
+                         ["<[u8;2*3] as Tr>::g", "<[u8;23] as Tr>::g", "<[u8;N-1] as Tr>::g", "<[u8;4+1] as Tr>::g",
+                          "<[u8;{N}] as Tr>::g", "<[[u8;2];3] as Tr>::g", "<([u8;2],u8) as Tr>::g"])
+
     def test_the_bars_of_a_closure_are_no_operator(self):
         text = "fn f(a: bool) -> i32 {\n    let c = || 1;\n    let d = move || 2;\n    if a || a { 0 } else { c() }\n}\n"
         descs = [m["desc"] for m in rust.mutant_files(text, "f", 20, 1)[0]]
