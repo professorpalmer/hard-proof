@@ -1,6 +1,6 @@
 # Changelog of hpflow
 
-## Unreleased
+## 0.11.0 (2026-12-18)
 
 - One `Language` interface in `hpflow/lang.py` for each language that hpflow
   reads (targets, repro runner, briefs, fix spec, test command, red run,
