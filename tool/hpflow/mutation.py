@@ -21,6 +21,7 @@ import tokenize
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import lang
 from .common import run_group
 from .proof import mutate
 
@@ -289,7 +290,7 @@ def red_run(tree: Path, command: str, old_files: Dict[str, Optional[str]], timeo
 
 def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFAULT_LIMIT, seed: int = DEFAULT_SEED,
                timeout: float = DEFAULT_TIMEOUT, log: Optional[Callable[[str], None]] = None,
-               nth: int = 1) -> Dict[str, Any]:
+               nth: int = 1, repo: Optional[Path] = None) -> Dict[str, Any]:
     """Run the test `command` on each mutant of the function `name` in `file` of `tree`.
 
     A failed run or a timeout kills the mutant. The result has the counts, the seed, each survivor and the first
@@ -300,17 +301,10 @@ def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFA
     raw = (tree / file).read_bytes()
     source = source_text(raw)
     result: Dict[str, Any] = {"function": f"{file}:{name}", "nth": nth, "seed": seed, "limit": limit, "timeout_seconds": timeout}
-    # A Rust mutant is made from tokens, so it can fail to compile: the test command then gives `rust.BUILD_FAILED`,
-    # and the mutant is invalid, not killed. Each Rust mutant is a new build, so the limit is lower.
-    invalid_code: Optional[int] = None
     try:
-        if file.endswith(".rs"):
-            from . import rust
-            invalid_code, limit = rust.BUILD_FAILED, min(limit, rust.MUTANT_LIMIT)
-            result["limit"] = limit
-            mutants, n_sites = rust.mutant_files(source, name, limit, seed, nth)
-        else:
-            mutants, n_sites = mutant_files(source, name, limit, seed, nth)
+        language = lang.of(file) or lang.named(None)
+        mutants, n_sites, limit, invalid_code = language.mutants(file, source, name, limit, seed, nth, repo)
+        result["limit"] = limit
     except (SyntaxError, ValueError) as e:
         result.update(error=f"{type(e).__name__}: {e}", sites=0, mutants=0, killed=0, survived=0, invalid=0,
                       timeouts=0, survivors=[], first_kill=None, score=None, score_without_timeouts=None)

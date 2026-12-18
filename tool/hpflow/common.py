@@ -768,13 +768,12 @@ def run_snippet(tree: Path, snippet: Path, home: Path, python: str, timeout: flo
 
 
 def run_repro(tree: Path, snippet: Path, home: Path, python: str, timeout: float = 60, import_root: str = "",
-              also: Sequence[Path] = (), file: Optional[str] = None) -> Dict[str, Any]:
-    """Run a repro of either language with one result form. A `.rs` repro runs as a test of the crate of `file`
-    (see `rust.run_repro`), any other as Python (`run_snippet`)."""
-    if snippet.suffix == ".rs":
-        from .rust import run_repro as run_rust
-        return run_rust(tree, snippet, file, home, timeout)
-    return run_snippet(tree, snippet, home, python, timeout=timeout, import_root=import_root, also=also)
+              also: Sequence[Path] = (), file: Optional[str] = None, repo: Optional[Path] = None) -> Dict[str, Any]:
+    """Run a repro with one result form for each language: the language whose repro suffix the snippet has (a `.rs`
+    repro runs as a test of the crate of `file`), else Python (`run_snippet`)."""
+    from . import lang
+    language = next((x for x in lang.LANGUAGES.values() if x.repro_suffix == snippet.suffix), lang.named(None))
+    return language.run_repro(tree, snippet, file, home, python, timeout, import_root, also, repo)
 
 
 # The flags of a run that did not reach the code (see RUNNER).

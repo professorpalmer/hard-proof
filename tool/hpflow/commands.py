@@ -10,7 +10,6 @@ import json
 import os
 import posixpath
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -28,7 +27,7 @@ from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS,
                      decode_source, digest, disk_spelling, target_nth,
                      find_python, git, git_status, is_test_file, lines_of, project_python, read_json, repro_state,
                      run_flags, run_repro, run_snippet, shell_python, shell_quote, write_commit, write_json)
-from .fixcheck import CACHE_PARTS, check as fix_check, related_tests
+from .fixcheck import CACHE_PARTS, check as fix_check
 from .direct import check_template
 from .runner import Runner, agent_graph
 
@@ -910,15 +909,15 @@ def cmd_review(ctx: Context, model: Optional[str], shell: bool, passes: int, rep
                 return r, False
         folder = ctx.out / "runs" / rid
         prepare_folder(ctx, folder)
-        language = lang.language_of(t["file"]) or "python"
-        arm_here = briefs.for_language(arm_text, language)
+        language = lang.of(t["file"]) or lang.named(None)
+        arm_here = language.brief(arm_text)
         if single:
-            task = briefs.for_language(briefs.REVIEW, language).format(
+            task = language.brief(briefs.REVIEW).format(
                 function=target_label(t), file=t["file"], top=t["top"], arm_text=arm_here, root=root)
             check = shell_python(briefs.REVIEW_CHECK)
         else:
             write_json(folder / "functions.json", [target_label(x) for x in ts])
-            task = briefs.for_language(briefs.REVIEW_FILE, language).format(
+            task = language.brief(briefs.REVIEW_FILE).format(
                 functions="\n".join(f"- `{target_label(x)}`" for x in ts), file=t["file"], top=t["top"], root=root,
                 per_function=briefs.PER_FUNCTION, arm_text=arm_here)
             check = shell_python(briefs.REVIEW_FILE_CHECK)
@@ -1010,7 +1009,7 @@ def place_claim(ctx: Context, audit: Dict[str, Any], e: Dict[str, Any]) -> Tuple
     except (UsageError, ValueError, OSError):
         return None, "the path is not inside the repository"
     if lang.language_of(file) is None:
-        return None, "not a file in a language that hpflow reads (Python, Rust)"
+        return None, f"not a file in a language that hpflow reads ({lang.read_titles()})"
     if is_test_file(file):
         return None, "a test file"
     path = ctx.src / file
@@ -1074,10 +1073,10 @@ def cmd_import(ctx: Context, files: List[str], source: Optional[str], model: Opt
         folder = ctx.out / "runs" / rid
         prepare_folder(ctx, folder)
         write_json(folder / "outside_claims.json", [{"n": n, "claim": c["claim"], "from": c["source"]} for n, c in enumerate(cs, 1)])
-        language = lang.language_of(t["file"]) or "python"
-        task = briefs.for_language(briefs.IMPORT, language).format(
+        language = lang.of(t["file"]) or lang.named(None)
+        task = language.brief(briefs.IMPORT).format(
             n=len(cs), function=target_label(t), file=t["file"], top=t["top"], root=root,
-            arm_text=briefs.for_language(briefs.REVIEW_ARM["shell"], language))
+            arm_text=language.brief(briefs.REVIEW_ARM["shell"]))
         graph = agent_graph(f"hpf-{rid}", task, ["findings.json", "finding_*" + lang.repro_suffix(t["file"]), "not_shown.json"],
                             adapter, mid, payload,
                             check=shell_python(briefs.IMPORT_CHECK), timeout=2400, python=python)
@@ -1608,7 +1607,7 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
         prepare_folder(ctx, folder)
         (folder / ".gitignore").write_text(".lake/\n__pycache__/\n*.pyc\n", encoding="utf-8")
         claims = []
-        language = lang.language_of(g["file"]) or "python"
+        language = lang.of(g["file"]) or lang.named(None)
         for c in g["claims"]:
             shutil.copy(c["repro"], folder / f"claim_{c['k']}{Path(c['repro']).suffix or '.py'}")
             claim = {"k": c["k"], "function": c["function"], "claim": c["claim"], "expected_by_the_review": c["expected"],
@@ -1625,7 +1624,7 @@ def cmd_verify(ctx: Context, models: Optional[List[str]], group: str = "function
                 else briefs.VERIFY_FILE_HEAD.format(n=len(claims), file=g["file"]))
         if any(c.get("source") == CHANGE_SOURCE for c in g["claims"]):
             head += briefs.VERIFY_CHANGE_NOTE
-        task = briefs.for_language(briefs.VERIFY, language).format(repo=Path(audit["repo"]).name, head=head,
+        task = language.brief(briefs.VERIFY).format(repo=Path(audit["repo"]).name, head=head,
                                                                     imp=audit.get("import_root") or ".")
         graph = agent_graph(f"hpf-{rid}", task, ["verdicts.json"], adapter, m, payload, check=shell_python(briefs.VERIFY_CHECK),
                             timeout=3000, python=python)
@@ -1845,18 +1844,6 @@ def check_script(info: Path, module: str = "hpflow.fixcheck", args: Optional[Lis
             f"runpy.run_module({module!r}, run_name='__main__')\n")
 
 
-def rust_spec(ctx: Context, info: Path, file: str) -> Dict[str, Any]:
-    """The fields of spec.json for a fix of a Rust file: the language, and the shell command that builds the crate and
-    runs its tests (`cargo_test.py` of the info folder, then the file and the filter). Empty for a Python file."""
-    if lang.language_of(file) != "rust":
-        return {}
-    from . import rust
-    utf8 = " -X utf8" if WINDOWS else ""
-    command = (f"{shell_quote(sys.executable)}{utf8} {shell_quote(str(info / 'cargo_test.py'))} "
-               f"--target-dir {shell_quote(str(rust.target_dir_of(ctx.out)))}")
-    return {"language": "rust", "rust_test": command}
-
-
 def fixcheck_command(info: Path) -> str:
     """The shell command of the script check of a fix. The Python of hpflow runs it, because the check is code of
     hpflow. The check then runs the repros and the tests with the Python of the project (`python` of spec.json)."""
@@ -1896,17 +1883,12 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
               template: Optional[str], model: str, judge_model: str, rules: str) -> Dict[str, Any]:
     py = audit["python"]
     check = fixcheck_command(info)
-    language = lang.language_of(g["file"]) or "python"
-    if language == "rust":
-        from . import fixcheck, rust
-        test_run = fixcheck.rust_command(rust_spec(ctx, info, g["file"]), g["file"], g["test_file"])
-        module_line = rust.module_line(g["file"], g["test_file"])
-    else:
-        # Quoted as fixcheck.test_command does, so a python path with a space stays one argument.
-        test_run = audit["test_cmd"].format(python=shell_quote(py), tests=shell_quote(g["test_file"]))
-        module_line = ""
+    language = lang.of(g["file"]) or lang.named(None)
+    # spec.json of the info folder holds the fields of the language (`Language.fix_spec`).
+    fields = language.fix_brief_fields(read_json(info / "spec.json") or {}, audit, g["file"], g["test_file"])
+    test_run = fields["test_run"]
     fmt = dict(repo=Path(audit["repo"]).name, base=base, n=len(g["bugs"]), file=g["file"], bugs=bug_text(g["bugs"]),
-               info=info, test_file=g["test_file"], test_run=test_run, rules=rules, check=check, module_line=module_line)
+               info=info, test_file=g["test_file"], rules=rules, check=check, **fields)
     # The check command is in the list, so the worker and the judge can run it as the brief says.
     # The brief writes the Python quoted, and the test command as the user gave it (`test_run`, which can start
     # with an environment variable), so those forms are in the list too.
@@ -1926,11 +1908,11 @@ def fix_graph(ctx: Context, audit: Dict[str, Any], g: Dict[str, Any], base: str,
             "defaults": {"adapter": adapter, "model": model, "timeout_seconds": 5400, "finish": "criteria", "python": py},
             "nodes": [
                 {"id": "build", "kind": "agent", "role": "code", "files": files,
-                 "task": briefs.for_language(briefs.BUILD, language).format(**fmt),
+                 "task": language.brief(briefs.BUILD).format(**fmt),
                  "payload": payload},
                 {"id": "check", "kind": "shell", "command": check, "timeoutMs": 2700000},
                 {"id": "review", "kind": "judge", "model": judge_model,
-                 "task": briefs.for_language(briefs.JUDGE, language).format(**fmt),
+                 "task": language.brief(briefs.JUDGE).format(**fmt),
                  "payload": judge_payload},
                 {"id": "done", "kind": "end", "status": "pass"},
                 {"id": "failed", "kind": "end", "status": "fail"}],
@@ -2021,14 +2003,7 @@ def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, A
     report = (r.get("check") or {}).get("mutation") or {}
     red = report.get("red") or {}
     kills = {(k.get("function"), k.get("nth") or 1): k for k in report.get("functions") or []}
-    command = audit["test_cmd"].format(python="{python}", tests=shell_quote(r["test_file"]))
-    if lang.language_of(r["file"]) == "rust":
-        # A plain cargo command: the ledger runs it in the repository later, with the build settings of the user.
-        from . import rust
-        found = rust.crate_of(tree, r["file"])
-        if found:
-            command = shlex.join(["cargo", "test", "-p", found[0], *rust.target_args(found[1], r["file"], tree),
-                                  "--", rust.test_filter(r["test_file"])])
+    command = (lang.of(r["file"]) or lang.named(None)).ledger_command(audit, r["file"], r["test_file"], tree)
     try:
         text = (tree / r["file"]).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -2111,12 +2086,7 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         tests_dir = "tests" if "tests" in names or len(names) != 1 else names[0]
 
     def test_file_of(file: str) -> str:
-        if lang.language_of(file) == "rust":
-            # A Rust test file is a module of the crate: it sits beside the file, which declares it.
-            from . import rust
-            return rust.test_file_for(file)
-        s = slug_of(file, unique=len(plain[slug_of(file)]) > 1)
-        return f"{tests_dir}/test_hpfix_{s.replace('-', '_')}.py"
+        return (lang.of(file) or lang.named(None)).test_file(file, tests_dir, slug_of(file, unique=len(plain[slug_of(file)]) > 1))
 
     for b in bugs:
         g = groups.setdefault(b["file"], {"slug": slug_of(b["file"], unique=len(plain[slug_of(b["file"])]) > 1),
@@ -2218,9 +2188,9 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         # The tests that the fix check runs for the file, by name or import, are in the write scope.
         tests = []
         # The tests of a Rust crate are in its files, which the scope has.
-        for t in ([] if lang.language_of(g["file"]) == "rust" else
-                  related_tests({"tests_dir": tests_dir, "import_root": audit.get("import_root") or ""}, tree, g["file"],
-                                tree / g["test_file"])):
+        language = lang.of(g["file"]) or lang.named(None)
+        for t in language.related_test_files({"tests_dir": tests_dir, "import_root": audit.get("import_root") or ""}, tree,
+                                             g["file"], tree / g["test_file"]):
             tests.append(t.relative_to(tree).as_posix())
             # A test that is a link, or that is in a folder that is a link: git gives an edit through it at the real
             # path, which must be in the scope too. With a linked folder, the whole real folder.
@@ -2250,10 +2220,8 @@ def cmd_fix(ctx: Context, base: Optional[str], only: Optional[List[str]], model:
         write_json(info / "spec.json", {**strength, "file": g["file"], "test_file": g["test_file"], "python": python,
                                         "test_cmd": audit["test_cmd"], "bugs": spec_bugs, "scope": fix_scope(ctx, audit, g["file"], g["tests"], tests_dir, tree),
                                         "import_root": audit.get("import_root") or "", "tests_dir": tests_dir,
-                                        "src": str(ctx.src), "paths": audit["paths"], **rust_spec(ctx, info, g["file"])})
+                                        "src": str(ctx.src), "paths": audit["paths"], **language.fix_spec(ctx.out, info, audit)})
         (info / "check.py").write_text(check_script(info), encoding="utf-8")
-        if lang.language_of(g["file"]) == "rust":
-            (info / "cargo_test.py").write_text(check_script(info, "hpflow.rust", ["test"]), encoding="utf-8")
         graph = fix_graph(ctx, audit, g, base_commit, info, adapter, template, model, judge_model, rules_text)
         r = ctx.runner.run(graph, tree)
         result.update(r)

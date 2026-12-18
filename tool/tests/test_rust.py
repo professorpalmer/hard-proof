@@ -389,13 +389,12 @@ class AuditFindingsTest(unittest.TestCase):
             self.assertEqual(rust.test_filter(file), want, file)
 
     def test_the_crate_of_a_deleted_file_runs_its_tests(self):
-        from hpflow import fixcheck
+        from hpflow import lang
         with tempfile.TemporaryDirectory() as d:
             t = Path(d)
             (t / "Cargo.toml").write_text('[package]\nname = "a"\n')
             (t / "src").mkdir()
-            problems: List[str] = []
-            fixcheck.rust_crate_tests({"rust_test": "false"}, t, ["src/old.rs"], problems)
+            problems, _ = lang.named("rust").suite_problems({"rust_test": "false"}, t, ["src/old.rs"], None, None)
             self.assertEqual(len(problems), 1)
 
 

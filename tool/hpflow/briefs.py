@@ -196,7 +196,7 @@ You can run `{test_run}`. Do not edit files."""
 # ---------------------------------------------------------------- Rust
 #
 # The briefs above are for Python. A target in a Rust file gets the same brief with the parts below replaced
-# (`for_language`). The steps, the files and the checks stay the same.
+# (`lang.Rust.brief`). The steps, the files and the checks stay the same.
 
 RUN_FILE_RS = ("a file `finding_<n>.rs` that defines `fn run() -> String` with no arguments. hpflow puts the file in a test module at the end of `project/{file}`: the module starts with `use super::*;`, so `run()` can call the private functions and types of that file. Name other items of the crate with `crate::` paths. `run()` calls the function on the input of your finding and returns a short `String` that shows the result (use `format!(\"{{:?}}\", ...)`). hpflow builds it with `cargo test` of the crate of the file, so use only the standard library and the dependencies of that crate. `run()` must be deterministic: no real time, no random values, no network, no paths outside a new folder below `std::env::temp_dir()`. If the result is a panic, catch it with `std::panic::catch_unwind` and return the text `panic`.")
 
@@ -223,12 +223,3 @@ RUST_PARTS = [
     ("3. Write regression tests in the new file `{test_file}`:",
      "3. Write regression tests in the new file `{test_file}`. It is a test module of `{file}` (start it with `use super::*;`): add these three lines at the end of `{file}`, as they are:\n\n{module_line}\n   The tests:"),
 ]
-
-
-def for_language(text: str, language: str) -> str:
-    """The brief `text` for a target in a file of `language`. Python gets the text as it is."""
-    if language != "rust":
-        return text
-    for old, new in RUST_PARTS:
-        text = text.replace(old, new)
-    return text
