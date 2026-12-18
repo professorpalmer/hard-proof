@@ -260,7 +260,8 @@ function, so the repro can call private items. Then it runs
 `cargo test -p <crate> --no-run` (with `--locked` when the crate has a
 `Cargo.lock`), runs the one test, and puts the file back. The build of a crate can need settings of your shell (for example
 the path of a prebuilt library): hpflow passes the environment of its own
-process to cargo.
+process to cargo. A changed Rust file that no crate (`Cargo.toml` with
+`[package]`) holds is a not-reviewed row, because no repro can build in it.
 
 Each build of an audit uses the target folder `<out>/cargo`. The first build
 of a large workspace takes minutes. Delete the folder when the audit is done.
@@ -284,7 +285,8 @@ React component is a target), a method of an object literal (`obj.m`), a
 function of a namespace (`ns.f`) or a default export (`default`). A function
 in a function is a part of the outer function. A `.d.ts` file holds no code.
 When `node` or `typescript` is not there, a changed file is a not-reviewed
-row, and the gate fails on it.
+row, and the gate fails on it. A changed file that no `package.json` holds
+is a not-reviewed row too, because no repro can run for it.
 
 A repro is a file `finding_<n>.ts` that exports `run()` (it can be `async`).
 hpflow copies it into the folder of the file of the function and runs it with
@@ -823,8 +825,9 @@ function, and keeps the other stored runs.
   complete and each confirmed bug is closed or waived. The report lists each
   bug with its state and the reason. The audit is not complete when
   `targets` left code unreviewed: a function over `--max`, a function over
-  `--max-lines`, a file that does not parse, or a file in a language that
-  hpflow does not read. The report gives the coverage
+  `--max-lines`, a file that does not parse, a file in a language that
+  hpflow does not read, or a file in which no repro can run (no
+  `package.json` or crate holds it). The report gives the coverage
   (`coverage`, `not_reviewed`), and `REPORT.md` has a section "Not reviewed".
   With `--allow-partial`, the gate can pass with code unreviewed, and the
   report still lists it. No model call. With `--ref`, each repro runs on the
@@ -1043,8 +1046,8 @@ the visit before it.
   found 44 of 95 known bugs.
 - The fix step can make a wrong fix that passes its check and its judge (5 of
   45 in our study). Review each fix before you merge it.
-- Python and Rust only. Another language gives a not-reviewed row. `change`
-  is Python only.
+- Python, Rust, TypeScript and JavaScript only. Another language gives a
+  not-reviewed row. `change` is Python only.
 - What we measured for 0.5 on 95 known bugs of our two products (a finding
   counts when its repro gives a different result before and after the fix,
   so no agent is the judge; the second number adds other findings whose

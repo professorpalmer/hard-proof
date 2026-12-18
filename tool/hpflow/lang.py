@@ -98,6 +98,11 @@ class Language:
         """Why hpflow cannot read `path` on this machine (a missing tool), or None."""
         return None
 
+    def repro_home_missing(self, path: str, tree: Any) -> Optional[str]:
+        """Why no repro can run for a function of `path` in the tree `tree` (the file is in no package or crate), or
+        None. A reviewer of such a file gives no claim that a repro can show, so the file is not reviewed."""
+        return None
+
     def functions_of(self, path: str, text: str, repo: Any = None) -> List[Dict[str, Any]]:
         raise NotImplementedError
 
@@ -225,6 +230,10 @@ class Python(Language):
 
 class Rust(Language):
     name, title, repro_suffix = "rust", "Rust", ".rs"
+
+    def repro_home_missing(self, path, tree):
+        from . import rust
+        return rust.no_crate(tree, path)
 
     @property
     def build_timeout(self) -> float:  # type: ignore[override]
@@ -355,6 +364,10 @@ class TypeScript(Language):
     def _ts_dir(self, path: str, repo: Any) -> Any:
         from . import ts
         return ts.find_typescript(repo, path)
+
+    def repro_home_missing(self, path, tree):
+        from . import ts
+        return ts.no_package(tree, path)
 
     def unavailable(self, path, repo):
         from . import ts

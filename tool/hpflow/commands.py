@@ -711,6 +711,14 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
                                 "reason": f"{UNREAD_REASON} on this machine ({lang.of(path).title}): {missing}",
                                 "lines": [list(r) for r in f["new_ranges"]]})
                 continue
+            homeless = lang.of(path).repro_home_missing(path, ctx.src) if f["new"] else None
+            if homeless:
+                # A repro of a function of the file cannot run, so no claim about it can be shown: the code is not
+                # reviewed, and the gate does not pass on it. A test file and the extra paths hold no code under audit.
+                if not is_test_file(path) and not in_paths(path, list(EXTRA_PATHS)):
+                    skipped.append({"file": path, "function": None, "reason": f"{NO_REPRO_REASON}: {homeless}",
+                                    "lines": [list(r) for r in f["new_ranges"]]})
+                continue
             new_text = git_source(repo, b, f["new"]) if f["new"] else ""
             if f["new"] and not lang.parses(path, new_text, repo):
                 # Not "removed": the functions can still be there, and no function of the file can be a target.
@@ -787,6 +795,9 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             missing = lang.of(file).unavailable(file, repo) if lang.of(file) else None
             if missing:
                 raise UsageError(f"hpflow cannot read {file} on this machine: {missing}")
+            homeless = lang.of(file).repro_home_missing(file, ctx.src) if lang.of(file) else None
+            if homeless:
+                raise UsageError(f"no repro can run for {file}: {homeless}")
             if name is None and not lang.parses(file, text, repo):
                 # As `--changed` does: the user must see that the named file is not in the review.
                 skipped.append({"file": file, "function": None, "reason": "the file does not parse"})
@@ -2591,6 +2602,8 @@ def cmd_waive(ctx: Context, bug: str, reason: str, by: Optional[str]) -> Dict[st
 NOT_CODE_TO_REVIEW = ("test file", "test code", "removed")
 # The reason of a changed file in a programming language that hpflow does not read. Its code has no review.
 UNREAD_REASON = "hpflow does not read this language"
+# The reason of a changed file in which no repro can run (no package or crate holds it). Its code has no review.
+NO_REPRO_REASON = "no repro can run for this file"
 
 
 # The key of a waiver of a not-reviewed row in waivers.json. No bug id has this form (a bug id is a digest).

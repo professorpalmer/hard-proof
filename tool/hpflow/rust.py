@@ -529,20 +529,178 @@ NO_TESTS = 5
 REPRO_TEST = "hpf_repro"
 
 
-def package_name(manifest: str) -> Optional[str]:
-    """The `name` of the `[package]` table of a Cargo.toml, or None (a workspace root with no package)."""
-    table = None
-    for raw in manifest.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        m = re.match(r"^\[\s*([^\]]+?)\s*\]$", line)
-        if m:
-            table = m.group(1)
+def toml_without_comments(text: str) -> str:
+    """`text` (TOML) with its comments removed and each multi-line string written as one basic string with the same
+    value, so that each line holds at most one statement. Single-line strings stay as written: a `#` in them is no
+    comment."""
+    out: List[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            quote = text[i:i + 3]
+            j = i + 3
+            while j < n and not text.startswith(quote, j):
+                j += 2 if quote == '"""' and text[j] == "\\" else 1
+            # A closing quote can have one or two quotes of the string before it (`""""`).
+            close = j
+            while close + 3 < n and text[close + 3] == quote[0]:
+                close += 1
+            body = text[i + 3:close]
+            # A newline right after the opening quotes is not part of the value.
+            body = body[2:] if body.startswith("\r\n") else body[1:] if body.startswith("\n") else body
+            value = toml_basic(body, multiline=True) if quote == '"""' else body
+            out.append(json.dumps(value, ensure_ascii=False))
+            i = close + 3
+        elif c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c and text[j] != "\n":
+                j += 2 if c == '"' and text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif c == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+_TOML_KEY_PART = re.compile(r"""[ \t]*(?:([A-Za-z0-9_-]+)|"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)')[ \t]*""")
+_TOML_STRING = re.compile(r"""[ \t]*(?:"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)')""")
+_TOML_ESCAPE = re.compile(r"\\(?:([btnfre\"\\])|x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}))")
+# A backslash at the end of a line of a multi-line basic string removes the line end and the blanks after it.
+_TOML_LINE_END = re.compile(r"\\[ \t]*\r?\n[ \t\r\n]*")
+_TOML_SIMPLE = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", "e": "\x1b", '"': '"', "\\": "\\"}
+
+
+def toml_key(text: str, i: int) -> Tuple[Optional[List[str]], int]:
+    """The parts of the dotted key at `text[i:]` (`a."b".c`) and the index after it, or (None, i)."""
+    start, parts = i, []
+    while True:
+        m = _TOML_KEY_PART.match(text, i)
+        if not m or m.end() == i:
+            return None, start
+        if m.group(1) is not None:
+            parts.append(m.group(1))
+        elif m.group(2) is not None:
+            parts.append(toml_basic(m.group(2)))
+        else:
+            parts.append(m.group(3))
+        i = m.end()
+        if i < len(text) and text[i] == ".":
+            i += 1
             continue
-        # A basic string ("name") or a literal string ('name'): TOML has both.
-        m = re.match(r"""^name\s*=\s*(?:"([^"]+)"|'([^']+)')""", line)
-        if m and table == "package":
-            return m.group(1) or m.group(2)
+        return parts, i
+
+
+def toml_basic(raw: str, multiline: bool = False) -> str:
+    """The value of the inside of a TOML basic string: its escapes decoded. An escape of a code point that is no
+    Unicode scalar value (a surrogate, or above U+10FFFF) stays as written."""
+    def one(m: "re.Match[str]") -> str:
+        if m.group(1):
+            return _TOML_SIMPLE[m.group(1)]
+        code = int(m.group(2) or m.group(3) or m.group(4), 16)
+        return chr(code) if code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else m.group(0)
+    pattern = _TOML_ESCAPE
+    if multiline:
+        # One pass, so the backslash of an escaped backslash (`\\` at a line end) does not join the lines.
+        pattern = re.compile(_TOML_LINE_END.pattern + "|" + _TOML_ESCAPE.pattern)
+        return pattern.sub(lambda m: "" if m.group(0).startswith("\\") and m.lastindex is None else one(m), raw)
+    return pattern.sub(one, raw)
+
+
+def toml_string(text: str, i: int) -> Optional[str]:
+    """The value of the string at `text[i:]`, or None."""
+    m = _TOML_STRING.match(text, i)
+    if not m:
+        return None
+    return toml_basic(m.group(1)) if m.group(1) is not None else m.group(2)
+
+
+def toml_value_end(text: str, i: int) -> int:
+    """The index after the value at `text[i:]`: a string, an array or an inline table (to its closing bracket, over
+    lines), or a bare value (a number, a boolean, a date) to the next `,`, `]`, `}` or line end."""
+    n = len(text)
+    while i < n and text[i] in " \t":
+        i += 1
+    if i < n and text[i] in "\"'":
+        m = _TOML_STRING.match(text, i)
+        return m.end() if m else n
+    if i < n and text[i] in "[{":
+        depth = 0
+        while i < n:
+            c = text[i]
+            if c in "\"'":
+                m = _TOML_STRING.match(text, i)
+                i = m.end() if m else n
+                continue
+            if c in "[{":
+                depth += 1
+            elif c in "]}":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+            i += 1
+        return n
+    while i < n and text[i] not in ",]}\n":
+        i += 1
+    return i
+
+
+def toml_inline_name(text: str, i: int) -> Optional[str]:
+    """The `name` of the inline table at `text[i:]` (`{ version = "1", name = "x" }`), or None."""
+    i = text.index("{", i) + 1
+    while True:
+        while i < len(text) and text[i] in " \t\r\n,":
+            i += 1
+        if i >= len(text) or text[i] == "}":
+            return None
+        parts, end = toml_key(text, i)
+        if parts is None or not text.startswith("=", end):
+            return None
+        if parts == ["name"]:
+            return toml_string(text, end + 1)
+        i = toml_value_end(text, end + 1)
+
+
+def package_name(manifest: str) -> Optional[str]:
+    """The `name` of the `package` table of a Cargo.toml, or None (a workspace root with no package). The table can
+    be a header (`[package]`), a dotted key (`package.name = ...`) or an inline table (`package = { name = ... }`),
+    and each key can be quoted. Each value is read to its end, so a line of a multi-line array is no header."""
+    text = toml_without_comments(manifest)
+    table: List[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            break
+        if text[i] == "[":
+            array = text.startswith("[[", i)
+            parts, _ = toml_key(text, i + (2 if array else 1))
+            table = ["[[]]"] if array else (parts or [])
+            i = text.find("\n", i)
+            i = n if i < 0 else i
+            continue
+        parts, end = toml_key(text, i)
+        if parts is None or not text.startswith("=", end):
+            i = text.find("\n", i)
+            i = n if i < 0 else i
+            continue
+        key = table + parts
+        if key == ["package", "name"]:
+            return toml_string(text, end + 1)
+        if key == ["package"] and text[end + 1:].lstrip(" \t").startswith("{"):
+            return toml_inline_name(text, end + 1)
+        i = toml_value_end(text, end + 1)
     return None
+
+
+def no_crate(tree: Path, file: str) -> Optional[str]:
+    """Why no repro can run for a function of `file` in `tree`: no crate holds it. None when one does."""
+    return None if crate_of(tree, file) is not None else f"no crate (Cargo.toml with [package]) holds {file}"
 
 
 def crate_of(tree: Path, file: str) -> Optional[Tuple[str, Path]]:
@@ -744,8 +902,7 @@ def run_repro(tree: Path, snippet: Path, file: Optional[str], home: Path, timeou
         return {"ok": False, "error": "no run", "message": "a Rust repro needs the file of its function", "before_run": True}
     found = crate_of(tree, file)
     if found is None:
-        return {"ok": False, "error": "no run", "message": f"no crate (Cargo.toml with [package]) holds {file}",
-                "before_run": True}
+        return {"ok": False, "error": "no run", "message": no_crate(tree, file), "before_run": True}
     crate, crate_dir = found
     source_file = tree / file
     try:
