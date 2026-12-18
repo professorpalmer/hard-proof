@@ -250,6 +250,14 @@ class Round2Test(unittest.TestCase):
         self.assertEqual([f["function"] for f in rust.functions_of(src)],
                          ["<extern fn() as Tr>::m", '<extern "C" fn() as Tr>::m'])
 
+    def test_a_qualified_path_after_mut_and_a_higher_ranked_bound(self):
+        src = ("trait Tr { fn m(); }\nimpl Tr for &mut <A as Tr>::X { fn m() {} }\nimpl Tr for *const <B as Tr>::X { fn m() {} }\n"
+               "impl dyn for<'a> Fn(&'a u8) { fn k() {} }\nimpl Tr for <A as Q>::X { fn m() {} }\n"
+               "impl<T> Tr for dyn for<'a> Fn(&'a T) { fn m() {} }\n")
+        self.assertEqual([f["function"] for f in rust.functions_of(src)],
+                         ["<<A as Tr>::X as Tr>::m", "<<B as Tr>::X as Tr>::m", "Fn(u8)::k", "<<A as Q>::X as Tr>::m",
+                          "<Fn(T) as Tr>::m"])
+
     def test_the_bars_of_a_closure_are_no_operator(self):
         text = "fn f(a: bool) -> i32 {\n    let c = || 1;\n    let d = move || 2;\n    if a || a { 0 } else { c() }\n}\n"
         descs = [m["desc"] for m in rust.mutant_files(text, "f", 20, 1)[0]]

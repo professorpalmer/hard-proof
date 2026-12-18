@@ -240,13 +240,14 @@ def _type_name(head: List[Token]) -> str:
     # token of a length is a part of the name, as it is written, so two lengths give two names.
     length = 0
     # The angle depth of a qualified path (`<A as Tr>::X`): a `<` that follows no name and no `::` (a turbofish,
-    # `Foo::<A>`) opens one. Its tokens name the type, so they are kept as they are written.
+    # `Foo::<A>`) opens one, also after `mut` and `const` (`&mut <A as Tr>::X`). Its tokens name the type, so they are kept as they are written.
     qualified = 0
     prev: Optional[Token] = None
     for t in head:
         last, prev = prev, t
         if qualified or (depth == 0 and not length and _is(t, "punct", "<")
-                         and not (last and (last[0] == "id" or _is(last, "punct", ">") or _is(last, "punct", "::")))):
+                         and not (last and ((last[0] == "id" and last[1] not in ("mut", "const"))
+                                            or _is(last, "punct", ">") or _is(last, "punct", "::")))):
             qualified += 1 if _is(t, "punct", "<") else -1 if _is(t, "punct", ">") else 0
             parts.append(_as_written(t, last))
         elif length and depth == 0:
@@ -316,7 +317,9 @@ def _impl_name(toks: List[Token], i: int, brace: int) -> str:
             depth += 1
         elif _is(t, "punct", ">"):
             depth -= 1
-        elif depth == 0 and _is(t, "id", "for") and k > 0:
+        elif depth == 0 and _is(t, "id", "for") and k > 0 and not (
+                k + 2 < len(head) and _is(head[k + 1], "punct", "<") and head[k + 2][0] == "lifetime"):
+            # A `for<'a>` is a higher-ranked bound (`impl dyn for<'a> Fn(&'a u8)`), not the `for` of a trait impl.
             trait = [x for x in head[:k] if not _is(x, "punct", "!")]
             return f"<{_type_name(head[k + 1:])} as {_type_name(trait)}>"
     return _type_name(head)
