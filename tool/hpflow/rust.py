@@ -530,8 +530,9 @@ REPRO_TEST = "hpf_repro"
 
 
 def toml_without_comments(text: str) -> str:
-    """`text` (TOML) with its comments removed and each multi-line string replaced by `""`, so that each line holds
-    at most one statement. Single-line strings stay as written: a `#` in them is no comment."""
+    """`text` (TOML) with its comments removed and each multi-line string written as one basic string with the same
+    value, so that each line holds at most one statement. Single-line strings stay as written: a `#` in them is no
+    comment."""
     out: List[str] = []
     i, n = 0, len(text)
     while i < n:
@@ -542,11 +543,15 @@ def toml_without_comments(text: str) -> str:
             while j < n and not text.startswith(quote, j):
                 j += 2 if quote == '"""' and text[j] == "\\" else 1
             # A closing quote can have one or two quotes of the string before it (`""""`).
-            j += 3
-            while j < n and text[j] == quote[0]:
-                j += 1
-            out.append('""')
-            i = j
+            close = j
+            while close + 3 < n and text[close + 3] == quote[0]:
+                close += 1
+            body = text[i + 3:close]
+            # A newline right after the opening quotes is not part of the value.
+            body = body[2:] if body.startswith("\r\n") else body[1:] if body.startswith("\n") else body
+            value = toml_basic(body, multiline=True) if quote == '"""' else body
+            out.append(json.dumps(value, ensure_ascii=False))
+            i = close + 3
         elif c in "\"'":
             j = i + 1
             while j < n and text[j] != c and text[j] != "\n":
@@ -562,9 +567,11 @@ def toml_without_comments(text: str) -> str:
     return "".join(out)
 
 
-_TOML_KEY_PART = re.compile(r"""[ \t]*(?:([A-Za-z0-9_-]+)|"((?:[^"\\]|\\.)*)"|'([^']*)')[ \t]*""")
-_TOML_STRING = re.compile(r"""[ \t]*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')""")
+_TOML_KEY_PART = re.compile(r"""[ \t]*(?:([A-Za-z0-9_-]+)|"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)')[ \t]*""")
+_TOML_STRING = re.compile(r"""[ \t]*(?:"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)')""")
 _TOML_ESCAPE = re.compile(r"\\(?:([btnfre\"\\])|x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}))")
+# A backslash at the end of a line of a multi-line basic string removes the line end and the blanks after it.
+_TOML_LINE_END = re.compile(r"\\[ \t]*\r?\n[ \t\r\n]*")
 _TOML_SIMPLE = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", "e": "\x1b", '"': '"', "\\": "\\"}
 
 
@@ -588,14 +595,20 @@ def toml_key(text: str, i: int) -> Tuple[Optional[List[str]], int]:
         return parts, i
 
 
-def toml_basic(raw: str) -> str:
-    """The value of the inside of a TOML basic string: its escapes decoded."""
+def toml_basic(raw: str, multiline: bool = False) -> str:
+    """The value of the inside of a TOML basic string: its escapes decoded. An escape of a code point that is no
+    Unicode scalar value (a surrogate, or above U+10FFFF) stays as written."""
     def one(m: "re.Match[str]") -> str:
         if m.group(1):
             return _TOML_SIMPLE[m.group(1)]
         code = int(m.group(2) or m.group(3) or m.group(4), 16)
-        return chr(code) if code <= 0x10FFFF else m.group(0)
-    return _TOML_ESCAPE.sub(one, raw)
+        return chr(code) if code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else m.group(0)
+    pattern = _TOML_ESCAPE
+    if multiline:
+        # One pass, so the backslash of an escaped backslash (`\\` at a line end) does not join the lines.
+        pattern = re.compile(_TOML_LINE_END.pattern + "|" + _TOML_ESCAPE.pattern)
+        return pattern.sub(lambda m: "" if m.group(0).startswith("\\") and m.lastindex is None else one(m), raw)
+    return pattern.sub(one, raw)
 
 
 def toml_string(text: str, i: int) -> Optional[str]:
@@ -640,7 +653,7 @@ def toml_inline_name(text: str, i: int) -> Optional[str]:
     """The `name` of the inline table at `text[i:]` (`{ version = "1", name = "x" }`), or None."""
     i = text.index("{", i) + 1
     while True:
-        while i < len(text) and text[i] in " \t\n,":
+        while i < len(text) and text[i] in " \t\r\n,":
             i += 1
         if i >= len(text) or text[i] == "}":
             return None

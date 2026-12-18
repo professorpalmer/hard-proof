@@ -139,6 +139,10 @@ class PackageNameTest(unittest.TestCase):
             'package = { publish = false, version.workspace = true, name = "demo" }\n': "demo",
             '[package]\nkeywords = [\n  "a",\n]\nmatrix = [\n["x"],\n]\nname = "real"\n': "real",
             '[package]\nname = "a\\U0001F600\\tb"\n': "a\U0001F600\tb",
+            '[package]\nname = """demo"""\n': "demo",
+            "[package]\nname = '''\ndemo'''\n": "demo",
+            '[package]\nname = """\\\n   demo"""\n': "demo",
+            'package = {\r\n name = "crlf" }\r\n': "crlf",
         }
         for text, name in cases.items():
             self.assertEqual(rust.package_name(text), name, text)
@@ -153,12 +157,13 @@ class PackageNameTest(unittest.TestCase):
                   'version = "1" # name = "c"', 'x = "#"', 'package.name = "dotted"',
                   'package = { publish = false, name = "inl", v = ["a", {b = 1}] }', 'other.name = "o"',
                   'arr = [\n  ["x"],\n  "[package]",\n]', 'flag = true', 'd = 1979-05-27', 'm = [ 1, [2, 3], ]']
-        keys, values = ["name", '"name"', "'name'"], ['"n1"', "'n2'", '"a\\"b"']
+        keys = ["name", '"name"', "'name'"]
+        values = ['"n1"', "'n2'", '"a\\"b"', '"""ml"""', '"""\nml2"""', "'''\nlit\n'''", '"""a\\\n   b"""']
         checked = 0
         for _ in range(3000):
             lines = [rng.choice(keys) + " = " + rng.choice(values) if rng.random() < 0.35 else rng.choice(pieces)
                      for _ in range(rng.randint(1, 6))]
-            text = "\n".join(lines) + "\n"
+            text = ("\n" if rng.random() < 0.7 else "\r\n").join(lines) + "\n"
             try:
                 table = tomllib.loads(text).get("package")
             except tomllib.TOMLDecodeError:
