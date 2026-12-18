@@ -136,6 +136,9 @@ class PackageNameTest(unittest.TestCase):
             '[[bin]]\nname = "b"\n[package]\nname = "p"\n': "p",
             '[package.metadata]\nname = "x"\n': None,
             '[workspace]\nmembers = ["a"]\n': None,
+            'package = { publish = false, version.workspace = true, name = "demo" }\n': "demo",
+            '[package]\nkeywords = [\n  "a",\n]\nmatrix = [\n["x"],\n]\nname = "real"\n': "real",
+            '[package]\nname = "a\\U0001F600\\tb"\n': "a\U0001F600\tb",
         }
         for text, name in cases.items():
             self.assertEqual(rust.package_name(text), name, text)
@@ -148,7 +151,8 @@ class PackageNameTest(unittest.TestCase):
         pieces = ['[package]', '[dependencies]', '[[bin]]', '[package.metadata]', '[workspace]', '["package"]',
                   'description = """\nname = "fake"\n"""', "notes = '''\n[package]\nname = 'fake2'\n'''",
                   'version = "1" # name = "c"', 'x = "#"', 'package.name = "dotted"',
-                  'package = { name = "inl", v = "1" }', 'other.name = "o"']
+                  'package = { publish = false, name = "inl", v = ["a", {b = 1}] }', 'other.name = "o"',
+                  'arr = [\n  ["x"],\n  "[package]",\n]', 'flag = true', 'd = 1979-05-27', 'm = [ 1, [2, 3], ]']
         keys, values = ["name", '"name"', "'name'"], ['"n1"', "'n2'", '"a\\"b"']
         checked = 0
         for _ in range(3000):
