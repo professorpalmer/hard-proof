@@ -297,10 +297,15 @@ def _type_name(head: List[Token]) -> str:
 def _impl_name(toks: List[Token], i: int, brace: int) -> str:
     """The prefix of the methods of the impl whose `impl` token is `i` and whose body starts at `brace`."""
     j = i + 1
+    # A `<` or `>` in braces (`Tr<{ N > 1 }>`) is a part of a const expression, not a bracket.
     if j < brace and _is(toks[j], "punct", "<"):
-        depth = 0
+        depth = braces = 0
         while j < brace:
-            if _is(toks[j], "punct", "<"):
+            if toks[j][0] == "punct" and toks[j][1] in ("{", "}"):
+                braces += 1 if toks[j][1] == "{" else -1
+            elif braces:
+                pass
+            elif _is(toks[j], "punct", "<"):
                 depth += 1
             elif _is(toks[j], "punct", ">"):
                 depth -= 1
@@ -311,9 +316,13 @@ def _impl_name(toks: List[Token], i: int, brace: int) -> str:
     head = toks[j:brace]
     where = next((k for k, t in enumerate(head) if _is(t, "id", "where")), len(head))
     head = head[:where]
-    depth = 0
+    depth = braces = 0
     for k, t in enumerate(head):
-        if _is(t, "punct", "<"):
+        if t[0] == "punct" and t[1] in ("{", "}"):
+            braces += 1 if t[1] == "{" else -1
+        elif braces:
+            pass
+        elif _is(t, "punct", "<"):
             depth += 1
         elif _is(t, "punct", ">"):
             depth -= 1

@@ -258,6 +258,11 @@ class Round2Test(unittest.TestCase):
                          ["<<A as Tr>::X as Tr>::m", "<<B as Tr>::X as Tr>::m", "Fn(u8)::k", "<<A as Q>::X as Tr>::m",
                           "<Fn(T) as Tr>::m"])
 
+    def test_a_braced_greater_than_in_the_impl_generics(self):
+        src = ("struct X<T>(T);\nimpl<T: Tr<{ N > 1 }>> X<T> { fn f() {} }\n"
+               "trait Q { fn g(); }\nimpl<T> Q for Y<{ N > 1 }, T> { fn g() {} }\n")
+        self.assertEqual([f["function"] for f in rust.functions_of(src)], ["X::f", "<Y as Q>::g"])
+
     def test_the_bars_of_a_closure_are_no_operator(self):
         text = "fn f(a: bool) -> i32 {\n    let c = || 1;\n    let d = move || 2;\n    if a || a { 0 } else { c() }\n}\n"
         descs = [m["desc"] for m in rust.mutant_files(text, "f", 20, 1)[0]]
