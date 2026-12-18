@@ -226,13 +226,17 @@ def _type_name(head: List[Token]) -> str:
     """The name of a type or trait in an impl header: its path, with no generic arguments, references, lifetimes
     or `dyn`."""
     parts: List[str] = []
-    depth = 0
+    depth = braces = 0
     for t in head:
-        if t[0] == "punct" and t[1] == "{":
-            # A const argument in braces (`B<{ A > B }>`): its `<` and `>` are no brackets.
-            depth += 1000
-        elif t[0] == "punct" and t[1] == "}":
-            depth -= 1000
+        if t[0] == "punct" and t[1] in ("{", "}"):
+            # A const expression in braces (`B<{ A > B }>`, `[u8; {N}]`): its `<` and `>` are no brackets, and
+            # outside the generic arguments its tokens are a part of the name, as they are written.
+            braces += 1 if t[1] == "{" else -1
+            if depth == 0:
+                parts.append(t[1])
+        elif braces:
+            if depth == 0:
+                parts.append(t[1])
         elif _is(t, "punct", "<"):
             depth += 1
         elif _is(t, "punct", ">"):
@@ -252,7 +256,7 @@ def _type_name(head: List[Token]) -> str:
             parts.append("::")
         elif depth == 0 and t[0] == "punct" and t[1] in ("(", ")", "[", "]", ",", ";"):
             parts.append(t[1])
-    name = "".join(p if p in ("::", "(", ")", "[", "]", ",", ";") else p for p in parts)
+    name = "".join(parts)
     return re.sub(r"::(?=::)", "", name).strip(":").strip(" +") or "impl"
 
 

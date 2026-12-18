@@ -215,6 +215,10 @@ class Round2Test(unittest.TestCase):
                "trait Foo { fn m(&self); }\nimpl Foo for Bar<{ A > B }> { fn m(&self) {} }\n")
         self.assertEqual([f["function"] for f in rust.functions_of(src)], ["Bar::m", "<Bar as Foo>::m"])
 
+    def test_a_braced_array_length_stays_in_the_type_name(self):
+        src = "trait Tr { fn g(); }\nimpl Tr for [u8; {N}] { fn g() {} }\nimpl Tr for [u8; {M}] { fn g() {} }\n"
+        self.assertEqual([f["function"] for f in rust.functions_of(src)], ["<[u8;{N}] as Tr>::g", "<[u8;{M}] as Tr>::g"])
+
     def test_the_bars_of_a_closure_are_no_operator(self):
         text = "fn f(a: bool) -> i32 {\n    let c = || 1;\n    let d = move || 2;\n    if a || a { 0 } else { c() }\n}\n"
         descs = [m["desc"] for m in rust.mutant_files(text, "f", 20, 1)[0]]
