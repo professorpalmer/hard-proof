@@ -175,6 +175,11 @@ def mutant_files(text: str, name: str, fn_name: str, limit: int, seed: int, nth:
 
 # ---------------------------------------------------------------- packages and node_modules
 
+def no_package(tree: Path, file: str) -> Optional[str]:
+    """Why no repro can run for a function of `file` in `tree`: no package.json holds it. None when one does."""
+    return None if package_dir(tree, file) is not None else f"no package.json holds {file}"
+
+
 def package_dir(tree: Path, file: str) -> Optional[Path]:
     """The nearest folder of `file` in `tree` with a package.json, or None."""
     root = tree.resolve()
@@ -377,7 +382,7 @@ def run_repro(tree: Path, snippet: Path, file: Optional[str], home: Path, timeou
     root = tree.resolve()
     pkg = package_dir(root, file)
     if pkg is None:
-        return {"ok": False, "error": "no run", "message": f"no package.json holds {file}", "before_run": True}
+        return {"ok": False, "error": "no run", "message": no_package(root, file), "before_run": True}
     source_file = root / file
     try:
         original = source_file.read_bytes()

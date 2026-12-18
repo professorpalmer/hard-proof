@@ -545,6 +545,11 @@ def package_name(manifest: str) -> Optional[str]:
     return None
 
 
+def no_crate(tree: Path, file: str) -> Optional[str]:
+    """Why no repro can run for a function of `file` in `tree`: no crate holds it. None when one does."""
+    return None if crate_of(tree, file) is not None else f"no crate (Cargo.toml with [package]) holds {file}"
+
+
 def crate_of(tree: Path, file: str) -> Optional[Tuple[str, Path]]:
     """The package name and folder of the crate that holds `file` (a path below `tree`): the nearest folder above it
     with a Cargo.toml that has a `[package]`. None when there is no such folder in the tree."""
@@ -744,8 +749,7 @@ def run_repro(tree: Path, snippet: Path, file: Optional[str], home: Path, timeou
         return {"ok": False, "error": "no run", "message": "a Rust repro needs the file of its function", "before_run": True}
     found = crate_of(tree, file)
     if found is None:
-        return {"ok": False, "error": "no run", "message": f"no crate (Cargo.toml with [package]) holds {file}",
-                "before_run": True}
+        return {"ok": False, "error": "no run", "message": no_crate(tree, file), "before_run": True}
     crate, crate_dir = found
     source_file = tree / file
     try:
