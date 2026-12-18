@@ -151,7 +151,7 @@ class ImportTest(ImportCase):
         self.assertEqual(reasons[0], "no function nope in the file")
         self.assertEqual(reasons[1], "line 4 is in no function")
         self.assertIn("not in the snapshot", reasons[2])
-        self.assertEqual(reasons[3], "not a file in a language that hpflow reads (Python, Rust)")
+        self.assertEqual(reasons[3], "not a file in a language that hpflow reads (Python, Rust, TypeScript, JavaScript)")
         self.assertEqual(reasons[4], "a test file")
         self.assertEqual(reasons[5], "the path is not inside the repository")
         self.assertEqual(reasons[6], "2 functions have the name f: give the line")

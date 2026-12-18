@@ -72,6 +72,7 @@ class UnreadLanguageTest(unittest.TestCase):
         return commands.cmd_gate(self.ctx(), None, 60, allow_partial)
 
     def test_a_range_that_changes_only_typescript_and_go_fails_the_gate(self):
+        # The repository has no `typescript` package, so hpflow cannot read the TypeScript file on this machine.
         self.write("web/app.ts", "export function g(x: number): number {\n  return x + 1;\n}\n")
         self.write("svc/main.go", "package main\n\nfunc h(x int) int {\n\treturn x + 1\n}\n")
         self.commit("change")
@@ -150,9 +151,11 @@ class UnreadLanguageTest(unittest.TestCase):
 
 class LanguageTableTest(unittest.TestCase):
     def test_source_extensions(self):
-        for path in ("a.ts", "a.tsx", "a.js", "a.go", "src/A.java", "x.c", "x.hpp", "run.sh"):
+        for path in ("a.go", "src/A.java", "x.c", "x.hpp", "run.sh", "App.vue"):
             self.assertIsNotNone(lang.unread_language(path), path)
-        for path in ("a.py", "a.rs", "a.md", "a.json", "a.png", "Cargo.lock", "package-lock.json", "a.toml", "a.yaml",
+        for path in ("a.ts", "a.tsx", "a.mts", "a.js", "a.jsx", "a.mjs", "a.cjs"):
+            self.assertEqual(lang.language_of(path), "typescript", path)
+        for path in ("a.py", "a.rs", "a.ts", "a.js", "a.md", "a.json", "a.png", "Cargo.lock", "package-lock.json", "a.toml", "a.yaml",
                      "a.d.ts", "a.svg", "a.txt", "a.css"):
             self.assertIsNone(lang.unread_language(path), path)
 
@@ -182,7 +185,8 @@ class OtherAuditFindingsTest(unittest.TestCase):
         self.assertEqual(lang.language_of("src/App.PY"), "python")
         self.assertEqual(lang.language_of("src/lib.RS"), "rust")
         self.assertIsNone(lang.unread_language("src/lib.RS"))
-        self.assertEqual(lang.unread_language("a.TS"), "TypeScript")
+        self.assertEqual(lang.language_of("a.TS"), "typescript")
+        self.assertIsNone(lang.unread_language("a.TS"))
 
     def test_a_later_verifier_that_left_a_claim_out_makes_it_mixed(self):
         from hpflow.common import write_json

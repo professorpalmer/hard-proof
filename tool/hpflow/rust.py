@@ -160,6 +160,8 @@ def lex(source: str) -> List[Token]:
 
 
 CLOSE = {"{": "}", "(": ")", "[": "]"}
+# Keywords that a closure can follow (`move || x`, `return || x`): a `||` after one is no operator.
+CLOSURE_LEAD = {"move", "return", "in", "else", "if", "match", "while", "let", "mut", "async", "break", "yield"}
 
 
 def _match(toks: List[Token], i: int) -> int:
@@ -220,13 +222,53 @@ def _test_attr(attr: str) -> bool:
     return bool(m) and _needs_test(m.group(1))
 
 
+def _as_written(t: Token, last: Optional[Token]) -> str:
+    """The text of the token `t` in a part of a type name that is kept as written, after the token `last`. The
+    tokens join with no space, so two words (`dyn Tr`, `A as Tr`, `&'a T`) get one space between them, and so does
+    the keyword `as` after a type (`<Vec<T> as Tr>`)."""
+    words = ("id", "lit", "lifetime")
+    space = last is not None and ((last[0] in words and t[0] in words) or (t[0] == "id" and t[1] == "as"))
+    return (" " if space else "") + t[1]
+
+
 def _type_name(head: List[Token]) -> str:
     """The name of a type or trait in an impl header: its path, with no generic arguments, references, lifetimes
     or `dyn`."""
     parts: List[str] = []
-    depth = 0
+    depth = braces = 0
+    # The bracket depth of the length of an array type (`[u8; N - 1]`), from its `;`: 0 outside a length. Each
+    # token of a length is a part of the name, as it is written, so two lengths give two names.
+    length = 0
+    # The angle depth of a qualified path (`<A as Tr>::X`): a `<` that follows no name and no `::` (a turbofish,
+    # `Foo::<A>`) opens one, also after `mut` and `const` (`&mut <A as Tr>::X`). Its tokens name the type, so they are kept as they are written.
+    qualified = 0
+    prev: Optional[Token] = None
     for t in head:
-        if _is(t, "punct", "<"):
+        last, prev = prev, t
+        if qualified or (depth == 0 and not length and _is(t, "punct", "<")
+                         and not (last and ((last[0] == "id" and last[1] not in ("mut", "const"))
+                                            or _is(last, "punct", ">") or _is(last, "punct", "::")))):
+            qualified += 1 if _is(t, "punct", "<") else -1 if _is(t, "punct", ">") else 0
+            parts.append(_as_written(t, last))
+        elif length and depth == 0:
+            if t[0] == "punct" and t[1] == "[":
+                length += 1
+            elif t[0] == "punct" and t[1] == "]":
+                length -= 1
+            parts.append(_as_written(t, last))
+        elif depth == 0 and _is(t, "punct", ";") and parts.count("[") > parts.count("]"):
+            parts.append(";")
+            length = 1
+        elif t[0] == "punct" and t[1] in ("{", "}"):
+            # A const expression in braces (`B<{ A > B }>`, `[u8; {N}]`): its `<` and `>` are no brackets, and
+            # outside the generic arguments its tokens are a part of the name, as they are written.
+            braces += 1 if t[1] == "{" else -1
+            if depth == 0:
+                parts.append(t[1])
+        elif braces:
+            if depth == 0:
+                parts.append(t[1])
+        elif _is(t, "punct", "<"):
             depth += 1
         elif _is(t, "punct", ">"):
             depth -= 1
@@ -245,17 +287,25 @@ def _type_name(head: List[Token]) -> str:
             parts.append("::")
         elif depth == 0 and t[0] == "punct" and t[1] in ("(", ")", "[", "]", ",", ";"):
             parts.append(t[1])
-    name = "".join(p if p in ("::", "(", ")", "[", "]", ",", ";") else p for p in parts)
+    # Two words of the name (`extern fn`, `extern "C" fn`) get one space between them.
+    name = ""
+    for part in parts:
+        name += (" " if re.search(r"[\w\"']$", name) and re.match(r"[\w\"]", part) else "") + part
     return re.sub(r"::(?=::)", "", name).strip(":").strip(" +") or "impl"
 
 
 def _impl_name(toks: List[Token], i: int, brace: int) -> str:
     """The prefix of the methods of the impl whose `impl` token is `i` and whose body starts at `brace`."""
     j = i + 1
+    # A `<` or `>` in braces (`Tr<{ N > 1 }>`) is a part of a const expression, not a bracket.
     if j < brace and _is(toks[j], "punct", "<"):
-        depth = 0
+        depth = braces = 0
         while j < brace:
-            if _is(toks[j], "punct", "<"):
+            if toks[j][0] == "punct" and toks[j][1] in ("{", "}"):
+                braces += 1 if toks[j][1] == "{" else -1
+            elif braces:
+                pass
+            elif _is(toks[j], "punct", "<"):
                 depth += 1
             elif _is(toks[j], "punct", ">"):
                 depth -= 1
@@ -266,13 +316,19 @@ def _impl_name(toks: List[Token], i: int, brace: int) -> str:
     head = toks[j:brace]
     where = next((k for k, t in enumerate(head) if _is(t, "id", "where")), len(head))
     head = head[:where]
-    depth = 0
+    depth = braces = 0
     for k, t in enumerate(head):
-        if _is(t, "punct", "<"):
+        if t[0] == "punct" and t[1] in ("{", "}"):
+            braces += 1 if t[1] == "{" else -1
+        elif braces:
+            pass
+        elif _is(t, "punct", "<"):
             depth += 1
         elif _is(t, "punct", ">"):
             depth -= 1
-        elif depth == 0 and _is(t, "id", "for") and k > 0:
+        elif depth == 0 and _is(t, "id", "for") and k > 0 and not (
+                k + 2 < len(head) and _is(head[k + 1], "punct", "<") and head[k + 2][0] == "lifetime"):
+            # A `for<'a>` is a higher-ranked bound (`impl dyn for<'a> Fn(&'a u8)`), not the `for` of a trait impl.
             trait = [x for x in head[:k] if not _is(x, "punct", "!")]
             return f"<{_type_name(head[k + 1:])} as {_type_name(trait)}>"
     return _type_name(head)
@@ -311,8 +367,8 @@ def _items(toks: List[Token], lo: int, hi: int, prefix: str, test: bool, out: Li
             j = i + 2
             while j < hi and not (toks[j][0] == "punct" and toks[j][1] in CLOSE):
                 j += 1
-            if j < hi:
-                i = _match(toks, j) + 1
+            # With no bracket after the name the rest of the range is the broken macro: stop, do not loop on it.
+            i = _match(toks, j) + 1 if j < hi else hi
             first, attrs_test = None, False
             continue
         if t[0] == "id" and t[1] in ("fn", "mod", "impl", "trait"):
@@ -434,9 +490,16 @@ def mutant_files(source: str, name: str, limit: int, seed: int, nth: int = 1) ->
     if fn is None:
         raise ValueError(f"no function {name}" + (f" (definition {nth})" if nth != 1 else ""))
     sites: List[Tuple[int, int, str, str]] = []
-    for t in _body_tokens(source, fn):
+    body = list(_body_tokens(source, fn))
+    for i, t in enumerate(body):
         kind, text, line, a, b = t
-        if kind == "punct" and text in SWAPS and source[a - 1:a] == " " and source[b:b + 1] in (" ", "\n"):
+        # A binary operator follows an operand. The `||` of a closure with no parameters follows `(`, `,`, `=`, ...
+        prev = body[i - 1] if i > 0 else None
+        after_operand = prev is not None and (
+            (prev[0] in ("id", "lit") and prev[1] not in CLOSURE_LEAD) or prev[1] in (")", "]", "}", "?"))
+        if text == "||" and not after_operand:
+            continue
+        if kind == "punct" and text in SWAPS and source[a - 1:a] == " " and source[b:b + 1] in (" ", "\n", "\r"):
             sites += [(a, b, text, new) for new in SWAPS[text]]
         elif kind == "id" and text in WORDS:
             sites.append((a, b, text, WORDS[text]))

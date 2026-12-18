@@ -17,9 +17,9 @@ import sys
 from pathlib import Path
 from typing import Any, Collection, Dict, List, Optional, Sequence
 
-from . import mutation, slot
+from . import lang, mutation, slot
 from .common import (UsageError, decode_source, target_nth, disk_spelling, git, git_status, project_python, repro_state, run_group,
-                     run_repro, shell_quote)
+                     run_repro)
 from .ledger import LEDGER
 
 MAX_RELATED_BYTES = 400_000
@@ -164,6 +164,10 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
     # searched as a whole. Not the root: it holds each other folder of the repository (a venv also).
     # Only an import counts there: a test of the same name in another subpackage tests the module of that package.
     top = Path(file).parts[:1] if len(Path(file).parts) > 1 else ()
+    # A helper of the tests folder (`tests/helpers.py`) is no module of a top package: the tests import it by its
+    # own name (pytest puts the folder on sys.path), and a test there named for it tests it.
+    if top and tree / top[0] == dirs[0][0]:
+        top = ()
     dirs += [(tree / top[0], True)] if top else []
     by_import = {tree / top[0]} if top else set()
     # The root `tests` folder when `tests_dir` is another one (`pkg/tests`): a test there can import the module. Only
@@ -208,47 +212,66 @@ def related_tests(spec: Dict[str, Any], tree: Path, file: str, test_file: Path) 
             # A link whose target is missing is no test file.
             if t == test_file or t in seen or not t.is_file():
                 continue
-            seen.add(t)
             # As Python decodes it: a PEP 263 line can name another encoding.
             text = decode_source(t.read_bytes())
             strict = exact if (tests_dir, deep) in [(d, True) for d in by_import] else ()
             if stem and ((by_name and part in f"_{test_name(t.stem)}_")
                          or imports_module(text, stem, t.relative_to(tree).parent.parts, module, stdlib, strict)):
                 found.append(t)
+                # Only a found file is done: a folder with stricter rules does not hide it from a later folder.
+                seen.add(t)
     return found
 
 
-def is_rust(spec: Dict[str, Any]) -> bool:
-    return spec.get("language") == "rust"
+def language(spec: Dict[str, Any]) -> lang.Language:
+    """The `Language` of the fixed file of a spec.json."""
+    return lang.named(spec.get("language"))
 
 
-def rust_command(spec: Dict[str, Any], file: str, test_file: Optional[str] = None) -> str:
-    """The shell command that builds the crate of `file` and runs its tests: with `test_file`, only the tests of that
-    regression test file (see `rust.test_filter`)."""
-    from . import rust
-    return spec["rust_test"] + " " + shell_quote(file) + (" " + shell_quote(rust.test_filter(test_file)) if test_file else "")
+def spec_repo(spec: Dict[str, Any]) -> Optional[Path]:
+    """The repository of the audit, whose installed tools serve the trees of the check (`Language.fix_spec`)."""
+    return Path(spec["repo"]) if spec.get("repo") else None
 
 
 def test_command(spec: Dict[str, Any], tests: List[str]) -> str:
-    if is_rust(spec):
-        # A Rust test file is a module of the crate of the fixed file: cargo runs it by its module path.
-        return rust_command(spec, spec["file"], tests[0] if tests else None)
-    return spec["test_cmd"].format(python=shell_quote(spec["python"]), tests=" ".join(shell_quote(t) for t in tests))
+    return language(spec).test_command(spec, spec["file"], tests)
 
 
 def is_source(spec: Dict[str, Any], f: str) -> bool:
     """True for a source file of the language of the fix that is not a test file."""
-    if is_rust(spec):
-        from .lang import is_test_path
-        return f.endswith(".rs") and not is_test_path(f)
-    return f.endswith(".py") and not is_test_name(f)
+    return language(spec).is_source(f)
+
+
+def python_suite_problems(spec: Dict[str, Any], tree: Path, files: List[str], test_file: Path,
+                          run_tests: Any) -> "tuple[List[str], List[str]]":
+    """Run the test files that test a changed Python module, by name or import: (problems, skipped test files).
+    Only a test by its name is left out: a module below a folder named `testing` or `test` can be a product module,
+    and a helper of a tests folder has tests that import it too."""
+    related: Dict[Path, List[str]] = {}
+    skipped: List[str] = []
+    for file in dict.fromkeys(files):
+        for t in related_tests(spec, tree, file, test_file):
+            if t.stat().st_size > MAX_RELATED_BYTES:
+                # A very large test file can run for a long time. The CI of the repository runs it.
+                skipped.append(t.relative_to(tree).as_posix())
+                continue
+            names = related.setdefault(t.parent, [])
+            if t.relative_to(tree).as_posix() not in names:
+                names.append(t.relative_to(tree).as_posix())
+    # Each related test file runs. The parts keep a command line below the limit of the Windows shell.
+    # Each folder has commands of its own: pytest stops when two folders hold test files of one name.
+    batches = [names[i:i + RELATED_PART] for names in related.values() for i in range(0, len(names), RELATED_PART)]
+    for batch in batches:
+        p = run_tests(spec, tree, batch, 1500)
+        # Exit code 5: no test ran, as for a helper file with a test name. That is no failure.
+        if p.returncode not in (0, 5):
+            return ["tests of the repository fail after the change:\n" + (p.stdout + p.stderr)[-2000:]], skipped
+    return [], skipped
 
 
 def run_tests(spec: Dict[str, Any], tree: Path, tests: List[str], timeout: int) -> subprocess.CompletedProcess:
-    if is_rust(spec):
-        # The build of the crate is a part of the run.
-        from . import rust
-        timeout = int(timeout + rust.BUILD_TIMEOUT)
+    # The build of the code (a cargo build for Rust) is a part of the run.
+    timeout = int(timeout + language(spec).build_timeout)
     code, out, err = run_group(test_command(spec, tests), tree, timeout, shell=True)
     if code is None:
         return subprocess.CompletedProcess(tests, 124, out, err + f"\nthe tests did not end in {timeout} seconds")
@@ -346,7 +369,8 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                 # The worktree runs in the slot. Other fix checks wait for the lock of the slot in turn.
                 with slot.held(out, tree, paths) as here:
                     drop_caches(here, snap)
-                    got = run_repro(here, repro, home, python, import_root=import_root, also=also, file=spec["file"])
+                    got = run_repro(here, repro, home, python, import_root=import_root, also=also, file=spec["file"],
+                                    repo=spec_repo(spec))
                 state = repro_state(got, r["result_now"], r.get("result_flags"))
                 again = None
                 # A raised error is checked too: an error of the environment also comes on the unchanged snapshot.
@@ -354,7 +378,8 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                     # As in the release gate: a result that changes from run to run is new on each run, so the
                     # snapshot must still give the stored result.
                     with slot.held(out) as here:
-                        again = run_repro(here, repro, home, python, import_root=import_root, file=spec["file"])
+                        again = run_repro(here, repro, home, python, import_root=import_root, file=spec["file"],
+                                          repo=spec_repo(spec))
             except (OSError, UsageError) as e:
                 problems.append(f"bug {b['id']}: the repro {r['file']} cannot run in the slot {out / slot.SLOT} "
                                 f"({type(e).__name__}: {str(e)[:200]})")
@@ -388,35 +413,13 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
         elif spec.get("mutation"):
             mutation_report = test_strength(spec, tree)
             problems += mutation_report.pop("problems")
-        related: Dict[Path, List[str]] = {}
         # The worker can change more source files than the one of the bug, so the tests of each changed module run.
         # A deleted or renamed module is in the list too (git status gives the old path): a test that still imports
         # it must run.
-        # Only a test by its name is left out: a module below a folder named `testing` or `test` can be a product
-        # module, and a helper of a tests folder has tests that import it too.
         changed = [f for f in changed_files(tree) or [] if is_source(spec, f)]
-        if is_rust(spec):
-            # Each test of each crate that a changed Rust file is in.
-            rust_crate_tests(spec, tree, [spec["file"], *changed], problems)
-        for file in ([] if is_rust(spec) else dict.fromkeys([spec["file"], *changed])):
-            for t in related_tests(spec, tree, file, test_file):
-                if t.stat().st_size > MAX_RELATED_BYTES:
-                    # A very large test file can run for a long time. The CI of the repository runs it.
-                    skipped.append(t.relative_to(tree).as_posix())
-                    continue
-                files = related.setdefault(t.parent, [])
-                if t.relative_to(tree).as_posix() not in files:
-                    files.append(t.relative_to(tree).as_posix())
-        skipped = list(dict.fromkeys(skipped))
-        # Each related test file runs. The parts keep a command line below the limit of the Windows shell.
-        # Each folder has commands of its own: pytest stops when two folders hold test files of one name.
-        batches = [files[i:i + RELATED_PART] for files in related.values() for i in range(0, len(files), RELATED_PART)]
-        for batch in batches:
-            p = run_tests(spec, tree, batch, 1500)
-            # Exit code 5: no test ran, as for a helper file with a test name. That is no failure.
-            if p.returncode not in (0, 5):
-                problems.append("tests of the repository fail after the change:\n" + (p.stdout + p.stderr)[-2000:])
-                break
+        more, skipped_now = language(spec).suite_problems(spec, tree, [spec["file"], *changed], test_file, run_tests)
+        problems += more
+        skipped = list(dict.fromkeys(skipped + skipped_now))
     result = {"verdict": "accept" if not problems else "reject", "problems": problems, "large_test_files_not_run": skipped}
     if mutation_report is not None:
         result["mutation"] = mutation_report
@@ -435,34 +438,8 @@ def old_sources(spec: Dict[str, Any], tree: Path) -> Dict[str, Optional[str]]:
         code, text = git(tree, "show", f"{base}:{f}")
         # `git` keeps each byte that is not UTF-8 as a surrogate escape, so this gives the bytes of the file back.
         old[f] = mutation.source_text(text.encode("utf-8", "surrogateescape")) if code == 0 else None
-    if is_rust(spec):
-        # The new test file is a module of the fixed file: the lines that declare it stay, else no test runs.
-        from . import rust
-        line = rust.module_line(spec["file"], spec["test_file"])
-        try:
-            fixed = (tree / spec["file"]).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            fixed = ""
-        if line.strip() in fixed and old.get(spec["file"]) is not None and line.strip() not in old[spec["file"]]:
-            old[spec["file"]] = old[spec["file"]].rstrip("\n") + "\n\n" + line
+    language(spec).keep_test_link(spec, tree, old)
     return old
-
-
-def rust_crate_tests(spec: Dict[str, Any], tree: Path, files: List[str], problems: List[str]) -> None:
-    """Run each test of each crate that holds a changed Rust file. A crate with no test is no failure."""
-    from . import rust
-    seen = set()
-    for f in dict.fromkeys(files):
-        # A deleted or renamed file counts too: the crate that held it is found from its folder.
-        found = rust.crate_of(tree, f)
-        key = (found[0], tuple(rust.target_args(found[1], f, tree))) if found else None
-        if key is None or key in seen:
-            continue
-        seen.add(key)
-        code, out, err = run_group(rust_command(spec, f), tree, int(1500 + rust.BUILD_TIMEOUT), shell=True)
-        if code not in (0, rust.NO_TESTS):
-            problems.append(f"tests of the crate {found[0]} fail after the change:\n" + (out + err)[-2000:])
-            return
 
 
 def test_strength(spec: Dict[str, Any], tree: Path) -> Dict[str, Any]:
@@ -475,11 +452,9 @@ def test_strength(spec: Dict[str, Any], tree: Path) -> Dict[str, Any]:
     timeout = float(cfg.get("timeout") or mutation.DEFAULT_TIMEOUT)
     command = test_command(spec, [spec["test_file"]])
     problems: List[str] = []
-    red = mutation.red_run(tree, command, old_sources(spec, tree), max(timeout, 120.0) + (rust_build() if is_rust(spec) else 0))
-    if is_rust(spec):
-        from . import rust
-        # No test ran: the filter found no test, which does not show the bug.
-        red["failed"] = red["exit_code"] not in (0, rust.NO_TESTS, None) or bool(red.get("timed_out"))
+    build = language(spec).build_timeout
+    red = mutation.red_run(tree, command, old_sources(spec, tree), max(timeout, 120.0) + build)
+    red["failed"] = language(spec).red_failed(red)
     if not red["failed"]:
         problems.append(f"the new test file {spec['test_file']} passes on the code before the fix, so it does not show "
                         "the bug. Write a test that fails on the old code")
@@ -490,7 +465,7 @@ def test_strength(spec: Dict[str, Any], tree: Path) -> Dict[str, Any]:
     for name, nth in functions:
         k = mutation.kill_check(tree, spec["file"], name, command, int(cfg.get("limit") or mutation.DEFAULT_LIMIT),
                                 int(cfg.get("seed", mutation.DEFAULT_SEED)),
-                                timeout + (rust_build() if is_rust(spec) else 0), nth=nth)
+                                timeout + build, nth=nth, repo=spec_repo(spec))
         kills.append(k)
         valid = k["killed"] + k["survived"]
         if k.get("error"):
@@ -499,12 +474,6 @@ def test_strength(spec: Dict[str, Any], tree: Path) -> Dict[str, Any]:
             problems.append(f"the new test file kills 0 of {valid} mutants of {spec['file']}:{name} (seed {k['seed']}). "
                             "Assert each field and output that the function changes, and try boundary values")
     return {"problems": problems, "red": red, "functions": kills}
-
-
-def rust_build() -> float:
-    """The time of a cargo build, which is a part of each Rust test command."""
-    from . import rust
-    return rust.BUILD_TIMEOUT
 
 
 def main() -> int:

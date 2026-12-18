@@ -196,7 +196,7 @@ You can run `{test_run}`. Do not edit files."""
 # ---------------------------------------------------------------- Rust
 #
 # The briefs above are for Python. A target in a Rust file gets the same brief with the parts below replaced
-# (`for_language`). The steps, the files and the checks stay the same.
+# (`lang.Rust.brief`). The steps, the files and the checks stay the same.
 
 RUN_FILE_RS = ("a file `finding_<n>.rs` that defines `fn run() -> String` with no arguments. hpflow puts the file in a test module at the end of `project/{file}`: the module starts with `use super::*;`, so `run()` can call the private functions and types of that file. Name other items of the crate with `crate::` paths. `run()` calls the function on the input of your finding and returns a short `String` that shows the result (use `format!(\"{{:?}}\", ...)`). hpflow builds it with `cargo test` of the crate of the file, so use only the standard library and the dependencies of that crate. `run()` must be deterministic: no real time, no random values, no network, no paths outside a new folder below `std::env::temp_dir()`. If the result is a panic, catch it with `std::panic::catch_unwind` and return the text `panic`.")
 
@@ -222,13 +222,43 @@ RUST_PARTS = [
      "the file `{info}/<id>_claim_<k>.rs` defines `fn run() -> String`, which shows the wrong result on this source when hpflow adds it as a test module at the end of `{file}`"),
     ("3. Write regression tests in the new file `{test_file}`:",
      "3. Write regression tests in the new file `{test_file}`. It is a test module of `{file}` (start it with `use super::*;`): add these three lines at the end of `{file}`, as they are:\n\n{module_line}\n   The tests:"),
+    ("Comments and docstrings in short plain sentences", "Comments and doc comments in short plain sentences"),
+    ("conflicts with the docstring, the documentation", "conflicts with the doc comments, the documentation"),
+    ("the docstrings, the comments", "the doc comments, the comments"),
 ]
 
+# ---------------------------------------------------------------- TypeScript and JavaScript
+#
+# A target in a TypeScript or JavaScript file gets the Python brief with the parts below replaced
+# (`lang.TypeScript.brief`).
 
-def for_language(text: str, language: str) -> str:
-    """The brief `text` for a target in a file of `language`. Python gets the text as it is."""
-    if language != "rust":
-        return text
-    for old, new in RUST_PARTS:
-        text = text.replace(old, new)
-    return text
+RUN_FILE_TS = ("a file `finding_<n>.ts` that exports a function `run()` with no arguments (it can be `async`). hpflow copies the file into the folder of `project/{file}` and runs it with the vitest of the package of that file, with the vitest config of the package (path aliases, JSX, the test environment). So `import {{ f }} from \"./<name of the file without its extension>\"` works. A top-level name that the file does not export is there as `__hpflow_<name>`. `run()` calls the function on the input of your finding and returns a short string that shows the result (use `JSON.stringify`). Use only the dependencies of that package. `run()` must be deterministic: no real time, no random values, no network, no paths outside a new folder below `os.tmpdir()`. If the result is a thrown error, catch it and return its class name.")
+
+TS_PARTS = [
+    (RUN_FILE, RUN_FILE_TS),
+    ("the Python source of a tool", "the TypeScript or JavaScript source of a tool"),
+    ("its docstring, its comments", "its doc comments (JSDoc), its comments"),
+    ("a docstring, a comment", "a doc comment, a comment"),
+    ("You can run Python on the project to check a finding, for example `cd project && python3 -c \"...\"`.",
+     "The folder `project/` can lack the installed packages (`node_modules`), so a run of the code there can fail for that reason alone. hpflow runs each `finding_<n>.ts` after your run, with the packages of the repository."),
+    ("(Python package, tests and documentation)", "(TypeScript or JavaScript packages, tests and documentation)"),
+    ("For claim `k`, the file `claim_<k>.py` defines `run()`, which calls the function on the input of the claim",
+     "For claim `k`, the file `claim_<k>.ts` exports `run()`, which calls the function on the input of the claim. hpflow ran it in the folder of the file of the function, with the vitest of its package"),
+    ("You can run a claim again: `cd project && python3 -c \"import sys; sys.path.insert(0, '{imp}'); exec(open('../claim_1.py').read()); print(run())\"`.",
+     "The folder `project/` can lack the installed packages, so read `result_now` and do not depend on a run of your own."),
+    ("Read the function, its docstring and comments, the documentation, the tests in `project/tests` that cover it",
+     "Read the function, its doc comments and comments, the documentation, the tests that cover it (the `*.test.*` and `*.spec.*` files that import its file)"),
+    ("A test in `project/tests` that asserts the current behavior", "A test that asserts the current behavior"),
+    ("- Try boundary values: zero, a negative value, a fraction, a value past each limit, an empty value, and None.",
+     "- Try boundary values: zero, a negative value, a fraction, a value past each limit, an empty value, `null`, `undefined` and `NaN`."),
+    ("- Say how a refusal looks: the function raises, or it returns the input unchanged.",
+     "- Say how a refusal looks: the function throws, or it returns the input unchanged."),
+    ("A quiet return (None, an empty value, or a default)", "A quiet return (`null`, `undefined`, an empty value, or a default)"),
+    ("the file `{info}/<id>_claim_<k>.py` defines `run()`, which shows the wrong result on this source",
+     "the file `{info}/<id>_claim_<k>.ts` exports `run()`, which shows the wrong result on this source when hpflow runs it in the folder of `{file}` with vitest"),
+    ("3. Write regression tests in the new file `{test_file}`:",
+     "3. Write regression tests with vitest (`import {{ describe, expect, it }} from \"vitest\"`) in the new file `{test_file}`. Import the function from its file. If the function is not exported, add `export` to it, and say so in your report:"),
+    ("Comments and docstrings in short plain sentences", "Comments and doc comments in short plain sentences"),
+    ("conflicts with the docstring, the documentation", "conflicts with the doc comments, the documentation"),
+    ("the docstrings, the comments", "the doc comments, the comments"),
+]

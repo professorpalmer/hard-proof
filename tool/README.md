@@ -229,7 +229,7 @@ message when the clone at `~/Projects/hp-work/Puppetmaster` is absent.
 
 `hpflow` is the second package of this folder. It runs agent workers with the
 agent command line that you have (Claude Code, Codex, or any other agent
-tool) and takes a set of Python or Rust functions up an evidence ladder. It needs no
+tool) and takes a set of Python, Rust, TypeScript or JavaScript functions up an evidence ladder. It needs no
 orchestrator. The proof gate `hp` makes no model call. `hpflow` does.
 
 | Grade | Evidence | Who gives it |
@@ -270,6 +270,55 @@ and adds a `#[path]` module at the end of the file. The fix check builds the
 crate and runs those tests, the tests of each crate that the fix changed, the
 red run on the old code, and up to 8 mutants of each fixed function. A mutant
 that does not build is invalid.
+
+### TypeScript and JavaScript
+
+`hpf` reads `.ts`, `.tsx`, `.js`, `.jsx` and the module forms (`.mts`,
+`.cts`, `.mjs`, `.cjs`) with the TypeScript compiler (`hpflow/ts_helper.cjs`,
+run with `node`). It uses the `typescript` package of the repository, so
+install the packages first (`npm ci`), or set `HPFLOW_TYPESCRIPT` to the
+folder of a `typescript` package. A target is a function, a method
+(`Cls.method`, getters and setters by `nth`), a function in a `const`
+(`const f = () => ...`, also inside a wrapper call such as `memo(...)`, so a
+React component is a target), a method of an object literal (`obj.m`), a
+function of a namespace (`ns.f`) or a default export (`default`). A function
+in a function is a part of the outer function. A `.d.ts` file holds no code.
+When `node` or `typescript` is not there, a changed file is a not-reviewed
+row, and the gate fails on it.
+
+A repro is a file `finding_<n>.ts` that exports `run()` (it can be `async`).
+hpflow copies it into the folder of the file of the function and runs it with
+the vitest of the package of that file, with the vitest config of the package
+(path aliases, JSX, the test environment). The repro imports the file as
+`./<name>`. A top-level name that the file does not export is there as
+`__hpflow_<name>`: hpflow adds one export line at the end of the file for the
+run, and puts the file back. hpflow checks each named import of the repro
+before the run. A name that the module does not export (as after a rename) is
+a failed import, not a result.
+
+The snapshot of an audit has no `node_modules`. Each tree of an audit (the
+slot, a fix worktree, a copy of the fix check) gets a `node_modules` folder of
+links to the `node_modules` of the same folder of the repository, without the
+cache folders (`.vite`, `.vitest`), so a cache stays in the tree. `init` adds
+the build files of each package (`package.json`, the lock file, `tsconfig*`,
+the vitest and vite config) to the snapshot, also when `--paths` names only a
+`src` folder.
+
+A fix writes its tests in `<name>.hpfix.test.ts` (`.tsx` for a JSX file),
+for example `util.ts.hpfix.test.ts`,
+beside the file. hpflow runs that file with its own include, so the test
+folders of the package config do not matter. The fix check runs the red run
+on the old code, the tests of the package that import a changed file
+(`vitest related`; each test of the package when the fix deleted or renamed a
+file), and up to 12 mutants of each fixed function. The mutants come from the
+syntax tree, so the `<` of a type is not a site, and a mutant that does not
+parse is left out. A ledger row has the command
+`{hpflow_python} -m hpflow.ts test --repo . <file> <test file>`: the test run of
+the fix check, with the include of hpflow. `hpf ledger run` puts its own Python
+in place of `{hpflow_python}`.
+
+hpflow runs tests with vitest only. A package with no vitest gives a repro
+result `no build`, so its findings do not get grade 1.
 
 ### What it needs
 

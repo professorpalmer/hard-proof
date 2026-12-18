@@ -1,5 +1,62 @@
 # Changelog of hpflow
 
+## 0.11.0 (2026-12-18)
+
+- One `Language` interface in `hpflow/lang.py` for each language that hpflow
+  reads (targets, repro runner, briefs, fix spec, test command, red run,
+  mutants, suite check, ledger command). Python and Rust use it. The ladder
+  steps have no language branches of their own.
+- TypeScript and JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`,
+  `.mjs`, `.cjs`). `targets` reads them with the TypeScript compiler of the
+  repository (`hpflow/ts_helper.cjs`, run with `node`): functions, methods,
+  getters and setters, `const` functions (also in a wrapper call such as
+  `memo(...)`), object literal methods, namespace functions and default
+  exports. A `.d.ts` file holds no code. When `node` or the `typescript`
+  package is not there, a changed file is a not-reviewed row, so the gate
+  fails on it. A repro is a file `finding_<n>.ts` that exports `run()`. hpflow
+  runs it with the vitest of the package of the file, beside the file, with
+  the vitest config of the package. A top-level name that the file does not
+  export is there as `__hpflow_<name>` for the run. A named import that the
+  module does not export is a failed import. Each tree of an audit gets a
+  `node_modules` folder of links to the repository. A fix writes its tests in
+  `<name>.hpfix.test.ts` (`util.ts.hpfix.test.ts`). The fix check runs the red run, `vitest related`
+  and up to 12 mutants from the syntax tree. `init` adds the top-level node
+  packages to the review paths and the build files of each package to the
+  snapshot. hpflow runs tests with vitest only.
+- The ledger reads a TypeScript function with the `typescript` package of
+  the repository, also in a git worktree with no `node_modules`.
+- A repro gets `HPFLOW_TYPESCRIPT`, as it gets `PATH`.
+- Fixes from the self-audit of this change (16 rounds until 0 confirmed;
+  tests in `tests/test_hpfix_lang_ts.py`). Older faults that the audit found:
+  - `verify`: a staged run reads only the verdicts of the claims of its
+    group, and a `duplicate_of` of JSON `true` is no claim number.
+  - `fix`: the run id includes `--mutants`, `--seed` and `--mutant-timeout`,
+    so a fix with `--mutants 0` is not reused for a fix with mutants.
+  - The ledger row of a file in a declared encoding holds at once.
+  - The suite check finds the tests of a helper of the `tests` folder and a
+    test beside a module of a `testing` folder.
+  - A numbered test file stays a test file (`a.ts.hpfix_2.test.ts`).
+  - `is_source` reads an upper-case suffix (`Mod.PY`).
+  - Rust: no loop on a file that ends in `macro_rules! name`; a CRLF line end
+    after an operator is a mutant site, and `||` of a closure is not; the
+    test module line of a CRLF file is found; the type name of an impl keeps
+    an array length, a qualified path (`<A as Tr>::X`) and a const
+    expression in braces as written, a turbofish and a `for<'a>` bound are
+    read correctly, and two words keep a space (`extern fn()`).
+  - The briefs of Rust and TypeScript name doc comments, not docstrings.
+  - The grade text of a repro that cannot run gives the cause of the runner
+    (`no package.json holds FILE`), not "defines no run() function".
+- Faults of the TypeScript helper from the same self-audit:
+  - A method with a number name keeps the name as written (`A.0x10`).
+  - An object in parentheses, `as` or `satisfies` is read for its methods.
+  - Each name of a destructured constant, a name that only a type-only
+    export names, and the name of `export default function foo` get an
+    `__hpflow_<name>` line. A `declare` statement gets none.
+  - Mutants: a type gives no mutant, the sites of a wrapped function end at
+    its body (not in `useCallback(f, [deps])`), and a swapped operator or a
+    removed `!` gets a space beside a word or an operator (`a*/x/` does not
+    become a comment).
+
 ## 0.10.1 (2026-12-18)
 
 - A repro that puts the copy of the audited source beside it first on
