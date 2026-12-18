@@ -1,5 +1,31 @@
 # Changelog of hpflow
 
+## Unreleased
+
+- One `Language` interface in `hpflow/lang.py` for each language that hpflow
+  reads (targets, repro runner, briefs, fix spec, test command, red run,
+  mutants, suite check, ledger command). Python and Rust use it. The ladder
+  steps have no language branches of their own.
+- TypeScript and JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`,
+  `.mjs`, `.cjs`). `targets` reads them with the TypeScript compiler of the
+  repository (`hpflow/ts_helper.cjs`, run with `node`): functions, methods,
+  getters and setters, `const` functions (also in a wrapper call such as
+  `memo(...)`), object literal methods, namespace functions and default
+  exports. A `.d.ts` file holds no code. When `node` or the `typescript`
+  package is not there, a changed file is a not-reviewed row, so the gate
+  fails on it. A repro is a file `finding_<n>.ts` that exports `run()`. hpflow
+  runs it with the vitest of the package of the file, beside the file, with
+  the vitest config of the package. A top-level name that the file does not
+  export is there as `__hpflow_<name>` for the run. A named import that the
+  module does not export is a failed import. Each tree of an audit gets a
+  `node_modules` folder of links to the repository. A fix writes its tests in
+  `<stem>.hpfix.test.ts`. The fix check runs the red run, `vitest related`
+  and up to 12 mutants from the syntax tree. `init` adds the top-level node
+  packages to the review paths and the build files of each package to the
+  snapshot. hpflow runs tests with vitest only.
+- The ledger reads a TypeScript function with the `typescript` package of
+  the repository, also in a git worktree with no `node_modules`.
+
 ## 0.10.0 (2026-12-13)
 
 - No pass on code that hpflow does not read. Before, `targets --changed`
