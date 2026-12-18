@@ -25,6 +25,25 @@
   snapshot. hpflow runs tests with vitest only.
 - The ledger reads a TypeScript function with the `typescript` package of
   the repository, also in a git worktree with no `node_modules`.
+- A repro gets `HPFLOW_TYPESCRIPT`, as it gets `PATH`.
+- Fixes from the self-audit of this change (11 rounds until 0 confirmed;
+  tests in `tests/test_hpfix_lang_ts.py`). Older faults that the audit found:
+  - `verify`: a staged run reads only the verdicts of the claims of its
+    group, and a `duplicate_of` of JSON `true` is no claim number.
+  - `fix`: the run id includes `--mutants`, `--seed` and `--mutant-timeout`,
+    so a fix with `--mutants 0` is not reused for a fix with mutants.
+  - The ledger row of a file in a declared encoding holds at once.
+  - The suite check finds the tests of a helper of the `tests` folder and a
+    test beside a module of a `testing` folder.
+  - A numbered test file stays a test file (`a.ts.hpfix_2.test.ts`).
+  - `is_source` reads an upper-case suffix (`Mod.PY`).
+  - Rust: no loop on a file that ends in `macro_rules! name`; a CRLF line end
+    after an operator is a mutant site, and `||` of a closure is not; the
+    test module line of a CRLF file is found; the type name of an impl keeps
+    an array length, a qualified path (`<A as Tr>::X`) and a const
+    expression in braces as written, a turbofish and a `for<'a>` bound are
+    read correctly, and two words keep a space (`extern fn()`).
+  - The briefs of Rust and TypeScript name doc comments, not docstrings.
 
 ## 0.10.1 (2026-12-18)
 
