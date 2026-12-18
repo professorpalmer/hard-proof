@@ -521,6 +521,10 @@ def test(tree: Path, repo: Optional[Path], file: str, tests: Sequence[str], rela
     if exe is None:
         print(f"hpflow: {no_runner(root, repo, file)}", file=sys.stderr)
         return 2
+    outside = [t for t in tests if pkg not in (root / t).resolve().parents]
+    if outside:
+        print(f"hpflow: {', '.join(outside)} is not in the package of {file}", file=sys.stderr)
+        return 2
     link_node_modules(root, repo, pkg)
     rel = [(root / t).relative_to(pkg).as_posix() for t in tests]
     args = ["run"] if whole else ["related", "--run", *rel] if related else ["run", *rel]

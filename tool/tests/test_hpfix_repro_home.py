@@ -134,6 +134,7 @@ class PackageNameTest(unittest.TestCase):
             '[[bin]]\nname = "b"\n[package]\nname = "p"\n': "p",
             '[package.metadata]\nname = "x"\n': None,
             '[workspace]\nmembers = ["a"]\n': None,
+            '\ufeff[package]\nname = "bom"\n': "bom",
             'package = { publish = false, version.workspace = true, name = "demo" }\n': "demo",
             '[package]\nkeywords = [\n  "a",\n]\nmatrix = [\n["x"],\n]\nname = "real"\n': "real",
             '[package]\nname = "a\\U0001F600\\tb"\n': "a\U0001F600\tb",

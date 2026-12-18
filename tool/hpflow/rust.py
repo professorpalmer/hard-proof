@@ -670,6 +670,9 @@ def package_name(manifest: str) -> Optional[str]:
     be a header (`[package]`), a dotted key (`package.name = ...`) or an inline table (`package = { name = ... }`),
     and each key can be quoted. Each value is read to its end, so a line of a multi-line array is no header."""
     text = toml_without_comments(manifest)
+    if text.startswith("\ufeff"):
+        # A byte order mark at the start: cargo accepts the file with it.
+        text = text[1:]
     table: List[str] = []
     i, n = 0, len(text)
     while i < n:

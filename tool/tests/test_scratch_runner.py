@@ -19,7 +19,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hpflow import commands, ts  # noqa: E402
+from hpflow import commands, lang, ts  # noqa: E402
+from hpflow.common import shell_quote  # noqa: E402
 
 DEPS = os.environ.get("HPFLOW_TEST_NODE_MODULES")
 HAVE_TS = bool(DEPS and shutil.which("node") and (Path(DEPS) / "typescript" / "package.json").is_file()
@@ -98,6 +99,29 @@ class ScratchRunnerTest(unittest.TestCase):
                                                     'test("t", () => { expect(twice(2)).toBe(4); });\n')
         code = ts.test(self.tree, None, "scripts/calc.ts", ["scripts/calc.ts.hpfix.test.ts"], False, 300)
         self.assertEqual(code, 0)
+
+    def test_a_test_outside_the_package_is_a_usage_error(self):
+        self.write("a/package.json", "{}")
+        self.write("a/x.ts", "export const x = 1;\n")
+        self.write("b/y.test.ts", "")
+        self.assertEqual(ts.test(self.tree, None, "a/x.ts", ["b/y.test.ts"], True, 300), 2)
+
+    def test_the_related_tests_of_each_package_run(self):
+        # The changed files of a fix in two packages: before, one test command got both and failed with a ValueError.
+        for pkg, value in (("a", 1), ("b", 2)):
+            self.write(f"{pkg}/package.json", "{}")
+            self.write(f"{pkg}/m.ts", f"export const v = {value};\n")
+            self.write(f"{pkg}/m.test.ts", 'import { test, expect } from "vitest";\nimport { v } from "./m";\n'
+                                           f'test("v", () => {{ expect(v).toBe({value}); }});\n')
+        tool = Path(__file__).resolve().parents[1]
+        spec = {"ts_test": shell_quote(sys.executable) + " -m hpflow.ts test", "file": "a/m.ts"}
+        language = lang.named("typescript")
+        with mock.patch.dict(os.environ, {"PYTHONPATH": str(tool)}):
+            self.assertEqual(language.suite_problems(spec, self.tree, ["a/m.ts", "b/m.ts"], None, True), ([], []))
+            self.write("b/m.ts", "export const v = 3;\n")
+            problems, _ = language.suite_problems(spec, self.tree, ["a/m.ts", "b/m.ts"], None, True)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("expected 3 to be 2", problems[0])
 
     def test_hpflow_vitest_names_the_vitest(self):
         with mock.patch.dict(os.environ, {"HPFLOW_VITEST": str(self.root / "none")}):

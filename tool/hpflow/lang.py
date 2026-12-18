@@ -6,7 +6,7 @@ on code that nobody read. Documentation, data, pictures and lock files are not c
 """
 from __future__ import annotations
 
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
 # The languages that hpflow reads: a target finder, a repro runner and briefs for each.
@@ -456,20 +456,22 @@ class TypeScript(Language):
         """Run the tests of the package that import a changed file (`vitest related`). No such test is no failure."""
         from . import ts
         from .common import run_group, shell_quote
-        changed = list(dict.fromkeys(files))
-        sources = [f for f in changed if (tree / f).is_file()]
-        if not changed:
-            return [], []
-        if len(sources) < len(changed):
-            # A deleted or renamed file is in no module graph, so `vitest related` cannot find the tests that still
-            # import it: each test of the package runs.
-            command = " ".join([spec["ts_test"], "--all", shell_quote(spec["file"])])
-        else:
-            command = " ".join([spec["ts_test"], "--related", shell_quote(spec["file"]),
-                                *(shell_quote(f) for f in sources)])
-        code, out, err = run_group(command, tree, int(1500 + ts.START_TIMEOUT), shell=True)
-        if code not in (0, ts.NO_TESTS):
-            return ["tests of the repository fail after the change:\n" + (out + err)[-2000:]], []
+        root = Path(tree).resolve()
+        # The changed files can be in more than one package: the tests of each package run with its own vitest.
+        groups: Dict[Path, List[str]] = {}
+        for f in dict.fromkeys(files):
+            groups.setdefault(ts.package_dir(root, f) or root, []).append(f)
+        for changed in groups.values():
+            sources = [f for f in changed if (root / f).is_file()]
+            if len(sources) < len(changed):
+                # A deleted or renamed file is in no module graph, so `vitest related` cannot find the tests that
+                # still import it: each test of the package runs.
+                command = " ".join([spec["ts_test"], "--all", shell_quote(changed[0])])
+            else:
+                command = " ".join([spec["ts_test"], "--related", *(shell_quote(f) for f in [sources[0], *sources])])
+            code, out, err = run_group(command, tree, int(1500 + ts.START_TIMEOUT), shell=True)
+            if code not in (0, ts.NO_TESTS):
+                return ["tests of the repository fail after the change:\n" + (out + err)[-2000:]], []
         return [], []
 
     def ledger_command(self, audit, file, test_file, tree):
