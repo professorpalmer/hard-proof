@@ -195,7 +195,7 @@ class TargetIdTest(unittest.TestCase):
             out = Path(d)
             (out / "src" / "pkg").mkdir(parents=True)
             (out / "src" / "pkg" / "m.py").write_text(GETTER_SETTER)
-            (out / "audit.json").write_text(json.dumps({"commit": "abc", "repo": d, "paths": ["pkg"]}))
+            (out / "audit.json").write_text(json.dumps({"python": sys.executable, "commit": "abc", "repo": d, "paths": ["pkg"]}))
             rep = commands.cmd_targets(commands.Context(out, None), None, None, ["pkg/m.py"], 100, None)
             self.assertEqual(rep["targets"], ["pkg/m.py:C.x", "pkg/m.py:C.x"])
             targets = json.loads((out / "targets.json").read_text())["targets"]
@@ -484,7 +484,7 @@ class NamedFileParseTest(unittest.TestCase):
             out = Path(t, "out")
             (out / "src" / "pkg").mkdir(parents=True)
             (out / "src" / "pkg" / "m.py").write_text(text)
-            (out / "audit.json").write_text(json.dumps({"repo": t, "paths": ["pkg"]}))
+            (out / "audit.json").write_text(json.dumps({"python": sys.executable, "repo": t, "paths": ["pkg"]}))
             return commands.cmd_targets(commands.Context(out, None), None, None, ["pkg/m.py"], 150, None)
 
     def test_a_named_file_that_does_not_parse_is_skipped_with_a_reason(self):
@@ -3019,7 +3019,7 @@ class DecoratorAtLineTest(unittest.TestCase):
     def test_targets_records_the_whole_function(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            (out / "audit.json").write_text(json.dumps({"repo": tmp, "commit": "0" * 40, "paths": ["pkg"]}))
+            (out / "audit.json").write_text(json.dumps({"python": sys.executable, "repo": tmp, "commit": "0" * 40, "paths": ["pkg"]}))
             ctx = commands.Context(out, None)
             (ctx.src / "pkg").mkdir(parents=True)
             (ctx.src / "pkg" / "m.py").write_text("@(\n    staticmethod\n)\ndef f():\n    return 1\n")

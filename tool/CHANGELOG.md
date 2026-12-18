@@ -1,9 +1,29 @@
 # Changelog of hpflow
 
-## Unreleased
+## 0.11.1 (2026-12-18)
 
+- `targets` runs one probe repro for each file with a target: a repro that
+  only loads the file, in the same slot and runner as the repros of the
+  review. When it does not run, the file is a not-reviewed row with the
+  error of the probe, so the gate fails on it. Before, a function whose
+  repros could not run (a missing package of the project, a crate that does
+  not build, a Rust file that is no module, an import that does not
+  resolve) counted as reviewed. `--function` and `--file` refuse such a
+  file.
+- A Rust repro builds from the folder of its crate. Before, cargo ran in the
+  root of the tree, so in a repository whose root has no `Cargo.toml` (a
+  crate in a folder) each Rust repro failed to build. Found by the probe.
+
+- A repro runs for each TypeScript or JavaScript file that hpflow reads. A
+  package with no vitest of its own (a jest package) and a file that no
+  `package.json` holds use the vitest of hpflow: `HPFLOW_VITEST`, else the
+  vitest beside the `typescript` package that hpflow uses. Before, each repro
+  of such a file failed before `run()`. The fix check and `hpf ledger run`
+  use the same runner. `ts_helper.cjs` reads stdin only when node runs it as a
+  program, so a repro can load it. The CI audit job of this repository
+  installs typescript and vitest for it.
 - A changed file in which no repro can run is a not-reviewed row, so the gate
-  fails on it: a TypeScript or JavaScript file that no `package.json` holds,
+  fails on it: a TypeScript or JavaScript file when there is no vitest at all,
   or a Rust file that no crate holds. Before, `targets` made a target of each
   of its functions, each repro failed before `run()`, no claim could reach
   grade 1, and the gate counted the code as reviewed. `targets --function` or

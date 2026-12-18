@@ -240,17 +240,20 @@ function sites(req) {
     .parseDiagnostics.length === 0);
 }
 
-let input = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (c) => { input += c; });
-process.stdin.on("end", () => {
-  const req = JSON.parse(input);
-  let answer;
-  if (req.cmd === "functions") answer = functions(req);
-  else if (req.cmd === "parses") answer = parse(req).parseDiagnostics.length === 0;
-  else if (req.cmd === "sites") answer = sites(req);
-  else if (req.cmd === "exports") answer = exportsOf(req);
-  else if (req.cmd === "imports") answer = importsOf(req);
-  else throw new Error("unknown command " + req.cmd);
-  process.stdout.write(JSON.stringify(answer));
-});
+// The program reads one request on stdin. A repro of hpflow loads this file as a module: then it reads nothing.
+if (require.main === module) {
+  let input = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (c) => { input += c; });
+  process.stdin.on("end", () => {
+    const req = JSON.parse(input);
+    let answer;
+    if (req.cmd === "functions") answer = functions(req);
+    else if (req.cmd === "parses") answer = parse(req).parseDiagnostics.length === 0;
+    else if (req.cmd === "sites") answer = sites(req);
+    else if (req.cmd === "exports") answer = exportsOf(req);
+    else if (req.cmd === "imports") answer = importsOf(req);
+    else throw new Error("unknown command " + req.cmd);
+    process.stdout.write(JSON.stringify(answer));
+  });
+}

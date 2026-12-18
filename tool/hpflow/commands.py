@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import tokenize
 from concurrent.futures import ThreadPoolExecutor
@@ -711,7 +712,7 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
                                 "reason": f"{UNREAD_REASON} on this machine ({lang.of(path).title}): {missing}",
                                 "lines": [list(r) for r in f["new_ranges"]]})
                 continue
-            homeless = lang.of(path).repro_home_missing(path, ctx.src) if f["new"] else None
+            homeless = lang.of(path).repro_home_missing(path, ctx.src, ctx.repo()) if f["new"] else None
             if homeless:
                 # A repro of a function of the file cannot run, so no claim about it can be shown: the code is not
                 # reviewed, and the gate does not pass on it. A test file and the extra paths hold no code under audit.
@@ -795,7 +796,7 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             missing = lang.of(file).unavailable(file, repo) if lang.of(file) else None
             if missing:
                 raise UsageError(f"hpflow cannot read {file} on this machine: {missing}")
-            homeless = lang.of(file).repro_home_missing(file, ctx.src) if lang.of(file) else None
+            homeless = lang.of(file).repro_home_missing(file, ctx.src, ctx.repo()) if lang.of(file) else None
             if homeless:
                 raise UsageError(f"no repro can run for {file}: {homeless}")
             if name is None and not lang.parses(file, text, repo):
@@ -823,11 +824,52 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             skipped.append({"file": t["file"], "function": t["function"], "reason": f"over --max {max_n}"})
         else:
             targets.append(t)
+    unrunnable = probe_files(ctx, list(dict.fromkeys(t["file"] for t in targets)), import_root)
+    if unrunnable and not changed:
+        file, why = next(iter(unrunnable.items()))
+        raise UsageError(f"no repro can run for {file}: {why}")
+    for file, why in unrunnable.items():
+        # A repro that only loads the file did not run, so no repro of a function of the file can: its code is not
+        # reviewed, and the gate does not pass on it.
+        lines = [t["lines"] for t in targets if t["file"] == file]
+        skipped.append({"file": file, "function": None, "reason": f"{NO_REPRO_REASON}: {why}", "lines": lines})
+    targets = [t for t in targets if t["file"] not in unrunnable]
     data = {"mode": "changed" if changed else "named", "changed": changed, "max_lines": max_lines, "targets": targets,
             "skipped": skipped}
     write_json(ctx.out / "targets.json", data)
     return {"command": "targets", "ok": True, "targets": [f"{t['file']}:{t['function']}" for t in targets],
             "skipped": skipped}
+
+
+def probe_files(ctx: Context, files: List[str], import_root: str, timeout: float = 60) -> Dict[str, str]:
+    """For each file of `files` whose probe repro (see `Language.probe_snippet`) does not run in the slot: why not.
+
+    The probe runs as a repro of the review runs: in the same slot, with the same runner (the Python of the audit, the
+    crate, the vitest). So each cause that stops a repro (a missing package of the project, a crate that does not
+    build, a file that is no module of a test target, a file whose imports do not resolve) gives a row here."""
+    if not files or not ctx.src.is_dir():
+        # No snapshot (`init` makes it): no repro can run here, and the review copies the snapshot too.
+        return {}
+    python: Optional[str] = None
+    repo, found = ctx.repo(), {}
+    with tempfile.TemporaryDirectory(prefix="hpflow-probe-") as tmp:
+        for n, file in enumerate(files):
+            language = lang.of(file)
+            text = language.probe_snippet(file, import_root) if language else None
+            if text is None:
+                continue
+            if python is None and language.name == "python":
+                # Only a Python repro uses it. An audit folder with no `python` is a usage error, as in the review.
+                python = ctx.python()
+            snippet = Path(tmp) / f"probe_{n}{language.repro_suffix}"
+            snippet.write_text(text, encoding="utf-8")
+            with slot.held(ctx.out) as here:
+                got = run_repro(here, snippet, ctx.home, python or "", timeout=timeout, import_root=import_root,
+                                file=file, repo=repo)
+            if not got.get("ok"):
+                message = " ".join(str(got.get("message") or "").split())
+                found[file] = f"a repro that only loads the file did not run ({got.get('error')}: {message[:400]})"
+    return found
 
 
 # ---------------------------------------------------------------- review

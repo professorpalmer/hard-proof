@@ -6,7 +6,7 @@ on code that nobody read. Documentation, data, pictures and lock files are not c
 """
 from __future__ import annotations
 
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
 # The languages that hpflow reads: a target finder, a repro runner and briefs for each.
@@ -98,9 +98,16 @@ class Language:
         """Why hpflow cannot read `path` on this machine (a missing tool), or None."""
         return None
 
-    def repro_home_missing(self, path: str, tree: Any) -> Optional[str]:
-        """Why no repro can run for a function of `path` in the tree `tree` (the file is in no package or crate), or
-        None. A reviewer of such a file gives no claim that a repro can show, so the file is not reviewed."""
+    def repro_home_missing(self, path: str, tree: Any, repo: Any = None) -> Optional[str]:
+        """Why no repro can run for a function of `path` in the tree `tree` of the repository `repo` (no crate holds
+        the file, or no test runner is there), or None. A reviewer of such a file gives no claim that a repro can
+        show, so the file is not reviewed."""
+        return None
+
+    def probe_snippet(self, path: str, import_root: str) -> Optional[str]:
+        """A repro whose `run()` only loads the file `path` (its suffix is `repro_suffix`), or None when no repro of
+        this language can name the file. `targets` runs it once for each file with a target: when it does not run,
+        no repro of a function of the file can run, so the file is not reviewed."""
         return None
 
     def functions_of(self, path: str, text: str, repo: Any = None) -> List[Dict[str, Any]]:
@@ -181,6 +188,22 @@ class Language:
 class Python(Language):
     name, title, repro_suffix = "python", "Python", ".py"
 
+    def probe_snippet(self, path, import_root):
+        # A repro imports the module by its dotted name from the import root. A file outside the import root, or with
+        # a folder or a name that is no identifier (`my-tool.py`), has no such name: then there is no probe.
+        rel = PurePosixPath(path)
+        if import_root:
+            root = PurePosixPath(import_root)
+            if root not in rel.parents:
+                return None
+            rel = rel.relative_to(root)
+        parts = list(rel.with_suffix("").parts)
+        if parts and parts[-1] == "__init__":
+            parts.pop()
+        if not parts or not all(p.isidentifier() for p in parts):
+            return None
+        return f"import importlib\n\n\ndef run():\n    importlib.import_module({'.'.join(parts)!r})\n    return 'loaded'\n"
+
     def functions_of(self, path, text, repo=None):
         from .commands import functions_of
         return functions_of(text)
@@ -231,7 +254,11 @@ class Python(Language):
 class Rust(Language):
     name, title, repro_suffix = "rust", "Rust", ".rs"
 
-    def repro_home_missing(self, path, tree):
+    def probe_snippet(self, path, import_root):
+        # The repro is a test module of the file: when it builds and runs, the file is a module of a test target.
+        return "fn run() -> String {\n    String::from(\"loaded\")\n}\n"
+
+    def repro_home_missing(self, path, tree, repo=None):
         from . import rust
         return rust.no_crate(tree, path)
 
@@ -356,6 +383,11 @@ class TypeScript(Language):
 
     name, title, repro_suffix = "typescript", "TypeScript, JavaScript", ".ts"
 
+    def probe_snippet(self, path, import_root):
+        import json
+        return (f"import * as m from {json.dumps('./' + PurePosixPath(path).name)};\n\n"
+                "export function run() {\n  return typeof m;\n}\n")
+
     @property
     def build_timeout(self) -> float:  # type: ignore[override]
         from . import ts
@@ -365,9 +397,9 @@ class TypeScript(Language):
         from . import ts
         return ts.find_typescript(repo, path)
 
-    def repro_home_missing(self, path, tree):
+    def repro_home_missing(self, path, tree, repo=None):
         from . import ts
-        return ts.no_package(tree, path)
+        return ts.no_runner(tree, repo, path)
 
     def unavailable(self, path, repo):
         from . import ts
@@ -455,20 +487,22 @@ class TypeScript(Language):
         """Run the tests of the package that import a changed file (`vitest related`). No such test is no failure."""
         from . import ts
         from .common import run_group, shell_quote
-        changed = list(dict.fromkeys(files))
-        sources = [f for f in changed if (tree / f).is_file()]
-        if not changed:
-            return [], []
-        if len(sources) < len(changed):
-            # A deleted or renamed file is in no module graph, so `vitest related` cannot find the tests that still
-            # import it: each test of the package runs.
-            command = " ".join([spec["ts_test"], "--all", shell_quote(spec["file"])])
-        else:
-            command = " ".join([spec["ts_test"], "--related", shell_quote(spec["file"]),
-                                *(shell_quote(f) for f in sources)])
-        code, out, err = run_group(command, tree, int(1500 + ts.START_TIMEOUT), shell=True)
-        if code not in (0, ts.NO_TESTS):
-            return ["tests of the repository fail after the change:\n" + (out + err)[-2000:]], []
+        root = Path(tree).resolve()
+        # The changed files can be in more than one package: the tests of each package run with its own vitest.
+        groups: Dict[Path, List[str]] = {}
+        for f in dict.fromkeys(files):
+            groups.setdefault(ts.package_dir(root, f) or root, []).append(f)
+        for changed in groups.values():
+            sources = [f for f in changed if (root / f).is_file()]
+            if len(sources) < len(changed):
+                # A deleted or renamed file is in no module graph, so `vitest related` cannot find the tests that
+                # still import it: each test of the package runs.
+                command = " ".join([spec["ts_test"], "--all", shell_quote(changed[0])])
+            else:
+                command = " ".join([spec["ts_test"], "--related", *(shell_quote(f) for f in [sources[0], *sources])])
+            code, out, err = run_group(command, tree, int(1500 + ts.START_TIMEOUT), shell=True)
+            if code not in (0, ts.NO_TESTS):
+                return ["tests of the repository fail after the change:\n" + (out + err)[-2000:]], []
         return [], []
 
     def ledger_command(self, audit, file, test_file, tree):

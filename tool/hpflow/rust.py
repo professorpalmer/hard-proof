@@ -670,6 +670,9 @@ def package_name(manifest: str) -> Optional[str]:
     be a header (`[package]`), a dotted key (`package.name = ...`) or an inline table (`package = { name = ... }`),
     and each key can be quoted. Each value is read to its end, so a line of a multi-line array is no header."""
     text = toml_without_comments(manifest)
+    if text.startswith("\ufeff"):
+        # A byte order mark at the start: cargo accepts the file with it.
+        text = text[1:]
     table: List[str] = []
     i, n = 0, len(text)
     while i < n:
@@ -765,7 +768,9 @@ def build_tests(tree: Path, crate: str, args: List[str], target_dir: Path, timeo
     locked = ["--locked"] if has_lock_file(tree, crate_dir or tree) else []
     cmd = ["cargo", "test", "-p", crate, *args, "--no-run", *locked, "--message-format=json-diagnostic-short"]
     sync_times(tree, target_dir)
-    code, out, err = run_group(cmd, tree, timeout, env=cargo_env(target_dir))
+    # From the crate folder: cargo finds the manifest of the crate, or its workspace, above the folder it runs in. The
+    # root of the tree can have no Cargo.toml (a crate in a folder of a repository in another language).
+    code, out, err = run_group(cmd, crate_dir or tree, timeout, env=cargo_env(target_dir))
     exes, messages = [], []
     for line in out.splitlines():
         try:

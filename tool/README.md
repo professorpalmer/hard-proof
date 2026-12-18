@@ -285,13 +285,18 @@ React component is a target), a method of an object literal (`obj.m`), a
 function of a namespace (`ns.f`) or a default export (`default`). A function
 in a function is a part of the outer function. A `.d.ts` file holds no code.
 When `node` or `typescript` is not there, a changed file is a not-reviewed
-row, and the gate fails on it. A changed file that no `package.json` holds
-is a not-reviewed row too, because no repro can run for it.
+row, and the gate fails on it.
 
 A repro is a file `finding_<n>.ts` that exports `run()` (it can be `async`).
 hpflow copies it into the folder of the file of the function and runs it with
 the vitest of the package of that file, with the vitest config of the package
-(path aliases, JSX, the test environment). The repro imports the file as
+(path aliases, JSX, the test environment). A package with no vitest (a jest
+package) and a file that no `package.json` holds (a script, a `.cjs` helper of
+a Python project) use the vitest of hpflow: `HPFLOW_VITEST` (the folder of a
+vitest package), else the vitest beside the `typescript` package that hpflow
+uses. A file in no package runs from the root of the tree. When there is no
+vitest at all, a changed file is a not-reviewed row, because no repro can run
+for it. The repro imports the file as
 `./<name>`. A top-level name that the file does not export is there as
 `__hpflow_<name>`: hpflow adds one export line at the end of the file for the
 run, and puts the file back. hpflow checks each named import of the repro
@@ -717,16 +722,27 @@ function, and keeps the other stored runs.
   These files are not targets.
 - `targets (--changed A..B | --function FILE:NAME ... | --file FILE ...) [--max-lines 150] [--max N]`:
   write `targets.json`. `--changed` takes the functions and methods (from the
-  `B` side) of non-test Python and Rust files that overlap a hunk of
-  `git diff A..B` (see "Rust").
+  `B` side) of non-test Python, Rust, TypeScript and JavaScript files that
+  overlap a hunk of `git diff A..B` (see "Rust").
   The report lists the skipped functions with the reason: too long, test
   file, removed, or over `--max`. The functions are taken in the order of
   the file names, so `--max` keeps the first files. A function that is
   skipped for a reason other than a test file or a removed function is not
   reviewed, and `gate` fails until it is (see `gate`). A changed file in a
-  programming language that hpflow does not read (TypeScript, JavaScript, Go,
-  C and others, `hpflow/lang.py`) in the audit paths is one such row, with
-  the reason "hpflow does not read this language" and the changed lines.
+  programming language that hpflow does not read (Go, C and others,
+  `hpflow/lang.py`) in the audit paths is one such row, with the reason
+  "hpflow does not read this language" and the changed lines.
+  Before it writes the file, `targets` runs one probe repro for each file
+  with a target: a repro that only loads the file (Python: imports the
+  module, Rust: a test module of the file in its crate, TypeScript: imports
+  the file with vitest). It runs as each repro of the review runs, in the
+  same slot and runner. When it does not run (a package of the project that
+  the Python of the audit cannot import, a crate that does not build, a Rust
+  file that no `mod` line makes a module, an import that does not resolve),
+  no repro of the file can run: the file is a not-reviewed row with the
+  error of the probe, and its functions are not targets. With `--function`
+  or `--file` that is a usage error. A Python file with no module name from
+  the import root (`my-tool.py`) gets no probe.
   Data, documentation, pictures, lock files, `.d.ts` files and test files
   give no row. An option that takes
   a list (`--function`, `--file`, `--paths`, `--only`, `--models`,

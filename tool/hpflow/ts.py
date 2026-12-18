@@ -175,9 +175,57 @@ def mutant_files(text: str, name: str, fn_name: str, limit: int, seed: int, nth:
 
 # ---------------------------------------------------------------- packages and node_modules
 
-def no_package(tree: Path, file: str) -> Optional[str]:
-    """Why no repro can run for a function of `file` in `tree`: no package.json holds it. None when one does."""
-    return None if package_dir(tree, file) is not None else f"no package.json holds {file}"
+def no_runner(tree: Path, repo: Optional[Path], file: str) -> Optional[str]:
+    """Why no repro can run for a function of `file` in `tree`: no vitest for it (see `runner`). None when one can."""
+    try:
+        if runner(tree, repo, file)[1] is not None:
+            return None
+    except Unavailable as e:
+        return str(e)
+    return (f"no vitest for {file}: add vitest to its package, or set HPFLOW_VITEST to the folder of a vitest "
+            "package")
+
+
+def runner(tree: Path, repo: Optional[Path], file: str) -> Tuple[Path, Optional[Path]]:
+    """The folder in which the tests of `file` run, and the vitest command for them (None: no vitest).
+
+    The folder is the package of the file, or the root of `tree` when no package.json holds the file. The command is
+    the vitest of that folder or a folder above it, in `tree` or in the same folder of `repo` (see
+    `link_node_modules`). When there is none (a package with another test tool, or a file in no package), it is the
+    vitest of hpflow (see `own_vitest`), so a repro can run for each file that hpflow reads."""
+    root = tree.resolve()
+    pkg = package_dir(root, file) or root
+    return pkg, package_vitest(root, repo, pkg) or own_vitest(repo or root, file)
+
+
+def package_vitest(root: Path, repo: Optional[Path], pkg: Path) -> Optional[Path]:
+    """The vitest of the package `pkg` of the tree `root`: `node_modules/vitest/vitest.mjs` in `pkg` or a folder
+    above it, in the tree or in the same folder of `repo`."""
+    found = vitest_bin(pkg, root)
+    if found is not None or repo is None:
+        return found
+    repo = Path(repo).resolve()
+    for d in [pkg, *pkg.parents]:
+        candidate = repo / d.relative_to(root) / "node_modules" / "vitest" / "vitest.mjs"
+        if candidate.is_file():
+            # The run links the node_modules of `repo` into the tree: then `vitest_bin` finds the same file there.
+            return d / "node_modules" / "vitest" / "vitest.mjs"
+        if d == root:
+            return None
+    return None
+
+
+def own_vitest(repo: Optional[Path], file: str = "") -> Optional[Path]:
+    """The vitest of hpflow: HPFLOW_VITEST (the folder of a vitest package), else the vitest beside the `typescript`
+    package that hpflow reads `file` with (see `find_typescript`). None when there is none."""
+    env = os.environ.get("HPFLOW_VITEST")
+    if env:
+        candidate = Path(env) / "vitest.mjs"
+        if not candidate.is_file():
+            raise Unavailable(f"HPFLOW_VITEST is {env}, a folder with no vitest package")
+        return candidate
+    candidate = find_typescript(repo, file).parent / "vitest" / "vitest.mjs"
+    return candidate if candidate.is_file() else None
 
 
 def package_dir(tree: Path, file: str) -> Optional[Path]:
@@ -228,17 +276,32 @@ def user_config(pkg: Path) -> Optional[Path]:
     return next((pkg / n for n in CONFIG_NAMES if (pkg / n).is_file()), None)
 
 
-def write_config(pkg: Path, include: Optional[Sequence[str]], key: str) -> Path:
+def config_module(exe: Path) -> str:
+    """The import specifier of `vitest/config` of the vitest package of `exe` (its `vitest.mjs`): a file URL, so a
+    package with no vitest of its own can use the vitest of hpflow."""
+    folder = exe.parent
+    try:
+        entry = json.loads((folder / "package.json").read_text(encoding="utf-8"))["exports"]["./config"]
+        target = entry if isinstance(entry, str) else entry.get("import") or entry.get("default")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        target = None
+    path = folder / (target if isinstance(target, str) else "dist/config.js")
+    return path.resolve().as_uri()
+
+
+def write_config(pkg: Path, include: Optional[Sequence[str]], key: str, exe: Optional[Path] = None) -> Path:
     """A vitest config in `pkg` that takes the config of the package and adds `include` (paths from `pkg`) to its
     test files, so a test file outside the test folders of the package runs too. None: the config of the package as
-    it is. The file is removed after the run."""
+    it is. `exe` is the vitest that runs it, when it is not the vitest of the package. The file is removed after the
+    run."""
     base = user_config(pkg)
     extra = json.dumps({"test": {"include": list(include)}} if include else {})
+    merge = config_module(exe) if exe is not None else "vitest/config"
     if base is None:
         body = f"export default {extra};\n"
     else:
         body = (f'import base from {json.dumps("./" + base.name)};\n'
-                'import { mergeConfig } from "vitest/config";\n'
+                f'import {{ mergeConfig }} from {json.dumps(merge)};\n'
                 f"const extra = {extra};\n"
                 "export default typeof base === \"function\"\n"
                 "  ? async (env) => mergeConfig(await base(env), extra)\n"
@@ -249,13 +312,15 @@ def write_config(pkg: Path, include: Optional[Sequence[str]], key: str) -> Path:
 
 
 def run_vitest(pkg: Path, root: Path, args: Sequence[str], include: Optional[Sequence[str]], timeout: float,
-               env: Dict[str, str]) -> Tuple[Optional[int], str, str]:
-    """Run `vitest <args>` in `pkg` with the config of `write_config`. (exit code or None at the time limit, stdout,
-    stderr). The exit code is NO_TESTS when vitest found no test file."""
-    exe = vitest_bin(pkg, root)
+               env: Dict[str, str], exe: Optional[Path] = None) -> Tuple[Optional[int], str, str]:
+    """Run `vitest <args>` in `pkg` with the config of `write_config`: with `exe` (a `vitest.mjs`, see `runner`),
+    else the vitest of the package. (exit code or None at the time limit, stdout, stderr). The exit code is NO_TESTS
+    when vitest found no test file."""
+    own = vitest_bin(pkg, root)
+    exe = exe or own
     if exe is None:
         return 127, "", f"no vitest in the package {pkg.relative_to(root).as_posix() or '.'}: hpflow runs TypeScript tests with vitest"
-    config = write_config(pkg, include, digest("cfg", *args)[:12])
+    config = write_config(pkg, include, digest("cfg", *args)[:12], None if exe == own else exe)
     try:
         code, out, err = run_group([node(), str(exe), *args, "--config", config.name],
                                    pkg, timeout, env=env)
@@ -266,10 +331,14 @@ def run_vitest(pkg: Path, root: Path, args: Sequence[str], include: Optional[Seq
     return code, out, err
 
 
-def test_env(home: Optional[Path] = None) -> Dict[str, str]:
+def test_env(home: Optional[Path] = None, ts_dir: Optional[Path] = None) -> Dict[str, str]:
+    """The environment of a vitest run. `ts_dir` (the `typescript` package that hpflow uses) goes in
+    HPFLOW_TS_MODULE, so a repro of a function of `ts_helper.cjs` can load that file."""
     env = snippet_env(home) if home is not None else dict(os.environ)
     env.setdefault("NODE_ENV", "test")
     env["CI"] = "1"
+    if ts_dir is not None:
+        env["HPFLOW_TS_MODULE"] = str(ts_dir)
     return env
 
 
@@ -380,18 +449,18 @@ def run_repro(tree: Path, snippet: Path, file: Optional[str], home: Path, timeou
     if not file:
         return {"ok": False, "error": "no run", "message": "a TypeScript repro needs the file of its function", "before_run": True}
     root = tree.resolve()
-    pkg = package_dir(root, file)
-    if pkg is None:
-        return {"ok": False, "error": "no run", "message": no_package(root, file), "before_run": True}
     source_file = root / file
     try:
         original = source_file.read_bytes()
         text = original.decode("utf-8")
         ts_dir = find_typescript(repo or root, file)
+        pkg, exe = runner(root, repo, file)
         line = export_line(text, file, ts_dir)
         imports = helper({"cmd": "imports", "name": snippet.name, "text": snippet.read_text(encoding="utf-8")}, ts_dir)
     except (OSError, UnicodeDecodeError, Unavailable) as e:
         return {"ok": False, "error": "no run", "message": f"{file}: {e}", "before_run": True, "not_bound": True}
+    if exe is None:
+        return {"ok": False, "error": "no run", "message": no_runner(root, repo, file), "before_run": True}
     link_node_modules(root, repo, pkg)
     key = digest("repro", str(snippet.resolve()))[:12]
     module, test = repro_files(file, key)
@@ -404,10 +473,10 @@ def run_repro(tree: Path, snippet: Path, file: Optional[str], home: Path, timeou
             source_file.write_bytes(original + line.encode("utf-8"))
         with tempfile.TemporaryDirectory(prefix="hpflow-ts-") as tmp:
             result_file = Path(tmp) / "result.json"
-            env = test_env(home)
+            env = test_env(home, ts_dir)
             env["HPF_RESULT_FILE"] = str(result_file)
             rel = (folder / test).relative_to(pkg).as_posix()
-            code, out, err = run_vitest(pkg, root, ["run", rel], [rel], timeout + START_TIMEOUT, env)
+            code, out, err = run_vitest(pkg, root, ["run", rel], [rel], timeout + START_TIMEOUT, env, exe)
             if code is None and not result_file.exists():
                 return {"ok": False, "error": "time limit", "message": f"run() did not return in {timeout} seconds"}
             if not result_file.exists():
@@ -443,14 +512,24 @@ def test(tree: Path, repo: Optional[Path], file: str, tests: Sequence[str], rela
     the tests of the package that import the files `tests` (`vitest related`), with the config of the package as
     it is. With `whole`, each test of the package. The exit code: 0, NO_TESTS, or a failure."""
     root = tree.resolve()
-    pkg = package_dir(root, file)
-    if pkg is None:
-        print(f"hpflow: no package.json holds {file}", file=sys.stderr)
+    try:
+        ts_dir = find_typescript(repo or root, file)
+        pkg, exe = runner(root, repo, file)
+    except Unavailable as e:
+        print(f"hpflow: {e}", file=sys.stderr)
+        return 2
+    if exe is None:
+        print(f"hpflow: {no_runner(root, repo, file)}", file=sys.stderr)
+        return 2
+    outside = [t for t in tests if pkg not in (root / t).resolve().parents]
+    if outside:
+        print(f"hpflow: {', '.join(outside)} is not in the package of {file}", file=sys.stderr)
         return 2
     link_node_modules(root, repo, pkg)
     rel = [(root / t).relative_to(pkg).as_posix() for t in tests]
     args = ["run"] if whole else ["related", "--run", *rel] if related else ["run", *rel]
-    code, out, err = run_vitest(pkg, root, args, None if related or whole else rel, timeout, test_env())
+    code, out, err = run_vitest(pkg, root, args, None if related or whole else rel, timeout, test_env(None, ts_dir),
+                                exe)
     sys.stdout.write(out[-20000:])
     sys.stderr.write(err[-20000:])
     if code is None:
