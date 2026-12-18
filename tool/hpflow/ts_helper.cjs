@@ -143,6 +143,8 @@ function exportsOf(req) {
       continue;
     }
     const names = [];
+    // A `declare` statement has no value when the code runs.
+    if (ts.getCombinedModifierFlags(s) & ts.ModifierFlags.Ambient) continue;
     if ((ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s) || ts.isEnumDeclaration(s)) && s.name) {
       if (!isExported(s) && !(ts.isFunctionDeclaration(s) && !s.body)) names.push(s.name.text);
     } else if (ts.isVariableStatement(s) && !isExported(s)) {
@@ -181,6 +183,8 @@ const SWAPS = {
   "+=": ["-="], "-=": ["+="],
 };
 
+const OPERATOR_CHARS = "+-*/%<>=&|?!^~";
+
 function sites(req) {
   const sf = parse(req);
   const out = [];
@@ -194,7 +198,13 @@ function sites(req) {
       if (ts.isBinaryExpression(node)) {
         const op = node.operatorToken;
         const text = op.getText(sf);
-        for (const n of SWAPS[text] || []) out.push({a: op.getStart(sf), b: op.getEnd(), old: text, new: n});
+        const at = op.getStart(sf), to = op.getEnd();
+        // A space keeps the new operator apart from an operator beside it: `a*/x/` must not become the comment
+        // `a//x/`, and `a-+b` must not become `a++b`.
+        const pad = (c) => (OPERATOR_CHARS.includes(c || " ") ? " " : "");
+        for (const n of SWAPS[text] || []) {
+          out.push({a: at, b: to, old: text, new: pad(req.text[at - 1]) + n + pad(req.text[to])});
+        }
       } else if (node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword) {
         const text = node.getText(sf);
         out.push({a, b: node.getEnd(), old: text, new: text === "true" ? "false" : "true"});
@@ -209,7 +219,7 @@ function sites(req) {
   }
   visit(sf);
   out.sort((x, y) => x.a - y.a || (x.new < y.new ? -1 : 1));
-  // A swap can give code that does not parse (`a-+b` becomes `a++b`). Such a mutant is not a mutant of the code.
+  // A mutant that does not parse is not a mutant of the code.
   if (sf.parseDiagnostics.length) return out;
   return out.filter((m) => parse({name: req.name, text: req.text.slice(0, m.a) + m.new + req.text.slice(m.b)})
     .parseDiagnostics.length === 0);

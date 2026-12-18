@@ -306,7 +306,9 @@ class HelperTest(unittest.TestCase):
     def test_each_mutant_parses(self):
         mutants, sites = ts.mutant_files("function f(a, b) {\n  return a-+b;\n}\n", "a.ts", "f", 10, 0, 1, TS_DIR)
         self.assertTrue(all(ts.parses(m["source"], "a.ts", TS_DIR) for m in mutants))
-        self.assertEqual(sites, 0)
+        self.assertEqual([(m["desc"], m["source"].splitlines()[1]) for m in mutants],
+                         [("line 2: - -> +", "  return a+ +b;")])
+        self.assertEqual(sites, 1)
         mutants, sites = ts.mutant_files("function f(a, b) {\n  return a - b;\n}\n", "a.ts", "f", 10, 0, 1, TS_DIR)
         self.assertEqual(sites, 1)
 
@@ -328,6 +330,15 @@ class HelperTest(unittest.TestCase):
     def test_a_not_after_a_keyword_keeps_the_keyword(self):
         mutants, _ = ts.mutant_files("export function f(x) {\n  return!x;\n}\n", "a.ts", "f", 10, 0, 1, TS_DIR)
         self.assertEqual([m["source"].splitlines()[1] for m in mutants], ["  return x;"])
+
+    def test_a_swap_next_to_a_regular_expression_makes_no_comment(self):
+        mutants, _ = ts.mutant_files("export function f(a) {\n  return a*/x/.lastIndex;\n}\n", "a.ts", "f", 10, 0, 1,
+                                     TS_DIR)
+        self.assertEqual([m["source"].splitlines()[1] for m in mutants], ["  return a/ /x/.lastIndex;"])
+
+    def test_a_declared_name_gets_no_export(self):
+        text = "declare const x: number;\ndeclare class K {}\nconst y = 1;\nexport function f() { return y; }\n"
+        self.assertEqual(ts.export_line(text, "m.ts", TS_DIR), "\nexport { y as __hpflow_y };\n")
 
     def test_a_type_gives_no_mutant(self):
         text = "export function f(x: number) {\n  const y: 0 = 0;\n  const z = x as unknown as true;\n  return y > z;\n}\n"

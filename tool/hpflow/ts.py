@@ -167,7 +167,7 @@ def mutant_files(text: str, name: str, fn_name: str, limit: int, seed: int, nth:
     out = []
     for a, b, old, new in chosen:
         line = text.count("\n", 0, a) + 1
-        out.append({"desc": f"line {line}: {old} -> {new or '(none)'}", "source": text[:a] + new + text[b:]})
+        out.append({"desc": f"line {line}: {old} -> {new.strip() or '(none)'}", "source": text[:a] + new + text[b:]})
     return out, len(sites)
 
 
