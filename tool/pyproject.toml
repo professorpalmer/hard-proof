@@ -33,3 +33,6 @@ hpf = "hpflow.cli:main"
 
 [tool.setuptools]
 packages = ["hpflow", "hpflow.proof"]
+
+[tool.setuptools.package-data]
+hpflow = ["ts_helper.cjs"]

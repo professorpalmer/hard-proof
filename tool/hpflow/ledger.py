@@ -89,6 +89,7 @@ def tree_reader(root: Path) -> Reader:
             return (root / rel).read_bytes().decode("utf-8", errors="replace")
         except OSError:
             return None
+    read.root = root  # type: ignore[attr-defined]
     return read
 
 
@@ -97,6 +98,7 @@ def commit_reader(repo: Path, commit: str) -> Reader:
         code, out = git(repo, "show", f"{commit}:{rel}")
         # `git` keeps a byte that is not UTF-8 as a surrogate escape. As in `tree_reader`, it becomes U+FFFD.
         return out.encode("utf-8", "surrogateescape").decode("utf-8", errors="replace") if code == 0 else None
+    read.root = repo  # type: ignore[attr-defined]
     return read
 
 
@@ -104,7 +106,8 @@ def current_hash(row: Dict[str, Any], read: Reader) -> Optional[str]:
     file, name = split_function(str(row.get("function") or ""))
     text = read(file)
     nth = row.get("nth") if isinstance(row.get("nth"), int) and row.get("nth") > 0 else 1
-    return source_hash(lang_function_source(file, text, name, nth)) if text is not None else None
+    # `root` of a reader: the folder whose installed tools parse the file (the `typescript` package).
+    return source_hash(lang_function_source(file, text, name, nth, getattr(read, "root", None))) if text is not None else None
 
 
 def effective(row: Dict[str, Any], read: Reader) -> Dict[str, Any]:

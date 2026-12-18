@@ -1,0 +1,206 @@
+// The parse step of hpflow for TypeScript and JavaScript. hpflow (hpflow/ts.py) runs it with node and sends one
+// JSON request on stdin: {"cmd": "functions" | "parses" | "sites" | "exports", "name": file name, "text": source,
+// "at": offset, "to": offset}. It writes one JSON answer on stdout. Offsets are UTF-16 code units, as in JavaScript.
+// HPFLOW_TS_MODULE names the folder of the `typescript` package that parses.
+"use strict";
+
+const ts = require(process.env.HPFLOW_TS_MODULE);
+
+function kindOf(name) {
+  const n = name.toLowerCase();
+  if (n.endsWith(".tsx")) return ts.ScriptKind.TSX;
+  if (n.endsWith(".jsx")) return ts.ScriptKind.JSX;
+  if (/\.[cm]?js$/.test(n)) return ts.ScriptKind.JS;
+  return ts.ScriptKind.TS;
+}
+
+function parse(req) {
+  return ts.createSourceFile(req.name, req.text, ts.ScriptTarget.Latest, true, kindOf(req.name));
+}
+
+function nameText(node, sf) {
+  if (!node) return null;
+  if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) return node.text;
+  if (ts.isStringLiteral(node) || ts.isNumericLiteral(node)) return node.text;
+  if (ts.isComputedPropertyName(node)) return "[" + node.expression.getText(sf) + "]";
+  return node.getText(sf);
+}
+
+function isFunctionLike(node) {
+  return ts.isArrowFunction(node) || ts.isFunctionExpression(node);
+}
+
+// A call that wraps a component or a handler: memo(() => ...), forwardRef(function (...) {...}), useCallback(...).
+// The function is its first argument that is a function.
+function wrapped(expr) {
+  while (expr && (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isSatisfiesExpression(expr)
+                  || ts.isTypeAssertionExpression(expr) || ts.isNonNullExpression(expr))) {
+    expr = expr.expression;
+  }
+  if (!expr) return null;
+  if (isFunctionLike(expr)) return expr;
+  if (ts.isCallExpression(expr)) {
+    for (const a of expr.arguments) {
+      const f = wrapped(a);
+      if (f) return f;
+    }
+  }
+  return null;
+}
+
+function functions(req) {
+  const sf = parse(req);
+  const out = [];
+  // `span` is the node whose text is the definition (with `export` and decorators), `fn` the function with the body.
+  function add(name, span, fn) {
+    if (!fn.body) return; // An overload or an abstract method has no body.
+    out.push({function: name, at: span.getStart(sf), to: span.getEnd(), body: fn.body.getStart(sf)});
+  }
+  function members(cls, prefix) {
+    for (const m of cls.members) {
+      const n = nameText(m.name, sf);
+      if (ts.isMethodDeclaration(m) || ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m)) {
+        add(prefix + n, m, m);
+      } else if (ts.isConstructorDeclaration(m)) {
+        add(prefix + "constructor", m, m);
+      } else if (ts.isPropertyDeclaration(m) && m.initializer) {
+        const f = wrapped(m.initializer);
+        if (f) add(prefix + n, m, f);
+      }
+    }
+  }
+  function objectMembers(obj, prefix) {
+    for (const p of obj.properties) {
+      const n = nameText(p.name, sf);
+      if (ts.isMethodDeclaration(p) || ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) {
+        add(prefix + n, p, p);
+      } else if (ts.isPropertyAssignment(p)) {
+        const f = wrapped(p.initializer);
+        if (f) add(prefix + n, p, f);
+        else if (ts.isObjectLiteralExpression(p.initializer)) objectMembers(p.initializer, prefix + n + ".");
+      }
+    }
+  }
+  function statements(list, prefix) {
+    for (const s of list) {
+      if (ts.isFunctionDeclaration(s)) {
+        add(prefix + (s.name ? s.name.text : "default"), s, s);
+      } else if (ts.isClassDeclaration(s)) {
+        members(s, prefix + (s.name ? s.name.text : "default") + ".");
+      } else if (ts.isVariableStatement(s)) {
+        const decls = s.declarationList.declarations;
+        for (const d of decls) {
+          if (!ts.isIdentifier(d.name) || !d.initializer) continue;
+          // With one declaration the statement is the span, so `export const f = ...` starts at `export`.
+          const span = decls.length === 1 ? s : d;
+          const f = wrapped(d.initializer);
+          if (f) add(prefix + d.name.text, span, f);
+          else if (ts.isObjectLiteralExpression(d.initializer)) objectMembers(d.initializer, prefix + d.name.text + ".");
+          else if (ts.isClassExpression(d.initializer)) members(d.initializer, prefix + d.name.text + ".");
+        }
+      } else if (ts.isExportAssignment(s)) {
+        const f = wrapped(s.expression);
+        if (f) add(prefix + "default", s, f);
+        else if (ts.isObjectLiteralExpression(s.expression)) objectMembers(s.expression, prefix + "default.");
+      } else if (ts.isModuleDeclaration(s) && s.body && ts.isModuleBlock(s.body)) {
+        statements(s.body.statements, prefix + nameText(s.name, sf) + ".");
+      }
+    }
+  }
+  statements(sf.statements, "");
+  return out;
+}
+
+// The names of the top-level declarations that the file does not export. A repro imports one of them as
+// `__hpflow_<name>` after hpflow adds an export line for it.
+function exportsOf(req) {
+  const sf = parse(req);
+  const exported = new Set();
+  const local = [];
+  const isExported = (s) => (ts.getCombinedModifierFlags(s) & ts.ModifierFlags.Export) !== 0;
+  for (const s of sf.statements) {
+    if (ts.isExportDeclaration(s) && s.exportClause && ts.isNamedExports(s.exportClause) && !s.moduleSpecifier) {
+      for (const e of s.exportClause.elements) exported.add((e.propertyName || e.name).text);
+      continue;
+    }
+    const names = [];
+    if ((ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s) || ts.isEnumDeclaration(s)) && s.name) {
+      if (!isExported(s) && !(ts.isFunctionDeclaration(s) && !s.body)) names.push(s.name.text);
+    } else if (ts.isVariableStatement(s) && !isExported(s)) {
+      for (const d of s.declarationList.declarations) if (ts.isIdentifier(d.name)) names.push(d.name.text);
+    }
+    local.push(...names);
+  }
+  return [...new Set(local)].filter((n) => !exported.has(n));
+}
+
+// The named imports of a repro from a relative path: [{spec, names}]. `default` names a default import. A name that
+// the module does not export is `undefined` after a transform, so hpflow checks each name before the run.
+function importsOf(req) {
+  const sf = parse(req);
+  const out = [];
+  for (const s of sf.statements) {
+    if (!ts.isImportDeclaration(s) || !ts.isStringLiteral(s.moduleSpecifier)) continue;
+    const spec = s.moduleSpecifier.text;
+    const clause = s.importClause;
+    if (!spec.startsWith(".") || !clause || clause.isTypeOnly) continue;
+    const names = [];
+    if (clause.name) names.push("default");
+    if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+      for (const e of clause.namedBindings.elements) if (!e.isTypeOnly) names.push((e.propertyName || e.name).text);
+    }
+    if (names.length) out.push({spec, names});
+  }
+  return out;
+}
+
+// The mutation sites of the function in [at, to): each operator, boolean and small number that a test must see.
+const SWAPS = {
+  "===": ["!=="], "!==": ["==="], "==": ["!="], "!=": ["=="],
+  "<": ["<=", ">="], "<=": ["<", ">"], ">": [">=", "<="], ">=": [">", "<"],
+  "&&": ["||"], "||": ["&&"], "??": ["||"], "+": ["-"], "-": ["+"], "*": ["/"], "/": ["*"], "%": ["*"],
+  "+=": ["-="], "-=": ["+="],
+};
+
+function sites(req) {
+  const sf = parse(req);
+  const out = [];
+  function visit(node) {
+    const a = node.getStart(sf);
+    if (node.getEnd() <= req.at || a >= req.to) return;
+    if (a >= req.at && node.getEnd() <= req.to) {
+      if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken;
+        const text = op.getText(sf);
+        for (const n of SWAPS[text] || []) out.push({a: op.getStart(sf), b: op.getEnd(), old: text, new: n});
+      } else if (node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword) {
+        const text = node.getText(sf);
+        out.push({a, b: node.getEnd(), old: text, new: text === "true" ? "false" : "true"});
+      } else if (ts.isNumericLiteral(node) && /^[0-9]+$/.test(node.text)) {
+        out.push({a, b: node.getEnd(), old: node.getText(sf), new: node.text === "0" ? "1" : "0"});
+      } else if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
+        // `!x` becomes `x`: the `!` goes.
+        out.push({a, b: a + 1, old: "!", new: ""});
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+  out.sort((x, y) => x.a - y.a || (x.new < y.new ? -1 : 1));
+  return out;
+}
+
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { input += c; });
+process.stdin.on("end", () => {
+  const req = JSON.parse(input);
+  let answer;
+  if (req.cmd === "functions") answer = functions(req);
+  else if (req.cmd === "parses") answer = parse(req).parseDiagnostics.length === 0;
+  else if (req.cmd === "sites") answer = sites(req);
+  else if (req.cmd === "exports") answer = exportsOf(req);
+  else if (req.cmd === "imports") answer = importsOf(req);
+  else throw new Error("unknown command " + req.cmd);
+  process.stdout.write(JSON.stringify(answer));
+});

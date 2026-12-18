@@ -17,7 +17,7 @@ import threading
 import tokenize
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from . import adapters, briefs, lang, ledger, mutation, outside, slot
@@ -70,6 +70,12 @@ class Context:
         if not a:
             raise UsageError(f"no audit in {self.out}: run `init` first")
         return a
+
+    def repo(self) -> Optional[Path]:
+        """The repository of the audit: its installed tools (`node_modules`) serve each tree of the audit. None with
+        no audit.json: a repro of Python or Rust does not read it."""
+        a = read_json(self.out / "audit.json")
+        return Path(a["repo"]) if a and a.get("repo") else None
 
     def python(self) -> str:
         """The Python of the project that runs the repros. A usage error when audit.json has none that runs."""
@@ -265,15 +271,23 @@ def init_locked(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], p
         paths += [d for d in rust_build_paths(root, commit)[0] if d not in paths]
         if present("Cargo.toml") and present("src") and "src" not in paths:
             paths.append("src")
+        # The top-level folders with a node package (TypeScript or JavaScript), and `src` of a package at the root.
+        paths += [d for d in node_build_paths(root, commit, [])[0] if d not in paths]
+        if present("package.json") and present("src") and "src" not in paths:
+            paths.append("src")
         # Check before the extra paths: they hold no package, so an audit of only them reviews no code.
         if not paths:
             raise UsageError("no package folder (a folder with __init__.py at the top level or below --import-root, "
-                             "or a folder with a Rust crate) found: give --paths, and --import-root for a layout such as src/")
+                             "a folder with a Rust crate, or a folder with a package.json) found: give --paths, and "
+                             "--import-root for a layout such as src/")
         paths += [p for p in EXTRA_PATHS if present(p) and p not in paths]
     # The paths whose changes are targets. The snapshot also needs the files of a cargo build: each crate folder of
     # the workspace and its manifest files. They are not targets unless the paths name them.
     review_paths = list(paths)
     folders, files = rust_build_paths(root, commit)
+    # A test run of a node package reads its package.json, tsconfig and vitest config, also when the paths name only
+    # its `src` folder.
+    files += node_build_paths(root, commit, review_paths)[1]
     paths += [p for p in folders + files if not any(p == q or p.startswith(q + "/") for q in paths)]
     kept_python = None
     if python is None and old and old.get("commit") == commit and old.get("python"):
@@ -377,6 +391,33 @@ def rust_build_paths(root: Path, commit: str) -> Tuple[List[str], List[str]]:
         return [], []
     tops = {n.split("/", 1)[0] for n in names if n}
     files = [f for f in CARGO_ROOT_FILES if f in names or f in tops]
+    return folders, files
+
+
+# The files of a node package that a test run or a parse reads, beside its package.json.
+NODE_BUILD_FILES = ("package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+                    "pnpm-workspace.yaml", ".npmrc", "jsconfig.json", "babel.config.js", "babel.config.json", ".babelrc")
+NODE_BUILD_PREFIXES = ("tsconfig", "vitest.config.", "vite.config.", "vitest.workspace.", "vitest.setup.")
+
+
+def node_build_paths(root: Path, commit: str, review: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """(the top-level folders that hold a package.json, the build files of each package that holds a path of
+    `review` or such a folder) of a commit: package.json, lock files, tsconfig files and vitest config. A test run of
+    a package reads them, so the snapshot needs them. ([], []) with no package.json."""
+    code, listing = git(root, "ls-tree", "-r", "-z", "--name-only", commit)
+    names = listing.split("\0") if code == 0 else []
+    packages = sorted({str(PurePosixPath(n).parent) for n in names if PurePosixPath(n).name == "package.json"})
+    if not packages:
+        return [], []
+    folders = sorted(p for p in packages if p != "." and "/" not in p)
+    held = list(review) + folders
+    # A package holds a path when the path is in its folder. The root package holds each path.
+    used = {p for p in packages if p == "." or any(h == p or h.startswith(p + "/") for h in held)}
+    files = []
+    for n in names:
+        parent, base = str(PurePosixPath(n).parent), PurePosixPath(n).name
+        if parent in used and (base in NODE_BUILD_FILES or base.startswith(NODE_BUILD_PREFIXES)):
+            files.append(n)
     return folders, files
 
 
@@ -659,17 +700,28 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
                     skipped.append({"file": f["new"], "function": None, "reason": f"{UNREAD_REASON} ({name})",
                                     "lines": [list(r) for r in f["new_ranges"]]})
                 continue
+            missing = lang.of(path).unavailable(path, repo)
+            if missing:
+                # The tool that reads the file is not here: the code is not reviewed, so the gate does not pass on it.
+                # A deleted file and a test file hold no code under audit, and the extra paths are context, as for a
+                # language that hpflow does not read.
+                if not f["new"] or is_test_file(path) or in_paths(path, list(EXTRA_PATHS)):
+                    continue
+                skipped.append({"file": path, "function": None,
+                                "reason": f"{UNREAD_REASON} on this machine ({lang.of(path).title}): {missing}",
+                                "lines": [list(r) for r in f["new_ranges"]]})
+                continue
             new_text = git_source(repo, b, f["new"]) if f["new"] else ""
-            if f["new"] and not lang.parses(path, new_text):
+            if f["new"] and not lang.parses(path, new_text, repo):
                 # Not "removed": the functions can still be there, and no function of the file can be a target.
                 # A test file is never a target, so its reason stays "test file" (it holds no code under audit).
                 reason = "test file" if is_test_file(path) else "the file does not parse at the end of the range"
                 skipped.append({"file": path, "function": None, "reason": reason})
                 continue
-            new_fns = lang.functions_of(path, new_text) if f["new"] else []
+            new_fns = lang.functions_of(path, new_text, repo) if f["new"] else []
             old_text = git_source(repo, a, f["old"]) if f["old"] else ""
-            old_fns = lang.functions_of(f["old"] or path, old_text)
-            old_parsed = lang.parses(f["old"] or path, old_text)
+            old_fns = lang.functions_of(f["old"] or path, old_text, repo)
+            old_parsed = lang.parses(f["old"] or path, old_text, repo)
             # The change touched a function of the new file when a hunk added a line to it, when a hunk removed a
             # line from the definition that it had before, or when it now holds an old line from outside that
             # definition (a removed `def` line joins the body of the next function to it).
@@ -728,11 +780,14 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             if not path.is_file():
                 raise UsageError(f"{file} is not in the snapshot {ctx.src}")
             text = source_text(path)
-            if name is None and not lang.parses(file, text):
+            missing = lang.of(file).unavailable(file, repo) if lang.of(file) else None
+            if missing:
+                raise UsageError(f"hpflow cannot read {file} on this machine: {missing}")
+            if name is None and not lang.parses(file, text, repo):
                 # As `--changed` does: the user must see that the named file is not in the review.
                 skipped.append({"file": file, "function": None, "reason": "the file does not parse"})
                 continue
-            fns = lang.functions_of(file, text)
+            fns = lang.functions_of(file, text, repo)
             if name is None:
                 fns = [fn for fn in fns if not fn.get("test")]
             if name is not None:
@@ -795,7 +850,8 @@ def unsteady(ctx: Context, tree: Optional[Path], snippet: Path, python: str, rep
     change from run to run. Such a result cannot show later that the code changed. (The hash seed is fixed, see
     `snippet_env`, so the repr of a set of strings is steady.)"""
     with slot.held(ctx.out, tree) as here:
-        again = run_repro(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root, file=file)
+        again = run_repro(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root, file=file,
+                          repo=ctx.repo())
     if again.get("ok") and again.get("result") == first["result"]:
         return None
     second = again.get("result") if again.get("ok") else again.get("error")
@@ -820,7 +876,8 @@ def repro_grade(ctx: Context, snippet: Path, python: str, repro_timeout: float, 
     if not snippet.exists():
         return {"grade": 0, "reason": "no repro file"}
     with slot.held(ctx.out) as here:
-        got = run_repro(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root, file=file)
+        got = run_repro(here, snippet, ctx.home, python, timeout=repro_timeout, import_root=import_root, file=file,
+                        repo=ctx.repo())
     # The later steps compare a new run with this result.
     reason = unsteady(ctx, None, snippet, python, repro_timeout, import_root, got, file) if got.get("ok") else None
     if got.get("ok"):
@@ -1015,7 +1072,7 @@ def place_claim(ctx: Context, audit: Dict[str, Any], e: Dict[str, Any]) -> Tuple
     path = ctx.src / file
     if not in_paths(file, review_paths(audit)) or not path.is_file():
         return None, "the file is not in the snapshot of the audit (paths: " + ", ".join(review_paths(audit)) + ")"
-    fns = [fn for fn in lang.functions_of(file, source_text(path)) if not fn.get("test")]
+    fns = [fn for fn in lang.functions_of(file, source_text(path), Path(audit["repo"])) if not fn.get("test")]
     name, line = e["function"], e["line"]
     # A tool can give a method with no class name, so a name fits its exact match and each method with that name.
     named = [fn for fn in fns if fn["function"] == name or fn["function"].endswith("." + name)] if name else []
@@ -2016,7 +2073,7 @@ def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, A
         first = k.get("first_kill") or {}
         rows.append({
             "id": f"{audit['commit'][:12]}-{b['id']}", "bug": b["id"], "function": spec,
-            "nth": nth, "source_hash": source_hash(lang.function_source(r["file"], text, b["function"], nth)),
+            "nth": nth, "source_hash": source_hash(lang.function_source(r["file"], text, b["function"], nth, Path(audit["repo"]))),
             "test_file": r["test_file"], "test_command": command,
             "red": {"command": command, "exit_code": red.get("exit_code"), "output_digest": red.get("output_digest"),
                     "on": f"the code of {r['base'][:12]} before the fix"},
@@ -2631,7 +2688,8 @@ def cmd_gate(ctx: Context, ref: Optional[str], repro_timeout: float, allow_parti
                 with slot.held(ctx.out, tree) as here:
                     got = run_repro(here, Path(rp["path"]), ctx.home, python, timeout=repro_timeout,
                                     import_root=import_root,
-                                    also=[ctx.out / slot.SNAPSHOT / import_root] if has_snapshot else (), file=b["file"])
+                                    also=[ctx.out / slot.SNAPSHOT / import_root] if has_snapshot else (), file=b["file"],
+                                    repo=ctx.repo())
                 state = repro_state(got, rp["result_now"], rp.get("result_flags"))
                 if state == "new" and got.get("ok") and not has_snapshot:
                     # An audit folder with no snapshot has only the new commit, so there the second run is the

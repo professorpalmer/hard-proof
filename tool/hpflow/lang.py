@@ -10,12 +10,15 @@ from pathlib import PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
 # The languages that hpflow reads: a target finder, a repro runner and briefs for each.
-READ = {".py": "python", ".rs": "rust"}
+READ = {".py": "python", ".rs": "rust",
+        ".ts": "typescript", ".tsx": "typescript", ".mts": "typescript", ".cts": "typescript",
+        ".js": "typescript", ".jsx": "typescript", ".mjs": "typescript", ".cjs": "typescript"}
+
+# A declaration file of TypeScript holds no code.
+DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 
 # Programming languages that hpflow does not read. A changed file with one of these extensions is code with no review.
 UNREAD = {
-    ".ts": "TypeScript", ".tsx": "TypeScript", ".mts": "TypeScript", ".cts": "TypeScript",
-    ".js": "JavaScript", ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
     ".vue": "Vue", ".svelte": "Svelte",
     ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".kts": "Kotlin", ".scala": "Scala", ".groovy": "Groovy",
     ".swift": "Swift", ".m": "Objective-C", ".mm": "Objective-C",
@@ -37,7 +40,10 @@ def suffix(path: str) -> str:
 
 
 def language_of(path: str) -> Optional[str]:
-    """The language that hpflow reads in the file `path` ("python", "rust"), or None."""
+    """The language that hpflow reads in the file `path` ("python", "rust", "typescript"), or None. A declaration
+    file of TypeScript (`.d.ts`) holds no code."""
+    if PurePosixPath(path).name.lower().endswith(DECLARATION_SUFFIXES):
+        return None
     return READ.get(suffix(path))
 
 
@@ -45,9 +51,6 @@ def unread_language(path: str) -> Optional[str]:
     """The name of the programming language of `path` when hpflow does not read it, else None. Data, documentation,
     pictures and lock files give None. A declaration file of TypeScript (`.d.ts`) holds no code."""
     if suffix(path) in READ:
-        return None
-    name = PurePosixPath(path).name.lower()
-    if name.endswith((".d.ts", ".d.mts", ".d.cts")):
         return None
     return UNREAD.get(suffix(path))
 
@@ -335,7 +338,124 @@ class Rust(Language):
                            rust.test_filter(test_file)])
 
 
-LANGUAGES: Dict[str, Language] = {"python": Python(), "rust": Rust()}
+class TypeScript(Language):
+    """TypeScript and JavaScript (`.ts`, `.tsx`, `.js`, `.jsx` and the module forms), React components included. See
+    `hpflow/ts.py`."""
+
+    name, title, repro_suffix = "typescript", "TypeScript, JavaScript", ".ts"
+
+    @property
+    def build_timeout(self) -> float:  # type: ignore[override]
+        from . import ts
+        return ts.START_TIMEOUT
+
+    def _ts_dir(self, path: str, repo: Any) -> Any:
+        from . import ts
+        return ts.find_typescript(repo, path)
+
+    def unavailable(self, path, repo):
+        from . import ts
+        try:
+            self._ts_dir(path, repo)
+            ts.node()
+        except ts.Unavailable as e:
+            return str(e)
+        return None
+
+    def functions_of(self, path, text, repo=None):
+        from . import ts
+        try:
+            return ts.functions_of(text, path, self._ts_dir(path, repo))
+        except ts.Unavailable:
+            return []
+
+    def parses(self, path, text, repo=None):
+        from . import ts
+        try:
+            return ts.parses(text, path, self._ts_dir(path, repo))
+        except ts.Unavailable:
+            return False
+
+    def function_source(self, path, text, name, nth=1, repo=None):
+        from . import ts
+        try:
+            return ts.function_source(text, path, name, nth, self._ts_dir(path, repo))
+        except ts.Unavailable:
+            return None
+
+    def brief(self, text: str) -> str:
+        from .briefs import TS_PARTS
+        for old, new in TS_PARTS:
+            text = text.replace(old, new)
+        return text
+
+    def run_repro(self, tree, snippet, file, home, python, timeout, import_root, also, repo=None):
+        from . import ts
+        return ts.run_repro(tree, snippet, file, home, timeout, repo)
+
+    def mutants(self, path, source, name, limit, seed, nth, repo=None):
+        # Each mutant is a new vitest start, so the limit is lower. The sites come from the syntax tree, so each
+        # mutant parses: no mutant is invalid.
+        from . import ts
+        limit = min(limit, ts.MUTANT_LIMIT)
+        try:
+            mutants, sites = ts.mutant_files(source, path, name, limit, seed, nth, self._ts_dir(path, repo))
+        except ts.Unavailable as e:
+            raise ValueError(str(e))
+        return mutants, sites, limit, None
+
+    def test_file(self, file, tests_dir, slug, tree=None):
+        from . import ts
+        return ts.test_file_for(file)
+
+    def fix_spec(self, out, info, audit):
+        """The shell command that runs vitest in the package of the fixed file (`ts_test.py` of the info folder, then
+        the file and the tests), with the `node_modules` of the repository."""
+        import sys
+        from .commands import WINDOWS, check_script
+        from .common import shell_quote
+        (info / "ts_test.py").write_text(check_script(info, "hpflow.ts", ["test"]), encoding="utf-8")
+        utf8 = " -X utf8" if WINDOWS else ""
+        command = (f"{shell_quote(sys.executable)}{utf8} {shell_quote(str(info / 'ts_test.py'))} "
+                   f"--repo {shell_quote(str(audit['repo']))}")
+        return {"language": "typescript", "ts_test": command, "repo": str(audit["repo"])}
+
+    def fix_brief_fields(self, spec, audit, file, test_file):
+        return {"test_run": self.test_command(spec, file, [test_file]), "module_line": ""}
+
+    def is_source(self, path):
+        from . import ts
+        low = path.lower()
+        return low.endswith(ts.SUFFIXES) and not low.endswith(DECLARATION_SUFFIXES) and not is_test_path(path)
+
+    def test_command(self, spec, file, tests):
+        from .common import shell_quote
+        return " ".join([spec["ts_test"], shell_quote(file), *(shell_quote(t) for t in tests)])
+
+    def red_failed(self, red):
+        # No test ran: the new test file was not found, which does not show the bug.
+        from . import ts
+        return red["exit_code"] not in (0, ts.NO_TESTS, None) or bool(red.get("timed_out"))
+
+    def suite_problems(self, spec, tree, files, test_file, run_tests):
+        """Run the tests of the package that import a changed file (`vitest related`). No such test is no failure."""
+        from . import ts
+        from .common import run_group, shell_quote
+        sources = [f for f in dict.fromkeys(files) if (tree / f).is_file()]
+        if not sources:
+            return [], []
+        command = " ".join([spec["ts_test"], "--related", shell_quote(spec["file"]), *(shell_quote(f) for f in sources)])
+        code, out, err = run_group(command, tree, int(1500 + ts.START_TIMEOUT), shell=True)
+        if code not in (0, ts.NO_TESTS):
+            return ["tests of the repository fail after the change:\n" + (out + err)[-2000:]], []
+        return [], []
+
+    def ledger_command(self, audit, file, test_file, tree):
+        from . import ts
+        return ts.ledger_command(tree, file, test_file)
+
+
+LANGUAGES: Dict[str, Language] = {"python": Python(), "rust": Rust(), "typescript": TypeScript()}
 
 
 def of(path: str) -> Optional[Language]:

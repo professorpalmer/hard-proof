@@ -223,6 +223,11 @@ def language(spec: Dict[str, Any]) -> lang.Language:
     return lang.named(spec.get("language"))
 
 
+def spec_repo(spec: Dict[str, Any]) -> Optional[Path]:
+    """The repository of the audit, whose installed tools serve the trees of the check (`Language.fix_spec`)."""
+    return Path(spec["repo"]) if spec.get("repo") else None
+
+
 def test_command(spec: Dict[str, Any], tests: List[str]) -> str:
     return language(spec).test_command(spec, spec["file"], tests)
 
@@ -359,7 +364,8 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                 # The worktree runs in the slot. Other fix checks wait for the lock of the slot in turn.
                 with slot.held(out, tree, paths) as here:
                     drop_caches(here, snap)
-                    got = run_repro(here, repro, home, python, import_root=import_root, also=also, file=spec["file"])
+                    got = run_repro(here, repro, home, python, import_root=import_root, also=also, file=spec["file"],
+                                    repo=spec_repo(spec))
                 state = repro_state(got, r["result_now"], r.get("result_flags"))
                 again = None
                 # A raised error is checked too: an error of the environment also comes on the unchanged snapshot.
@@ -367,7 +373,8 @@ def check(info: Path, tree: Path) -> Dict[str, Any]:
                     # As in the release gate: a result that changes from run to run is new on each run, so the
                     # snapshot must still give the stored result.
                     with slot.held(out) as here:
-                        again = run_repro(here, repro, home, python, import_root=import_root, file=spec["file"])
+                        again = run_repro(here, repro, home, python, import_root=import_root, file=spec["file"],
+                                          repo=spec_repo(spec))
             except (OSError, UsageError) as e:
                 problems.append(f"bug {b['id']}: the repro {r['file']} cannot run in the slot {out / slot.SLOT} "
                                 f"({type(e).__name__}: {str(e)[:200]})")
@@ -453,7 +460,7 @@ def test_strength(spec: Dict[str, Any], tree: Path) -> Dict[str, Any]:
     for name, nth in functions:
         k = mutation.kill_check(tree, spec["file"], name, command, int(cfg.get("limit") or mutation.DEFAULT_LIMIT),
                                 int(cfg.get("seed", mutation.DEFAULT_SEED)),
-                                timeout + build, nth=nth)
+                                timeout + build, nth=nth, repo=spec_repo(spec))
         kills.append(k)
         valid = k["killed"] + k["survived"]
         if k.get("error"):
