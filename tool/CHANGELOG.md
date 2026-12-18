@@ -1,6 +1,6 @@
 # Changelog of hpflow
 
-## Unreleased
+## 0.10.1 (2026-12-18)
 
 - A repro that puts the copy of the audited source beside it first on
   `sys.path` now runs on the tree under check. A worker can write
