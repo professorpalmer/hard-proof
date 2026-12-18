@@ -32,13 +32,19 @@ function isFunctionLike(node) {
   return ts.isArrowFunction(node) || ts.isFunctionExpression(node);
 }
 
-// A call that wraps a component or a handler: memo(() => ...), forwardRef(function (...) {...}), useCallback(...).
-// The function is its first argument that is a function.
-function wrapped(expr) {
+// The expression in parentheses, `as`, `satisfies`, `<T>` and `!`: `{ m() {} } as const` is an object.
+function unwrap(expr) {
   while (expr && (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isSatisfiesExpression(expr)
                   || ts.isTypeAssertionExpression(expr) || ts.isNonNullExpression(expr))) {
     expr = expr.expression;
   }
+  return expr;
+}
+
+// A call that wraps a component or a handler: memo(() => ...), forwardRef(function (...) {...}), useCallback(...).
+// The function is its first argument that is a function.
+function wrapped(expr) {
+  expr = unwrap(expr);
   if (!expr) return null;
   if (isFunctionLike(expr)) return expr;
   if (ts.isCallExpression(expr)) {
@@ -80,7 +86,9 @@ function functions(req) {
       } else if (ts.isPropertyAssignment(p)) {
         const f = wrapped(p.initializer);
         if (f) add(prefix + n, p, f);
-        else if (ts.isObjectLiteralExpression(p.initializer)) objectMembers(p.initializer, prefix + n + ".");
+        else if (ts.isObjectLiteralExpression(unwrap(p.initializer))) {
+          objectMembers(unwrap(p.initializer), prefix + n + ".");
+        }
       }
     }
   }
@@ -97,14 +105,15 @@ function functions(req) {
           // With one declaration the statement is the span, so `export const f = ...` starts at `export`.
           const span = decls.length === 1 ? s : d;
           const f = wrapped(d.initializer);
+          const value = unwrap(d.initializer);
           if (f) add(prefix + d.name.text, span, f);
-          else if (ts.isObjectLiteralExpression(d.initializer)) objectMembers(d.initializer, prefix + d.name.text + ".");
-          else if (ts.isClassExpression(d.initializer)) members(d.initializer, prefix + d.name.text + ".");
+          else if (ts.isObjectLiteralExpression(value)) objectMembers(value, prefix + d.name.text + ".");
+          else if (ts.isClassExpression(value)) members(value, prefix + d.name.text + ".");
         }
       } else if (ts.isExportAssignment(s)) {
         const f = wrapped(s.expression);
         if (f) add(prefix + "default", s, f);
-        else if (ts.isObjectLiteralExpression(s.expression)) objectMembers(s.expression, prefix + "default.");
+        else if (ts.isObjectLiteralExpression(unwrap(s.expression))) objectMembers(unwrap(s.expression), prefix + "default.");
       } else if (ts.isModuleDeclaration(s)) {
         // `namespace A.B { }` is a declaration of A whose body is the declaration of B.
         let name = nameText(s.name, sf);

@@ -353,6 +353,13 @@ class HelperTest(unittest.TestCase):
         mutants, _ = ts.mutant_files("export function f(a, b) {\n  return a-!--b;\n}\n", "a.ts", "f", 10, 0, 1, TS_DIR)
         self.assertEqual([m["source"].splitlines()[1] for m in mutants], ["  return a+ !--b;", "  return a- --b;"])
 
+    def test_an_object_in_a_wrapper_is_read(self):
+        text = ("export const api = { load() { return 1; } } as const;\n"
+                "const o = ({ m() {}, inner: { n() {} } satisfies X });\n"
+                "const C = (class { k() {} }) as any;\nexport default ({ d() {} }) as Y;\n")
+        self.assertEqual([f["function"] for f in ts.functions_of(text, "a.ts", TS_DIR)],
+                         ["api.load", "o.m", "o.inner.n", "C.k", "default.d"])
+
     def test_a_type_gives_no_mutant(self):
         text = "export function f(x: number) {\n  const y: 0 = 0;\n  const z = x as unknown as true;\n  return y > z;\n}\n"
         mutants, _ = ts.mutant_files(text, "a.ts", "f", 50, 0, 1, TS_DIR)
