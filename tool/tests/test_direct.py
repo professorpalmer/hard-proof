@@ -38,7 +38,8 @@ if name == "codex" and argv[:2] == ["debug", "prompt-input"]:
 prompt = sys.stdin.buffer.read().decode("utf-8")
 with open(os.environ["FAKE_AGENT_LOG"], "a") as f:
     f.write(json.dumps({"exe": name, "argv": argv, "cwd": os.getcwd(), "prompt": prompt,
-                        "codex_home": os.environ.get("CODEX_HOME")}) + "\n")
+                        "codex_home": os.environ.get("CODEX_HOME"),
+                        "rate_limit_path": os.environ.get("PUPPETMASTER_RATE_LIMIT_PATH")}) + "\n")
 mode = os.environ.get("FAKE_AGENT_MODE", "")
 if mode == "sleep":
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -123,7 +124,7 @@ class DirectCase(FlowCase):
         (self.codex_user / "auth.json").write_text('{"token": "first"}')
         (self.codex_user / "config.toml").write_text('model = "gpt-6.1-sol"\n\n[mcp_servers.big]\ncommand = "x"\n')
         keys = ("PATH", "FAKE_AGENT_LOG", "FAKE_AGENT_MODE", "FAKE_AGENT_PID", "FAKE_REFRESH", "CODEX_HOME",
-                "HPFLOW_CODEX_HOME", "CLAUDE_CONFIG_DIR")
+                "HPFLOW_CODEX_HOME", "CLAUDE_CONFIG_DIR", "PUPPETMASTER_RATE_LIMIT_PATH")
         self.saved = {k: os.environ.get(k) for k in keys}
         # No `puppetmaster` command on this PATH: hpflow must not need one.
         os.environ["PATH"] = os.pathsep.join([str(self.bin), *SYSTEM_PATH])
@@ -183,6 +184,14 @@ class DirectRunnerTest(DirectCase):
         self.assertEqual((code, v["worker_runs"], v["confirmed_bugs"]), (0, 2, 1), v)
         models = [c["argv"][c["argv"].index("--model") + 1] for c in self.calls()[1:]]
         self.assertEqual(models, ["claude-sonnet-5-5", "claude-opus-5-5"])
+
+    def test_a_worker_keeps_user_global_quota_state_inside_the_audit_folder(self):
+        os.environ["PUPPETMASTER_RATE_LIMIT_PATH"] = str(Path(self._tmp.name) / "real-quota.sqlite3")
+        self.ready()
+        code, _ = self.direct("review", "--repro-timeout", "5")
+        self.assertEqual(code, 0)
+        got = Path(self.calls()[0]["rate_limit_path"])
+        self.assertEqual(got.resolve(), (self.out / "state" / "rate_limits.sqlite3").resolve())
 
     def test_a_failed_check_resumes_the_session_once(self):
         self.ready()

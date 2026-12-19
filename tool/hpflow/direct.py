@@ -383,6 +383,11 @@ class DirectRunner(Runner):
         # A file name in the task can hold a surrogate escape of a byte that is not UTF-8.
         prompt_file.write_bytes(prompt.encode("utf-8", "surrogateescape"))
         env = dict(os.environ)
+        # A worker runs commands of its own, and the code under audit can keep user-global state (Puppetmaster keeps
+        # the quota of a sign-in in a file under the home of the user). The audit folder holds that file for the
+        # worker, so a fake event that a worker writes while it tries a claim cannot reach the real one. 2026-12-18:
+        # a reviewer script wrote a hold with a reset four weeks ahead, and each Claude worker of the owner failed.
+        env["PUPPETMASTER_RATE_LIMIT_PATH"] = str(self.graph_dir.parent / "state" / "rate_limits.sqlite3")
         python = defaults.get("python")
         if python and python != sys.executable:
             # The briefs say `python3`, and the allow lists name `python3`. The shim folder first on PATH makes that

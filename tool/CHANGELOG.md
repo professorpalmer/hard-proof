@@ -1,5 +1,15 @@
 # Changelog of hpflow
 
+## 0.11.2 (2026-12-19)
+
+- A review or verify worker gets `PUPPETMASTER_RATE_LIMIT_PATH` set to
+  `<out>/state/rate_limits.sqlite3`. A worker runs commands of its own, and
+  code under audit can write user-global state. On 2026-12-18 a reviewer
+  script of a Puppetmaster audit wrote a fake plan hold, with a reset four
+  weeks ahead, into the quota file of the owner, and each Claude worker of
+  the owner then failed. Repros already run with a small environment and a
+  home of their own.
+
 ## 0.11.1 (2026-12-18)
 
 - `targets` runs one probe repro for each file with a target: a repro that
