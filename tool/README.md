@@ -353,6 +353,12 @@ the repro selects another namespace. Then it runs that one test with
 `blood test --engine native` and removes the file. Blood cannot catch a trap,
 so a trap is a result: `trap: bounds_check`.
 
+A finding that names a cause (a setting, a file, a state) needs a control: the
+repro also makes the same call without the cause, and that call must succeed.
+In the first audit of a real Blood program, a repro failed because its folder
+was not a git repository, and two verifiers took that for the effect of a git
+setting.
+
 A native build needs each C file that a `package.blood` names. When git
 ignores such a file (for example a source that a script downloads), hpflow
 takes it from the work tree of the repository, or from its main worktree. When

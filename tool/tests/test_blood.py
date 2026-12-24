@@ -140,6 +140,8 @@ class NoCompilerTest(BloodCase):
             text = lang.of("a.blood").brief(getattr(briefs, name))
             for word in ("Python", ".py`", "docstring", "sys.path"):
                 self.assertNotIn(word, text, name)
+        for name in ("REVIEW", "VERIFY"):
+            self.assertIn("control", lang.of("a.blood").brief(getattr(briefs, name)), name)
         for old, _ in briefs.BLOOD_PARTS:
             texts = [v for v in vars(briefs).values() if isinstance(v, str)] + list(briefs.REVIEW_ARM.values())
             self.assertTrue(any(old in t for t in texts), old)
