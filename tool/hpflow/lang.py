@@ -1,6 +1,6 @@
 """The languages of source files: which ones hpflow reads, and which ones it cannot read.
 
-hpflow finds its targets in a language that it reads (Python, Rust). A changed file in another programming language
+hpflow finds its targets in a language that it reads (see `READ`). A changed file in another programming language
 holds code too, and no reviewer reads it. Such a file must leave a not-reviewed row, so that `hpf gate` does not pass
 on code that nobody read. Documentation, data, pictures and lock files are not code, and they leave no row.
 """
@@ -10,12 +10,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
 # The languages that hpflow reads: a target finder, a repro runner and briefs for each.
-READ = {".py": "python", ".rs": "rust",
+READ = {".py": "python", ".rs": "rust", ".blood": "blood",
         ".ts": "typescript", ".tsx": "typescript", ".mts": "typescript", ".cts": "typescript",
         ".js": "typescript", ".jsx": "typescript", ".mjs": "typescript", ".cjs": "typescript"}
 
 # A declaration file of TypeScript holds no code.
 DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
+# The manifest files of Blood have the suffix of its source files, and hold settings.
+MANIFESTS = ("package.blood", "workspace.blood")
 
 # Programming languages that hpflow does not read. A changed file with one of these extensions is code with no review.
 UNREAD = {
@@ -40,9 +42,10 @@ def suffix(path: str) -> str:
 
 
 def language_of(path: str) -> Optional[str]:
-    """The language that hpflow reads in the file `path` ("python", "rust", "typescript"), or None. A declaration
-    file of TypeScript (`.d.ts`) holds no code."""
-    if PurePosixPath(path).name.lower().endswith(DECLARATION_SUFFIXES):
+    """The language that hpflow reads in the file `path` ("python", "rust", "typescript", "blood"), or None. A
+    declaration file of TypeScript (`.d.ts`) and a manifest of Blood (`package.blood`) hold no code."""
+    name = PurePosixPath(path).name.lower()
+    if name.endswith(DECLARATION_SUFFIXES) or name in MANIFESTS:
         return None
     return READ.get(suffix(path))
 
@@ -63,10 +66,13 @@ def is_test_path(path: str) -> bool:
     name = parts[-1] if parts else path
     if suffix(path) == ".py" or not suffix(path):
         return (any(p in ("tests", "test", "testing") for p in parts[:-1]) or name.startswith("test_")
-                or name.endswith("_test.py") or name == "conftest.py")
-    if any(p in TEST_FOLDERS for p in parts[:-1]):
+                or name.lower().endswith("_test.py") or name == "conftest.py")
+    if any(p.lower() in TEST_FOLDERS for p in parts[:-1]):
         return True
     stem = name.lower()
+    if suffix(path) == ".blood" and (stem == "tests.blood" or stem.endswith(("_tests.blood", "_spec.blood"))):
+        # The names that the Blood compiler takes for test files.
+        return True
     # `a.test.ts`, `a.spec.tsx`, `a_test.go`, `a_test.rs` (a common name of a test module file in Rust).
     return any(f".{w}." in stem for w in ("test", "spec")) or PurePosixPath(stem).stem.endswith("_test")
 
@@ -92,7 +98,9 @@ class Language:
     # ---- targets
 
     # `path`: the file in the repository. `repo`: the repository folder with its installed tools, which a parse can
-    # need (the `typescript` package). Python and Rust read neither.
+    # need (the `typescript` package). Python and Rust read neither. With `reads_tree` the parse of one file reads the
+    # other files of its package too: then `repo` is a folder with the tree that the text of the file is from.
+    reads_tree = False
 
     def unavailable(self, path: str, repo: Any) -> Optional[str]:
         """Why hpflow cannot read `path` on this machine (a missing tool), or None."""
@@ -510,7 +518,133 @@ class TypeScript(Language):
         return ts.ledger_command(file, test_file)
 
 
-LANGUAGES: Dict[str, Language] = {"python": Python(), "rust": Rust(), "typescript": TypeScript()}
+class Blood(Language):
+    """Blood (`.blood`). The compiler gives the definitions of a file. See `hpflow/blood.py`."""
+
+    name, title, repro_suffix = "blood", "Blood", ".blood"
+    reads_tree = True
+
+    def probe_snippet(self, path, import_root):
+        # hpflow adds the namespace of the file: the repro runs only when the package of the file loads.
+        from . import blood
+        return f'fn {blood.REPRO_FN}() -> str {{ "loaded" }}\n'
+
+    @property
+    def build_timeout(self) -> float:  # type: ignore[override]
+        from . import blood
+        return blood.BUILD_TIMEOUT
+
+    def unavailable(self, path, repo):
+        from . import blood
+        try:
+            blood.on_path()
+        except blood.Unavailable as e:
+            return str(e)
+        return None
+
+    def repro_home_missing(self, path, tree, repo=None):
+        from . import blood
+        return blood.not_loaded(tree, path)
+
+    def functions_of(self, path, text, repo=None):
+        from . import blood
+        try:
+            return blood.definitions(repo, path, text)
+        except (blood.Unavailable, blood.NotLoaded):
+            return []
+
+    def parses(self, path, text, repo=None):
+        from . import blood
+        try:
+            blood.definitions(repo, path, text)
+        except (blood.Unavailable, blood.NotLoaded):
+            return False
+        return True
+
+    def function_source(self, path, text, name, nth=1, repo=None):
+        from . import blood
+        try:
+            return blood.function_source(repo, path, text, name, nth)
+        except (blood.Unavailable, blood.NotLoaded):
+            return None
+
+    def brief(self, text: str) -> str:
+        from .briefs import BLOOD_PARTS
+        for old, new in BLOOD_PARTS:
+            text = text.replace(old, new)
+        return text
+
+    def run_repro(self, tree, snippet, file, home, python, timeout, import_root, also, repo=None):
+        from . import blood
+        return blood.run_repro(tree, snippet, file, home, timeout, repo)
+
+    def mutants(self, path, source, name, limit, seed, nth, repo=None):
+        # Each mutant is a new build, so the limit is lower. One that does not compile is invalid, not killed.
+        from . import blood
+        limit = min(limit, blood.MUTANT_LIMIT)
+        try:
+            mutants, sites = blood.mutant_files(repo, path, source, name, limit, seed, nth)
+        except (blood.Unavailable, blood.NotLoaded) as e:
+            raise ValueError(str(e))
+        return mutants, sites, limit, blood.BUILD_FAILED
+
+    def test_file(self, file, tests_dir, slug, tree=None):
+        from . import blood
+        return blood.test_file_for(file)
+
+    def fix_spec(self, out, info, audit):
+        """The shell command that runs the tests of a file (`blood_test.py` of the info folder, then the file and the
+        test files). It takes the C files that git does not track from the repository."""
+        import sys
+        from .commands import WINDOWS, check_script
+        from .common import shell_quote
+        (info / "blood_test.py").write_text(check_script(info, "hpflow.blood", ["test"]), encoding="utf-8")
+        utf8 = " -X utf8" if WINDOWS else ""
+        command = (f"{shell_quote(sys.executable)}{utf8} {shell_quote(str(info / 'blood_test.py'))} "
+                   f"--repo {shell_quote(str(audit['repo']))}")
+        return {"language": "blood", "blood_test": command, "repo": str(audit["repo"])}
+
+    def fix_brief_fields(self, spec, audit, file, test_file):
+        return {"test_run": self.test_command(spec, file, [test_file]), "module_line": ""}
+
+    def is_source(self, path):
+        return language_of(path) == self.name and not is_test_path(path)
+
+    def test_command(self, spec, file, tests):
+        from .common import shell_quote
+        return " ".join([spec["blood_test"], shell_quote(file), *(shell_quote(t) for t in tests)])
+
+    def red_failed(self, red):
+        # No test ran, which does not show the bug.
+        from . import blood
+        return red["exit_code"] not in (0, blood.NO_TESTS, None) or bool(red.get("timed_out"))
+
+    def suite_problems(self, spec, tree, files, test_file, run_tests):
+        """Run the tests that reach a changed file, in the package of each file. No such test is no failure."""
+        from . import blood
+        from .common import run_group, shell_quote
+        files = list(dict.fromkeys(files))
+        here = [f for f in files if (Path(tree) / f).is_file()]
+        # A deleted or renamed file reaches no test: then each test of the workspace runs.
+        packages: Dict[Any, List[str]] = {}
+        for f in files or [spec["file"]]:
+            packages.setdefault(blood.package_dir(Path(tree), f), []).append(f)
+        whole = not files or len(here) != len(files)
+        runs = [["--all", fs[0]] if whole else ["--related", fs[0], *fs]
+                for package, fs in packages.items() if package is not None]
+        for args in runs:
+            command = " ".join([spec["blood_test"], *(shell_quote(a) for a in args)])
+            code, out, err = run_group(command, tree, int(blood.RUN_TIMEOUT + blood.BUILD_TIMEOUT), shell=True)
+            if code not in (0, blood.NO_TESTS):
+                return ["tests of the repository fail after the change:\n" + (out + err)[-2000:]], []
+        return [], []
+
+    def ledger_command(self, audit, file, test_file, tree):
+        from . import blood
+        return blood.ledger_command(file, test_file)
+
+
+LANGUAGES: Dict[str, Language] = {"python": Python(), "rust": Rust(), "typescript": TypeScript(), "blood": Blood()}
 
 
 def of(path: str) -> Optional[Language]:
@@ -535,6 +669,12 @@ def reader(path: str) -> Optional[Language]:
     if language is None and not suffix(path) and not PurePosixPath(path).name.lower().endswith(DECLARATION_SUFFIXES):
         return LANGUAGES["python"]
     return language
+
+
+def reads_tree(path: str) -> bool:
+    """True when a parse of `path` needs the tree of its text in place of the repository (`Language.reads_tree`)."""
+    language = of(path)
+    return bool(language and language.reads_tree)
 
 
 def functions_of(path: str, text: str, repo: Any = None) -> List[Dict[str, Any]]:

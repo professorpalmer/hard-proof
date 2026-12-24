@@ -26,10 +26,10 @@ CLAUDE_MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "op
 
 # The shell commands of a reviewer and a verifier.
 SHELL_COMMANDS = ("cd", "ls", "pwd", "cat", "git", "grep", "rg", "wc", "head", "tail", "sed", "awk", "sort", "uniq", "find",
-                  "python3", "lake", "lean", "shasum", "mkdir", "cp", "mv", "diff", "echo", "test", "true")
+                  "python3", "blood", "lake", "lean", "shasum", "mkdir", "cp", "mv", "diff", "echo", "test", "true")
 # The shell commands of a fix worker and its judge: git only to read, and the python of the audit.
 FIX_COMMANDS = ("cd", "ls", "pwd", "cat", "git diff", "git status", "git log", "git show", "git grep", "git blame", "grep",
-                "rg", "wc", "head", "tail", "sed", "find", "python3", "sort", "uniq", "diff", "echo", "test", "mkdir", "timeout")
+                "rg", "wc", "head", "tail", "sed", "find", "python3", "blood", "sort", "uniq", "diff", "echo", "test", "mkdir", "timeout")
 
 # Claude Code. A headless `acceptEdits` run refuses each shell command that has no allow rule, so the allow list
 # is the shell limit.

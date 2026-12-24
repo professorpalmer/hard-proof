@@ -415,6 +415,41 @@ def write_commit(repo: Path, commit: str, paths: List[str], dest: Path, index: P
         index.unlink(missing_ok=True)
 
 
+class CommitTree:
+    """The top-level folders of a commit that hold a file with the suffix `suffix`, in a temporary folder. `path()`
+    writes it at its first call. For a language whose parse of one file reads the package (`Language.reads_tree`)."""
+
+    def __init__(self, repo: Path, commit: str, suffix: str = ".blood") -> None:
+        self.repo, self.commit, self.suffix = repo, commit, suffix
+        self.tmp: Optional[tempfile.TemporaryDirectory] = None
+
+    def path(self) -> Path:
+        if self.tmp is None:
+            code, out = git(self.repo, "ls-tree", "-r", "-z", "--name-only", self.commit)
+            if code != 0:
+                raise StepError(f"git ls-tree failed for {self.commit}")
+            names = out.split("\0")
+            tops = sorted({n.split("/", 1)[0] for n in names if n.lower().endswith(self.suffix)})
+            tmp = tempfile.TemporaryDirectory(prefix="hpflow-commit-")
+            try:
+                if tops:
+                    tops += [n for n in names if n == "package.lock"]
+                    code, detail = write_commit(self.repo, self.commit, tops, Path(tmp.name) / "tree", Path(tmp.name) / "index")
+                    if code != 0:
+                        raise StepError(f"git checkout-index failed: {detail[-300:]}")
+                (Path(tmp.name) / "tree").mkdir(exist_ok=True)
+            except BaseException:
+                tmp.cleanup()
+                raise
+            self.tmp = tmp
+        return Path(self.tmp.name).resolve() / "tree"
+
+    def close(self) -> None:
+        if self.tmp is not None:
+            self.tmp.cleanup()
+            self.tmp = None
+
+
 def copy_tree(src: Path, dest: Path, pass_fds: Sequence[int] = ()) -> None:
     """Copy a folder. On macOS `cp -Rc` makes a clone, which is fast and uses no space.
 
@@ -716,6 +751,8 @@ with open(result_file, "w", encoding="utf-8") as handle:
     json.dump(result, handle)
 '''
 
+# The folder in the folder of a worker where it runs its repros (`hpflow.blood repro`). A build can take 100 MB.
+WORKER_TRY = ".hpflow-try"
 MISSING = ("ImportError", "AttributeError", "ModuleNotFoundError", "NameError")
 # A repro with one of these results did not run to an answer, so it says nothing about the code.
 NO_ANSWER = ("time limit", "no output", "no run") + MISSING

@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import codexhome
 from .adapters import COMMAND
-from .common import (DEFAULT_CONCURRENCY, WINDOWS, UsageError, apply_cost_rule, lines_of, run_group, write_json,
+from .common import (DEFAULT_CONCURRENCY, WINDOWS, WORKER_TRY, UsageError, apply_cost_rule, lines_of, run_group, write_json,
                      write_python_shims)
 from .runner import Runner
 
@@ -278,7 +278,10 @@ class DirectRunner(Runner):
 
     def run(self, graph: Dict[str, Any], folder: Path) -> Dict[str, Any]:
         with self.slots:
-            return self._run(graph, folder)
+            try:
+                return self._run(graph, folder)
+            finally:
+                shutil.rmtree(folder / WORKER_TRY, ignore_errors=True)
 
     @staticmethod
     def executable(graph: Dict[str, Any]) -> Optional[str]:

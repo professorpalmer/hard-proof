@@ -229,7 +229,7 @@ message when the clone at `~/Projects/hp-work/Puppetmaster` is absent.
 
 `hpflow` is the second package of this folder. It runs agent workers with the
 agent command line that you have (Claude Code, Codex, or any other agent
-tool) and takes a set of Python, Rust, TypeScript or JavaScript functions up an evidence ladder. It needs no
+tool) and takes a set of Python, Rust, TypeScript, JavaScript or Blood functions up an evidence ladder. It needs no
 orchestrator. The proof gate `hp` makes no model call. `hpflow` does.
 
 | Grade | Evidence | Who gives it |
@@ -326,6 +326,52 @@ in place of `{hpflow_python}`.
 
 hpflow runs tests with vitest only. A package with no vitest gives a repro
 result `no build`, so its findings do not get grade 1.
+
+### Blood
+
+`hpf` reads `.blood` files with the Blood compiler (`blood` on `PATH`), so the
+names and the lines are those of the compiler (`blood lsp`), not of a parser
+of hpflow. A target is a function by its declared name: `clamp`,
+`Box.area` (a method), `a.b.total` (a name with dots). Two functions with one
+name in two namespaces of a file differ by `nth`. The compiler does not list
+the functions in a block (`impl`, `layer`, `trait`, `service`), so the whole
+block is one target. A closure is a part of its function. A `test` block and
+the files `tests.blood`, `*_tests.blood` and `*_spec.blood` are test code.
+
+The compiler gives definitions only when the whole package loads. So hpflow
+reads a file in a temporary copy of the package, as it is at the commit. These
+cases are a not-reviewed row with the reason: no `blood` on `PATH`, a file
+that no `package.blood` holds, a file with a syntax or type error, a package
+that does not load, and a pinned compiler version (`toolchain`) that is not
+installed. hpflow does not download a compiler. When only the package before
+the change does not load, each function of a changed file is a target.
+
+A repro is a file `finding_<n>.blood` with `fn hpf_run() -> str` (it can have
+`needs`). hpflow puts it in a test file of its own beside the file, in the
+same namespace, so the repro can call private functions. A `namespace` line in
+the repro selects another namespace. Then it runs that one test with
+`blood test --engine native` and removes the file. Blood cannot catch a trap,
+so a trap is a result: `trap: bounds_check`.
+
+A finding that names a cause (a setting, a file, a state) needs a control: the
+repro also makes the same call without the cause, and that call must succeed.
+In the first audit of a real Blood program, a repro failed because its folder
+was not a git repository, and two verifiers took that for the effect of a git
+setting.
+
+A worker can run a repro itself: `python3 run_repro.py FILE finding_1.blood` in
+its folder prints the result, or the errors of the compiler.
+
+A native build needs each C file that a `package.blood` names. When git
+ignores such a file (for example a source that a script downloads), hpflow
+takes it from the work tree of the repository, or from its main worktree. When
+it is not there, the file is a not-reviewed row that names the C file: get it
+first, then run `targets` again.
+
+A fix writes its tests in `<stem>_hpfix_tests.blood` beside the file. The fix
+check runs those tests, the tests that reach the changed files, the red run on
+the old code, and up to 8 mutants of each fixed function. The build of a
+package can take 30 minutes. `HPFLOW_BLOOD_TIMEOUT` (seconds) changes that.
 
 ### What it needs
 
@@ -719,11 +765,12 @@ function, and keeps the other stored runs.
   a Cargo workspace, the default paths also have each top-level folder with a
   crate (`src` for a crate at the root), and the snapshot has the cargo files
   at the root (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo`).
-  These files are not targets.
+  These files are not targets. In a repository with a `package.blood`, the
+  default paths and the snapshot have the folders and files of its packages.
 - `targets (--changed A..B | --function FILE:NAME ... | --file FILE ...) [--max-lines 150] [--max N]`:
   write `targets.json`. `--changed` takes the functions and methods (from the
-  `B` side) of non-test Python, Rust, TypeScript and JavaScript files that
-  overlap a hunk of `git diff A..B` (see "Rust").
+  `B` side) of non-test Python, Rust, TypeScript, JavaScript and Blood files
+  that overlap a hunk of `git diff A..B` (see "Rust" and "Blood").
   The report lists the skipped functions with the reason: too long, test
   file, removed, or over `--max`. The functions are taken in the order of
   the file names, so `--max` keeps the first files. A function that is
@@ -735,7 +782,7 @@ function, and keeps the other stored runs.
   Before it writes the file, `targets` runs one probe repro for each file
   with a target: a repro that only loads the file (Python: imports the
   module, Rust: a test module of the file in its crate, TypeScript: imports
-  the file with vitest). It runs as each repro of the review runs, in the
+  the file with vitest, Blood: a test in the namespace of the file). It runs as each repro of the review runs, in the
   same slot and runner. When it does not run (a package of the project that
   the Python of the audit cannot import, a crate that does not build, a Rust
   file that no `mod` line makes a module, an import that does not resolve),
@@ -1062,7 +1109,7 @@ the visit before it.
   found 44 of 95 known bugs.
 - The fix step can make a wrong fix that passes its check and its judge (5 of
   45 in our study). Review each fix before you merge it.
-- Python, Rust, TypeScript and JavaScript only. Another language gives a
+- Python, Rust, TypeScript, JavaScript and Blood only. Another language gives a
   not-reviewed row. `change` is Python only.
 - What we measured for 0.5 on 95 known bugs of our two products (a finding
   counts when its repro gives a different result before and after the fix,

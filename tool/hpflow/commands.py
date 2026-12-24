@@ -21,10 +21,11 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import adapters, briefs, lang, ledger, mutation, outside, slot
+from . import adapters, blood, briefs, lang, ledger, mutation, outside, slot
 from .lang import split_spec
 from .mutation import function_source, source_hash
-from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, StepError, UsageError, copy_tree,
+from .common import (COST_NOTE, DEFAULT_CONCURRENCY, MISSING, TOOL_DIR, WINDOWS, CommitTree, StepError, UsageError,
+                     copy_tree,
                      decode_source, digest, disk_spelling, target_nth,
                      find_python, git, git_status, is_test_file, lines_of, project_python, read_json, repro_state,
                      run_flags, run_repro, run_snippet, shell_python, shell_quote, write_commit, write_json)
@@ -276,10 +277,12 @@ def init_locked(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], p
         paths += [d for d in node_build_paths(root, commit, [])[0] if d not in paths]
         if present("package.json") and present("src") and "src" not in paths:
             paths.append("src")
+        # The top-level folders and files with Blood code, when the commit has a Blood package.
+        paths += [d for d in blood_build_paths(root, commit)[0] if d not in paths]
         # Check before the extra paths: they hold no package, so an audit of only them reviews no code.
         if not paths:
             raise UsageError("no package folder (a folder with __init__.py at the top level or below --import-root, "
-                             "a folder with a Rust crate, or a folder with a package.json) found: give --paths, and "
+                             "a folder with a Rust crate, a folder with a package.json, or a Blood package) found: give --paths, and "
                              "--import-root for a layout such as src/")
         paths += [p for p in EXTRA_PATHS if present(p) and p not in paths]
     # The paths whose changes are targets. The snapshot also needs the files of a cargo build: each crate folder of
@@ -289,6 +292,10 @@ def init_locked(ctx: Context, repo: str, ref: str, paths: Optional[List[str]], p
     # A test run of a node package reads its package.json, tsconfig and vitest config, also when the paths name only
     # its `src` folder.
     files += node_build_paths(root, commit, review_paths)[1]
+    # The Blood compiler loads each package of the workspace, so it needs all of them.
+    blood_folders, blood_files = blood_build_paths(root, commit)
+    folders = folders + [d for d in blood_folders if d not in folders]
+    files += blood_files
     paths += [p for p in folders + files if not any(p == q or p.startswith(q + "/") for q in paths)]
     kept_python = None
     if python is None and old and old.get("commit") == commit and old.get("python"):
@@ -420,6 +427,29 @@ def node_build_paths(root: Path, commit: str, review: Sequence[str]) -> Tuple[Li
         if parent in used and (base in NODE_BUILD_FILES or base.startswith(NODE_BUILD_PREFIXES)):
             files.append(n)
     return folders, files
+
+
+def blood_build_paths(root: Path, commit: str) -> Tuple[List[str], List[str]]:
+    """(the top-level folders and files with Blood code, the manifests at the root and the C files that a manifest
+    names) of a commit. ([], []) with no package.blood."""
+    code, listing = git(root, "ls-tree", "-r", "-z", "--name-only", commit)
+    names = {n for n in listing.split("\0") if n} if code == 0 else set()
+    manifests = sorted(n for n in names if PurePosixPath(n).name == blood.MANIFEST)
+    if not manifests:
+        return [], []
+    code_files = [n for n in names if lang.language_of(n) == "blood"]
+    # A folder with only test files is no code under audit. The compiler still loads it.
+    folders = sorted({n.split("/", 1)[0] for n in code_files if not is_test_file(n)})
+    files = [n for n in (blood.MANIFEST, blood.WORKSPACE, "package.lock") if n in names]
+    files += sorted({n.split("/", 1)[0] for n in code_files} - set(folders))
+    for m in manifests:
+        for item in blood.manifest_files(git_source(root, commit, m)):
+            path = os.path.normpath(PurePosixPath(m).parent / item).replace(os.sep, "/")
+            if path in names:
+                # The folder of a C file has its headers. The root of the repository is no such folder.
+                files.append(str(PurePosixPath(path).parent) if "/" in path else path)
+    folders += sorted({n.split("/", 1)[0] for n in manifests if "/" in n} - set(folders) - set(files))
+    return folders, [f for f in dict.fromkeys(files) if f.split("/", 1)[0] not in folders]
 
 
 def review_paths(audit: Dict[str, Any]) -> List[str]:
@@ -680,6 +710,8 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             # The reviewers read the snapshot of the audit commit, so the targets and their lines must be of it.
             raise UsageError(f"the audit is of {audit['commit'][:12]}, and {changed} ends at {end[:12]}: "
                              "the targets of a change need a range that ends at the commit of the audit")
+        # The files before the change, for a language whose parse of one file reads its package.
+        before = CommitTree(repo, a)
         for f in changed_files(repo, a, b, audit["paths"]):
             old_lang = lang.language_of(f["old"]) if f["old"] else None
             new_lang = lang.language_of(f["new"]) if f["new"] else None
@@ -721,16 +753,24 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
                                     "lines": [list(r) for r in f["new_ranges"]]})
                 continue
             new_text = git_source(repo, b, f["new"]) if f["new"] else ""
-            if f["new"] and not lang.parses(path, new_text, repo):
+            tree = lang.of(path).reads_tree
+            new_root = ctx.src if tree else repo
+            if f["new"] and not lang.parses(path, new_text, new_root):
                 # Not "removed": the functions can still be there, and no function of the file can be a target.
                 # A test file is never a target, so its reason stays "test file" (it holds no code under audit).
                 reason = "test file" if is_test_file(path) else "the file does not parse at the end of the range"
                 skipped.append({"file": path, "function": None, "reason": reason})
                 continue
-            new_fns = lang.functions_of(path, new_text, repo) if f["new"] else []
+            new_fns = lang.functions_of(path, new_text, new_root) if f["new"] else []
             old_text = git_source(repo, a, f["old"]) if f["old"] else ""
-            old_fns = lang.functions_of(f["old"] or path, old_text, repo)
-            old_parsed = lang.parses(f["old"] or path, old_text, repo)
+            old_root = before.path() if tree and f["old"] else repo
+            old_fns = lang.functions_of(f["old"] or path, old_text, old_root) if f["old"] or not tree else []
+            old_parsed = lang.parses(f["old"] or path, old_text, old_root) if f["old"] or not tree else True
+            how = "changed"
+            if tree and f["old"] and f["new"] and not old_parsed:
+                # The package before the change does not load (an old compiler version, a missing dependency), which
+                # says nothing about the file. The functions that lost only lines are not known, so each one counts.
+                f, how = dict(f, old=None), "changed: the package before the change does not load"
             # The change touched a function of the new file when a hunk added a line to it, when a hunk removed a
             # line from the definition that it had before, or when it now holds an old line from outside that
             # definition (a removed `def` line joins the body of the next function to it).
@@ -773,7 +813,8 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
                         # A Rust test function, or a function of a `#[cfg(test)]` module: no code under audit.
                         skipped.append({"file": path, "function": fn["function"], "reason": "test code"})
                         continue
-                    candidates.append(make_target(f["new"], fn, "changed", import_root))
+                    candidates.append(make_target(f["new"], fn, how, import_root))
+        before.close()
     else:
         wanted: List[Tuple[str, Optional[str]]] = []
         for spec in functions or []:
@@ -799,11 +840,12 @@ def cmd_targets(ctx: Context, changed: Optional[str], functions: Optional[List[s
             homeless = lang.of(file).repro_home_missing(file, ctx.src, ctx.repo()) if lang.of(file) else None
             if homeless:
                 raise UsageError(f"no repro can run for {file}: {homeless}")
-            if name is None and not lang.parses(file, text, repo):
+            root = ctx.src if lang.reads_tree(file) else repo
+            if name is None and not lang.parses(file, text, root):
                 # As `--changed` does: the user must see that the named file is not in the review.
                 skipped.append({"file": file, "function": None, "reason": "the file does not parse"})
                 continue
-            fns = lang.functions_of(file, text, repo)
+            fns = lang.functions_of(file, text, root)
             if name is None:
                 fns = [fn for fn in fns if not fn.get("test")]
             if name is not None:
@@ -879,6 +921,11 @@ def prepare_folder(ctx: Context, folder: Path) -> None:
         shutil.rmtree(folder)
     folder.mkdir(parents=True)
     copy_tree(ctx.src, folder / "project")
+    if next((folder / "project").rglob("package.blood"), None):
+        # A worker has no other way to run a Blood repro: Claude Code refuses `cp -r`, and `project/` does not have the
+        # C files that git does not track.
+        (folder / briefs.BLOOD_RUN).write_text(
+            check_script(folder, "hpflow.blood", ["repro", "--repo", str(ctx.repo()), "--folder", str(folder)]), encoding="utf-8")
 
 
 def review_groups(targets: List[Dict[str, Any]], group: str, group_size: int) -> List[List[Dict[str, Any]]]:
@@ -1130,7 +1177,7 @@ def place_claim(ctx: Context, audit: Dict[str, Any], e: Dict[str, Any]) -> Tuple
     path = ctx.src / file
     if not in_paths(file, review_paths(audit)) or not path.is_file():
         return None, "the file is not in the snapshot of the audit (paths: " + ", ".join(review_paths(audit)) + ")"
-    fns = [fn for fn in lang.functions_of(file, source_text(path), Path(audit["repo"])) if not fn.get("test")]
+    fns = [fn for fn in lang.functions_of(file, source_text(path), ctx.src if lang.reads_tree(file) else Path(audit["repo"])) if not fn.get("test")]
     name, line = e["function"], e["line"]
     # A tool can give a method with no class name, so a name fits its exact match and each method with that name.
     named = [fn for fn in fns if fn["function"] == name or fn["function"].endswith("." + name)] if name else []
@@ -2119,8 +2166,10 @@ def waived(waivers: Dict[str, Any], b: Dict[str, Any]) -> bool:
 
 def numbered_test_file(name: str, n: int) -> str:
     """The test file `name` with the number `n`: before `.test.` of a name such as `a.ts.hpfix.test.tsx`
-    (`a.ts.hpfix_2.test.tsx`, still a test file name), else before the suffix (`test_m_hpfix_2.py`)."""
+    (`a.ts.hpfix_2.test.tsx`, still a test file name) and of `_tests.blood`, else before the suffix (`test_m_hpfix_2.py`)."""
     p = PurePosixPath(name)
+    if p.name.endswith("_tests.blood"):
+        return str(p.with_name(f"{p.name[:-len('_tests.blood')]}_{n}_tests.blood"))
     if ".test." in p.name:
         i = p.name.rindex(".test.")
         return str(p.with_name(f"{p.name[:i]}_{n}{p.name[i:]}"))
@@ -2139,6 +2188,7 @@ def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, A
     text = ledger.tree_reader(tree)(r["file"])
     if text is None:
         return []
+    root = tree if lang.reads_tree(r["file"]) else Path(audit["repo"])
     rows = []
     for b in bugs:
         spec = f"{b['file']}:{b['function']}"
@@ -2147,7 +2197,7 @@ def ledger_rows(audit: Dict[str, Any], r: Dict[str, Any], bugs: List[Dict[str, A
         first = k.get("first_kill") or {}
         rows.append({
             "id": f"{audit['commit'][:12]}-{b['id']}", "bug": b["id"], "function": spec,
-            "nth": nth, "source_hash": source_hash(lang.function_source(r["file"], text, b["function"], nth, Path(audit["repo"]))),
+            "nth": nth, "source_hash": source_hash(lang.function_source(r["file"], text, b["function"], nth, root)),
             "test_file": r["test_file"], "test_command": command,
             "red": {"command": command, "exit_code": red.get("exit_code"), "output_digest": red.get("output_digest"),
                     "on": f"the code of {r['base'][:12]} before the fix"},

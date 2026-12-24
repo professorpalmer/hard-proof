@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .common import clean_text, git, run_group, shell_quote, venv_python, write_json
-from .lang import function_source as lang_function_source, split_spec
+from .common import CommitTree, clean_text, git, run_group, shell_quote, venv_python, write_json
+from .lang import function_source as lang_function_source, reads_tree, split_spec
 from .mutation import output_digest, source_hash
 
 LEDGER = ".hpflow/ledger.json"
@@ -93,12 +94,24 @@ def tree_reader(root: Path) -> Reader:
     return read
 
 
+def file_at(repo: Path, commit: str, rel: str) -> Optional[str]:
+    """The text of the file `rel` in the commit, or None. git follows the symbolic links, as a work tree does."""
+    if "\n" in rel:  # The batch form has one name on each line.
+        code, out = git(repo, "cat-file", "blob", f"{commit}:{rel}")
+        return out if code == 0 else None
+    code, out = git(repo, "cat-file", "--batch", "--follow-symlinks", stdin=f"{commit}:{rel}\n")
+    head, _, rest = out.partition("\n")
+    return rest[:-1] if code == 0 and re.fullmatch(r"[0-9a-f]+ blob \d+", head) else None
+
+
 def commit_reader(repo: Path, commit: str) -> Reader:
     def read(rel: str) -> Optional[str]:
-        code, out = git(repo, "show", f"{commit}:{rel}")
+        out = file_at(repo, commit, rel)
         # `git` keeps a byte that is not UTF-8 as a surrogate escape. As in `tree_reader`, it becomes U+FFFD.
-        return out.encode("utf-8", "surrogateescape").decode("utf-8", errors="replace") if code == 0 else None
+        return None if out is None else out.encode("utf-8", "surrogateescape").decode("utf-8", errors="replace")
     read.root = repo  # type: ignore[attr-defined]
+    # The files of the commit, for a parse that reads the package of a file.
+    read.tree = CommitTree(repo, commit)  # type: ignore[attr-defined]
     return read
 
 
@@ -106,6 +119,8 @@ def current_hash(row: Dict[str, Any], read: Reader) -> Optional[str]:
     file, name = split_function(str(row.get("function") or ""))
     text = read(file)
     nth = row.get("nth") if isinstance(row.get("nth"), int) and row.get("nth") > 0 else 1
+    if text is not None and reads_tree(file) and getattr(read, "tree", None) is not None:
+        return source_hash(lang_function_source(file, text, name, nth, read.tree.path()))  # type: ignore[attr-defined]
     # `root` of a reader: the folder whose installed tools parse the file (the `typescript` package).
     return source_hash(lang_function_source(file, text, name, nth, getattr(read, "root", None))) if text is not None else None
 
