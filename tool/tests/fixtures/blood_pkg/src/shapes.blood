@@ -1,0 +1,61 @@
+/// A comment with code in it: fn ghost(x: u64) -> u64 { x }
+namespace fx.shapes
+
+// fn ghost_two() {}
+const LIMIT: u64 = 10
+
+@derive(Copy)
+pub struct Box { w: u64, h: u64 }
+
+/// The area. This doc comment says fn area() and has a brace {.
+/// It has a second line.
+pub fn Box.area(b: Box) -> u64 { b.w * b.h }
+
+@derive(Copy)
+pub struct Line { len: u64 }
+
+pub fn Line.area(l: Line) -> u64 { l.len * 0 }
+
+priv fn hidden(x: u64) -> u64 { x + 1 }
+
+pub fn fx.shapes.deep.total(x: u64) -> u64 {
+    let s = "fn fake(x) { ${hidden(x)} }"
+    let r = r#"fn raw() { " }"#
+    s.len() + r.len()
+}
+
+pub fn twice<T>(move x: T, f: T -> T from { f }) -> T { f(f(x)) }
+
+pub fn nest(xs: Vec<u64>) -> u64 {
+    let ys = xs.map { x =>
+        let zs = xs.filter { y => y > x }
+        zs.len()
+    }
+    ys.len()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn half(x: u64) -> u64
+    requires x > 0
+    ensures { r => r < x }
+{
+    x / 2
+}
+
+pub trait Named {
+    fn name(x: Self) -> u64
+}
+
+impl Named for Box {
+    fn name(x: Box) -> u64 { x.w }
+}
+
+pub fn clamp(x: u64) -> u64 {
+    if x > LIMIT { LIMIT } else { x }
+}
+
+test "fn in the name of a test" { assert hidden(1) == 2 }
+
+namespace fx.other
+
+fn hidden(x: u64) -> u64 { x + 2 }

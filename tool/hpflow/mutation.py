@@ -303,7 +303,8 @@ def kill_check(tree: Path, file: str, name: str, command: str, limit: int = DEFA
     result: Dict[str, Any] = {"function": f"{file}:{name}", "nth": nth, "seed": seed, "limit": limit, "timeout_seconds": timeout}
     try:
         language = lang.of(file) or lang.named(None)
-        mutants, n_sites, limit, invalid_code = language.mutants(file, source, name, limit, seed, nth, repo)
+        mutants, n_sites, limit, invalid_code = language.mutants(
+            file, source, name, limit, seed, nth, tree if language.reads_tree else repo)
         result["limit"] = limit
     except (SyntaxError, ValueError) as e:
         result.update(error=f"{type(e).__name__}: {e}", sites=0, mutants=0, killed=0, survived=0, invalid=0,

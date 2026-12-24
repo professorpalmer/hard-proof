@@ -262,3 +262,37 @@ TS_PARTS = [
     ("conflicts with the docstring, the documentation", "conflicts with the doc comments, the documentation"),
     ("the docstrings, the comments", "the doc comments, the comments"),
 ]
+
+# ---------------------------------------------------------------- Blood
+#
+# A target in a Blood file gets the Python brief with the parts below replaced (`lang.Blood.brief`).
+
+RUN_FILE_BLOOD = ("a file `finding_<n>.blood` that defines `fn hpf_run() -> str` with no arguments (`run()` in this text is that function). hpflow puts the file beside `project/{file}`, in the namespace of that file, and calls `hpf_run()` from a `test` block under `provide {{ std.sys.Host }}`. So it can call the private functions and types of that namespace by their short names, and other items by their full names. When the file has more than one namespace, start your file with the `namespace` line that you need. `hpf_run()` calls the function on the input of your finding and returns a short `str` that shows the result (use `\"${{value}}\"`, or build the text from its fields). It names its services with `needs {{ ... }}`, and it has no `fails`: catch each failure with `try {{ ... }} catch {{ ... }}` and return its name. A trap (a failed `requires`, a bad index, an overflow) ends the run, and the result is then `trap: <code>`, for example `trap: bounds_check`: a call that traps by mistake is a finding, but a trap of your own code is not. hpflow builds it with `blood test`, so use only `std` and the packages that the package of the file has. `hpf_run()` must be deterministic: no real time, no random values, no network, no paths outside a `std.r#test.TempDir`.")
+
+BLOOD_PARTS = [
+    (RUN_FILE, RUN_FILE_BLOOD),
+    ("the Python source of a tool", "the Blood source of a tool"),
+    ("its docstring, its comments", "its doc comments, its contracts (`requires`, `ensures`), its comments"),
+    ("a docstring, a comment", "a doc comment, a contract, a comment"),
+    ("You can run Python on the project to check a finding, for example `cd project && python3 -c \"...\"`.",
+     "You can run Blood to check a finding: copy `project/` to a new folder first (a run writes files), add a test file `<name>_tests.blood` there, and run `blood test -k <text of the test name>` in the folder of its package. `blood guide` and `blood guide std` show the language. A run can fail there when the package needs C files that git does not track. hpflow builds and runs each `finding_<n>.blood` after your run."),
+    ("(Python package, tests and documentation)", "(Blood packages, tests and documentation)"),
+    ("For claim `k`, the file `claim_<k>.py` defines `run()`, which calls the function on the input of the claim",
+     "For claim `k`, the file `claim_<k>.blood` defines `fn hpf_run() -> str` (`run()` in this text), which calls the function on the input of the claim. hpflow ran it from a `test` block in a file beside the file of the function, in its namespace, with `blood test`"),
+    ("You can run a claim again: `cd project && python3 -c \"import sys; sys.path.insert(0, '{imp}'); exec(open('../claim_1.py').read()); print(run())\"`.",
+     "You can run a claim again: copy `project/` to a new folder (a run writes files), add the claim there as a file `<name>_tests.blood` with the namespace line and a test that calls `hpf_run()`, and run `blood test -k <text of the test name>`."),
+    ("Read the function, its docstring and comments, the documentation, the tests in `project/tests` that cover it",
+     "Read the function, its doc comments, contracts and comments, the documentation, the tests that cover it (`test` blocks in the `*_tests.blood` and `tests.blood` files)"),
+    ("A test in `project/tests` that asserts the current behavior", "A test that asserts the current behavior"),
+    ("a value past each limit, an empty value, and None.", "a value past each limit, an empty value, and `.None`."),
+    ("- Say how a refusal looks: the function raises, or it returns the input unchanged.",
+     "- Say how a refusal looks: the function fails (`fails`), traps on its contract, or returns the input unchanged."),
+    ("A quiet return (None, an empty value, or a default)", "A quiet return (`.None`, an empty value, or a default)"),
+    ("the file `{info}/<id>_claim_<k>.py` defines `run()`, which shows the wrong result on this source",
+     "the file `{info}/<id>_claim_<k>.blood` defines `fn hpf_run() -> str`, which shows the wrong result on this source when hpflow calls it from a test beside `{file}`"),
+    ("3. Write regression tests in the new file `{test_file}`:",
+     "3. Write regression tests as `test` blocks in the new file `{test_file}`. Start it with the `namespace` line of `{file}`, so the tests can call its private functions:"),
+    ("Comments and docstrings in short plain sentences", "Comments and doc comments in short plain sentences"),
+    ("conflicts with the docstring, the documentation", "conflicts with the doc comments, the documentation"),
+    ("the docstrings, the comments", "the doc comments, the comments"),
+]
