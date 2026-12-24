@@ -921,6 +921,11 @@ def prepare_folder(ctx: Context, folder: Path) -> None:
         shutil.rmtree(folder)
     folder.mkdir(parents=True)
     copy_tree(ctx.src, folder / "project")
+    if next((folder / "project").rglob("package.blood"), None):
+        # A worker has no other way to run a Blood repro: Claude Code refuses `cp -r`, and `project/` does not have the
+        # C files that git does not track.
+        (folder / briefs.BLOOD_RUN).write_text(
+            check_script(folder, "hpflow.blood", ["repro", "--repo", str(ctx.repo()), "--folder", str(folder)]), encoding="utf-8")
 
 
 def review_groups(targets: List[Dict[str, Any]], group: str, group_size: int) -> List[List[Dict[str, Any]]]:

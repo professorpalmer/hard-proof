@@ -1,5 +1,25 @@
 # Changelog of hpflow
 
+## 0.12.0 (2026-12-23)
+
+- `hpf` reads Blood (`.blood`). The definitions come from the Blood compiler
+  (`blood lsp`), not from a parser of hpflow. Repros, probes, fix tests, the
+  suite check, mutants and the ledger use `blood test`. A trap is a result.
+  It needs `blood` on `PATH`. See "Blood" in the README. Tried on macOS with
+  Blood 0.0.21 only.
+- A Blood file in which no repro can run is a not-reviewed row that names the
+  reason: no compiler, no package, a type error, a pinned compiler that is
+  absent, or a C file that git does not track and that nobody downloaded.
+- A Blood finding that names a cause needs a control: the same call without
+  that cause must succeed. The first audit of a real Blood program confirmed
+  a false finding, because the folder of its repro was not a git repository.
+- The folder of a Blood worker has `run_repro.py`: one command that runs a
+  repro as hpflow runs it, with the C files that git does not track. Before,
+  no worker could run Blood: the shell list refused `blood` and `cp -r`.
+  hpflow deletes the build of a worker when the worker ends.
+- The ledger reads a file of a commit through symbolic links, as it does in a
+  work tree. Before, the text was the target of the link.
+
 ## 0.11.2 (2026-12-19)
 
 - A review or verify worker gets `PUPPETMASTER_RATE_LIMIT_PATH` set to

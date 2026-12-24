@@ -23,7 +23,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hpflow import blood, commands, lang, ledger, mutation  # noqa: E402
+from hpflow import blood, briefs, commands, lang, ledger, mutation  # noqa: E402
 from hpflow.cli import main  # noqa: E402
 from hpflow.common import UsageError  # noqa: E402
 from hpflow.runner import Runner  # noqa: E402
@@ -356,6 +356,22 @@ class ReproTest(BloodCase):
         # A test file with an error of its own does not stop a repro.
         self.write("src/shapes_tests.blood", 'namespace fx.shapes\ntest "bad" { let x: u64 = "a" }\n')
         self.assertEqual(self.repro(lang.of(SHAPES).probe_snippet(SHAPES, "")), {"ok": True, "result": "loaded"})
+
+    def test_a_worker_runs_a_repro_with_the_script_of_its_folder(self):
+        self.init()
+        folder = self.out / "runs" / "1"
+        commands.prepare_folder(self.ctx(), folder)
+        (folder / "finding_1.blood").write_text('fn hpf_run() -> str { "${hidden(1)}" }\n', encoding="utf-8")
+        (folder / "finding_2.blood").write_text("fn hpf_run() -> str { gone(1) }\n", encoding="utf-8")
+        before = sorted((folder / "project").rglob("*"))
+        run = [sys.executable, str(folder / briefs.BLOOD_RUN)]
+        for file in (SHAPES, "project/" + SHAPES):  # From each current folder.
+            got = subprocess.run([*run, file, "finding_1.blood"], cwd=self.repo, capture_output=True, text=True)
+            self.assertEqual((got.returncode, got.stdout.strip()), (0, "2"), got.stderr)
+        got = subprocess.run([*run, SHAPES, "finding_2.blood"], cwd=folder, capture_output=True, text=True)
+        self.assertEqual(got.returncode, 1)
+        self.assertIn("gone", got.stdout)
+        self.assertEqual(sorted((folder / "project").rglob("*")), before)
 
     def test_a_repro_has_the_home_of_the_audit_and_services(self):
         home = str(self.repo.parent / "home")

@@ -359,6 +359,9 @@ In the first audit of a real Blood program, a repro failed because its folder
 was not a git repository, and two verifiers took that for the effect of a git
 setting.
 
+A worker can run a repro itself: `python3 run_repro.py FILE finding_1.blood` in
+its folder prints the result, or the errors of the compiler.
+
 A native build needs each C file that a `package.blood` names. When git
 ignores such a file (for example a source that a script downloads), hpflow
 takes it from the work tree of the repository, or from its main worktree. When

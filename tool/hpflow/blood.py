@@ -30,7 +30,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlsplit
 
-from .common import clean_text, copy_tree, digest, git, run_group, snippet_env
+from .common import WORKER_TRY, clean_text, copy_tree, digest, git, run_group, snippet_env
 
 MANIFEST, WORKSPACE = "package.blood", "workspace.blood"
 # The time of the check and the link of the tests, which a run adds to its own limit.
@@ -672,12 +672,28 @@ def ledger_command(file: str, test_file: str) -> str:
                      shell_quote(test_file)])
 
 
+def repro(folder: Path, repo: Optional[Path], file: str, snippet: Path, limit: float) -> int:
+    """Run one repro for a worker, in a new copy of the `project` of its folder. The exit code is 0 when it ran."""
+    file = PurePosixPath(os.path.normpath(file)).as_posix()
+    file = file[len("project/"):] if file.startswith("project/") else file
+    # The folder keeps the build of the last run, so only the first run is slow. hpflow deletes it after the worker.
+    place = folder / WORKER_TRY
+    tree = place / "project"
+    shutil.rmtree(tree, ignore_errors=True)
+    copy_tree(folder / "project", tree)
+    got = run_repro(tree, snippet if snippet.is_file() else folder / snippet, file, place / "home", limit, repo)
+    print(got["result"] if got.get("ok") else f"{got.get('error')}: {got.get('message')}")
+    return 0 if got.get("ok") else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """`python -m hpflow.blood test [--repo R] [--related | --all] [--timeout S] FILE [TESTS...]`: the test command of a
-    fix check, run in the current folder (the tree)."""
+    fix check, run in the current folder (the tree).
+    `python -m hpflow.blood repro --folder D [--repo R] FILE SNIPPET`: one repro of a worker whose folder is D."""
     ap = argparse.ArgumentParser(prog="hpflow.blood")
-    ap.add_argument("command", choices=["test"])
+    ap.add_argument("command", choices=["test", "repro"])
     ap.add_argument("--repo")
+    ap.add_argument("--folder", default=".")
     ap.add_argument("--related", action="store_true", help="run each test that reaches one of the files TESTS")
     ap.add_argument("--all", action="store_true", help="run each test of the workspace of FILE")
     ap.add_argument("--timeout", type=float, default=300, help="the most seconds of one test")
@@ -687,6 +703,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
+    if a.command == "repro":
+        if len(a.tests) != 1:
+            ap.error("repro needs the file of the function and one file with the repro")
+        return repro(Path(a.folder).resolve(), Path(a.repo) if a.repo else None, a.file, Path(a.tests[0]), 60)
     return test(Path.cwd(), Path(a.repo) if a.repo else None, a.file, a.tests or [a.file], a.related, a.all,
                 a.timeout)
 

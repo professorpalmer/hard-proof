@@ -751,6 +751,8 @@ with open(result_file, "w", encoding="utf-8") as handle:
     json.dump(result, handle)
 '''
 
+# The folder in the folder of a worker where it runs its repros (`hpflow.blood repro`). A build can take 100 MB.
+WORKER_TRY = ".hpflow-try"
 MISSING = ("ImportError", "AttributeError", "ModuleNotFoundError", "NameError")
 # A repro with one of these results did not run to an answer, so it says nothing about the code.
 NO_ANSWER = ("time limit", "no output", "no run") + MISSING

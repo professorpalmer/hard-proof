@@ -11,8 +11,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hpflow import blood, lang  # noqa: E402
-from hpflow.common import CommitTree, StepError  # noqa: E402
+from hpflow import adapters, blood, briefs, direct, lang  # noqa: E402
+from hpflow.common import WORKER_TRY, CommitTree, StepError  # noqa: E402
 from hpflow.ledger import commit_reader  # noqa: E402
 
 
@@ -165,6 +165,28 @@ class Limits(Folder):
         with mock.patch("hpflow.common.run_group", lambda command, *a, **k: (ran.append(command), (0, "", ""))[1]):
             lang.named("blood").suite_problems({"blood_test": "T", "file": "a/x.blood"}, self.top, ["a/x.blood", "b/gone.blood"], "", None)
         self.assertEqual(ran, ["T --all a/x.blood", "T --all b/gone.blood"])
+
+
+class Worker(unittest.TestCase):
+    def test_a_worker_can_run_blood(self) -> None:
+        """The briefs of a Blood file tell a worker to run `blood`, and a shell command with no rule is refused."""
+        for commands in (adapters.SHELL_COMMANDS, adapters.FIX_COMMANDS):
+            allowed = adapters.payload("claude-code", commands=commands)["allowed_tools"]
+            self.assertIn("Bash(blood:*)", allowed)
+
+    def test_each_brief_of_a_blood_file_names_the_script(self) -> None:
+        language = lang.named("blood")
+        for text in (briefs.REVIEW_ARM["shell"], briefs.VERIFY):
+            self.assertIn(f"python3 {briefs.BLOOD_RUN} FILE ", language.brief(text))
+        language.brief(briefs.VERIFY).format(repo="r", head="h", imp=".")
+
+    def test_the_build_of_a_worker_goes_away(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner, folder = direct.DirectRunner(Path(tmp) / "graphs"), Path(tmp) / "run"
+            (folder / WORKER_TRY / "project").mkdir(parents=True)
+            with mock.patch.object(runner, "_run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                runner.run({}, folder)
+            self.assertEqual(list(folder.iterdir()), [])
 
 
 class Commits(Folder):
