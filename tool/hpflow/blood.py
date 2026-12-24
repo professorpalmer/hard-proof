@@ -35,6 +35,8 @@ from .common import clean_text, copy_tree, digest, git, run_group, snippet_env
 MANIFEST, WORKSPACE = "package.blood", "workspace.blood"
 # The time of the check and the link of the tests, which a run adds to its own limit.
 BUILD_TIMEOUT = float(os.environ.get("HPFLOW_BLOOD_TIMEOUT") or 1800)
+# The time that all tests of one run get, after the build.
+RUN_TIMEOUT = 1500
 # The time of one read of a file by the compiler.
 READ_TIMEOUT = 600
 # The exit code of `test` when a test did not compile: for the mutation check that is an invalid mutant.
@@ -71,7 +73,7 @@ def on_path() -> str:
     found = shutil.which("blood")
     if not found:
         raise Unavailable("no `blood` on PATH: install the Blood compiler")
-    return found
+    return os.path.abspath(found)  # The compiler runs in another folder than hpflow.
 
 
 def compiler(folder: Path) -> str:
@@ -111,9 +113,11 @@ def short(text: str, size: int = 600) -> str:
 # ---------------------------------------------------------------- packages
 
 def package_dir(tree: Path, file: str) -> Optional[Path]:
-    """The nearest folder of `file` in `tree` with a package.blood, or None."""
+    """The nearest folder of `file` in `tree` with a package.blood, or None. Also None for a path that leaves the tree."""
     root = Path(tree).resolve()
-    here = (root / file).parent
+    here = Path(os.path.normpath(root / file)).parent
+    if here != root and root not in here.parents:
+        return None
     for d in [here, *here.parents]:
         if (d / MANIFEST).is_file():
             return d
@@ -125,7 +129,12 @@ def package_dir(tree: Path, file: str) -> Optional[Path]:
 def project_dir(tree: Path, package: Path) -> Path:
     """The highest folder of `tree` above `package` (or it) that has a package.blood or a workspace.blood: the packages
     that the compiler can read for `package` are below it."""
-    root, top = Path(tree).resolve(), package
+    root = Path(tree).resolve()
+    if package != root and root not in package.parents:
+        package = package.resolve()  # The caller has the tree through a link.
+    if package != root and root not in package.parents:
+        return package
+    top = package
     for d in [package, *package.parents]:
         if (d / MANIFEST).is_file() or (d / WORKSPACE).is_file():
             top = d
@@ -153,8 +162,9 @@ def source_files(top: Path) -> Dict[str, bytes]:
 
 def manifest_files(text: str) -> List[str]:
     """The quoted strings of a package.blood that can be the name of a file with C code (`c_sources`). The caller looks
-    which of them are files, so a string with another meaning does nothing."""
-    return [s for s in re.findall(r'"([^"\\\n]+)"', text) if re.search(r"\.(c|cc|cpp|cxx|m|mm|s|S|a|o|h|hpp)$", s)]
+    which of them are files, so a string with another meaning does nothing. A string in a comment is none."""
+    strings = [m.group(1) for m in re.finditer(r'//[^\n]*|"((?:[^"\\\n]|\\.)*)"', text)]
+    return [s for s in strings if s and "\\" not in s and re.search(r"\.(c|cc|cpp|cxx|m|mm|s|S|a|o|h|hpp)$", s)]
 
 
 # ---------------------------------------------------------------- the definitions of a file
@@ -163,7 +173,7 @@ def messages(data: bytes) -> Iterator[Dict[str, Any]]:
     """The messages of a language server."""
     while data:
         head, _, rest = data.partition(b"\r\n\r\n")
-        m = re.search(rb"Content-Length: *(\d+)", head)
+        m = re.search(rb"Content-Length: *(\d+)", head, re.I)
         if not m or len(rest) < int(m.group(1)):
             raise NotLoaded("the Blood language server gave an answer that hpflow cannot read")
         yield json.loads(rest[:int(m.group(1))].decode("utf-8"))
@@ -203,24 +213,29 @@ def ask(exe: str, folder: Path, path: Path, text: str) -> Tuple[List[Dict[str, A
 
 def index_of(text: str) -> Any:
     """A function from a position of the language server (a line, a UTF-16 offset in it) to the index in `text`. A line
-    ends at "\\r\\n", at "\\n" and at a lone "\\r", as in the protocol."""
+    ends at "\\r\\n", at "\\n" and at a lone "\\r", as in the protocol. An offset after the end of a line is its end."""
     starts = [0] + [m.end() for m in re.finditer(r"\r\n|\n|\r", text)]
 
     def index(at: Dict[str, int]) -> int:
         if at["line"] >= len(starts):
             return len(text)
         i, units = starts[at["line"]], at["character"]
-        while units > 0 and i < len(text):
+        while units > 0 and i < len(text) and text[i] not in "\r\n":
             units -= 2 if ord(text[i]) > 0xFFFF else 1
             i += 1
         return i
     return index
 
 
+def lines_of(text: str) -> List[str]:
+    """The lines of a file as the compiler counts them. `splitlines` also ends a line at characters such as U+2028."""
+    return re.split(r"\r\n|\n|\r", text.lstrip("\ufeff"))
+
+
 def namespace_of(text: str) -> Optional[str]:
     """The first `namespace` of a file: its first line that is not blank and not a comment. None when another line comes
     first."""
-    for line in text.lstrip("﻿").splitlines():
+    for line in lines_of(text):
         if line.strip() and not line.strip().startswith("//"):
             m = re.match(r"\s*namespace\s+([\w.#]+)", line)
             return m.group(1) if m else None
@@ -228,7 +243,7 @@ def namespace_of(text: str) -> Optional[str]:
 
 
 def has_definitions(text: str) -> bool:
-    lines = [x.strip() for x in text.lstrip("﻿").splitlines()]
+    lines = [x.strip() for x in lines_of(text)]
     return any(x and not x.startswith("//") and not re.fullmatch(r"namespace\s+[\w.#]+\s*;?\s*(//.*)?", x) for x in lines)
 
 
@@ -293,7 +308,9 @@ def read(exe: str, files: Dict[str, bytes], package: Path, rel: str, text: str) 
             time.sleep(wait)
     own = errors.pop(root / rel, None)
     if own:
-        raise NotLoaded(short("; ".join(own[:3])), own=True)
+        # With an error in another file too, the fault can be there: a name of that file is then not known here.
+        others = [f"{k.name}, {v[0]}" for k, v in errors.items()]
+        raise NotLoaded(short("; ".join([*own[:3], *others[:2]])), own=not others)
     if errors:
         where, what = next(iter(errors.items()))
         name = where.relative_to(root).as_posix() if root in where.parents else where.name
@@ -350,7 +367,7 @@ def find(tree: Path, file: str, text: str, name: str, nth: int) -> Optional[Dict
 def function_source(tree: Path, file: str, text: str, name: str, nth: int = 1) -> Optional[str]:
     """The text of definition `nth` of `name`, from its doc comment to its end, with plain line ends."""
     d = find(tree, file, text, name, nth)
-    return None if d is None else text[d["at"]:d["to"]].replace("\r\n", "\n") + "\n"
+    return None if d is None else re.sub(r"\r\n?", "\n", text[d["at"]:d["to"]]) + "\n"
 
 
 # ---------------------------------------------------------------- mutants
@@ -359,7 +376,7 @@ SWAPS = {"==": ["!="], "!=": ["=="], "<": ["<=", ">="], "<=": ["<", ">"], ">": [
          "&&": ["||"], "||": ["&&"], "+": ["-"], "-": ["+"], "*": ["/"], "/": ["*"]}
 WORDS = {"true": "false", "false": "true"}
 _TOKEN = re.compile(r"""(?P<skip>\s+|//[^\n]*|r(?P<h>\#*)".*?"(?P=h)|'(?:\\.[^'\n]*|[^'\\\n])')"""
-                    r"""|(?P<word>(?:r\#)?[A-Za-z_]\w*|\d[\w.]*\w|\d)"""
+                    r"""|(?P<word>(?:r\#)?[A-Za-z_]\w*|\d\w*(?:\.\d\w*)*)"""
                     r"""|(?P<op>->|=>|\.\.=|\.\.|\?\?|==|!=|<=|>=|&&|\|\||<<|>>|[^\w\s])""", re.S)
 
 
@@ -439,7 +456,7 @@ def tracked(repo: Path, path: Path) -> bool:
 
 def missing_inputs(tree: Path, top: Path) -> List[Path]:
     """The C files that a package.blood below `top` names and that `tree` does not have, as paths in `tree`."""
-    root, out = Path(tree).resolve(), []
+    root, top, out = Path(tree).resolve(), Path(top).resolve(), []
     for name, data in source_files(top).items():
         if PurePosixPath(name).name == MANIFEST:
             for item in manifest_files(data.decode("utf-8", "replace")):
@@ -604,20 +621,21 @@ def test_file_for(file: str) -> str:
 
 
 def test(tree: Path, repo: Optional[Path], file: str, tests: Sequence[str], related: bool, whole: bool,
-         timeout: float) -> int:
+         limit: float) -> int:
     """Run the tests of the files `tests` with the package of `file`. With `related`, the tests that reach the files
-    `tests`. With `whole`, each test. The exit code: 0, NO_TESTS, BUILD_FAILED, or a failure."""
+    `tests`. With `whole`, each test. `limit`: the most seconds of one test. The exit code: 0, NO_TESTS, BUILD_FAILED, or a failure."""
     root = tree.resolve()
     package = package_dir(root, file)
     if package is None:
         print(f"hpflow: {no_package(root, file)}", file=sys.stderr)
         return 2
     names = [os.path.relpath(root / t, package) for t in tests]
+    timeout = max(RUN_TIMEOUT, limit) + BUILD_TIMEOUT
     args = [] if whole else ["--all-reaching", *names] if related else names
     # A store of its own: the check of a fix can run beside other checks.
     with tempfile.TemporaryDirectory(prefix="hpflow-blood-") as tmp:
         try:
-            code, report, err = run_tests(root, repo, package, args, Path(tmp) / "store", timeout, dict(os.environ), 300)
+            code, report, err = run_tests(root, repo, package, args, Path(tmp) / "store", timeout, dict(os.environ), limit)
         except (Unavailable, NotLoaded) as e:
             print(f"hpflow: {e}", file=sys.stderr)
             return 2
@@ -658,7 +676,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--repo")
     ap.add_argument("--related", action="store_true", help="run each test that reaches one of the files TESTS")
     ap.add_argument("--all", action="store_true", help="run each test of the workspace of FILE")
-    ap.add_argument("--timeout", type=float, default=1500)
+    ap.add_argument("--timeout", type=float, default=300, help="the most seconds of one test")
     ap.add_argument("file")
     ap.add_argument("tests", nargs="*")
     a = ap.parse_args(argv)
@@ -666,7 +684,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     return test(Path.cwd(), Path(a.repo) if a.repo else None, a.file, a.tests or [a.file], a.related, a.all,
-                a.timeout + BUILD_TIMEOUT)
+                a.timeout)
 
 
 if __name__ == "__main__":

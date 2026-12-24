@@ -426,16 +426,22 @@ class CommitTree:
     def path(self) -> Path:
         if self.tmp is None:
             code, out = git(self.repo, "ls-tree", "-r", "-z", "--name-only", self.commit)
-            names = out.split("\0") if code == 0 else []
+            if code != 0:
+                raise StepError(f"git ls-tree failed for {self.commit}")
+            names = out.split("\0")
             tops = sorted({n.split("/", 1)[0] for n in names if n.endswith(self.suffix)})
             tmp = tempfile.TemporaryDirectory(prefix="hpflow-commit-")
+            try:
+                if tops:
+                    tops += [n for n in names if n == "package.lock"]
+                    code, detail = write_commit(self.repo, self.commit, tops, Path(tmp.name) / "tree", Path(tmp.name) / "index")
+                    if code != 0:
+                        raise StepError(f"git checkout-index failed: {detail[-300:]}")
+                (Path(tmp.name) / "tree").mkdir(exist_ok=True)
+            except BaseException:
+                tmp.cleanup()
+                raise
             self.tmp = tmp
-            if tops:
-                tops += [n for n in names if n == "package.lock"]
-                code, detail = write_commit(self.repo, self.commit, tops, Path(tmp.name) / "tree", Path(tmp.name) / "index")
-                if code != 0:
-                    raise StepError(f"git checkout-index failed: {detail[-300:]}")
-            (Path(tmp.name) / "tree").mkdir(exist_ok=True)
         return Path(self.tmp.name).resolve() / "tree"
 
     def close(self) -> None:

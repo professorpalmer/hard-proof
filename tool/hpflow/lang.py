@@ -66,8 +66,8 @@ def is_test_path(path: str) -> bool:
     name = parts[-1] if parts else path
     if suffix(path) == ".py" or not suffix(path):
         return (any(p in ("tests", "test", "testing") for p in parts[:-1]) or name.startswith("test_")
-                or name.endswith("_test.py") or name == "conftest.py")
-    if any(p in TEST_FOLDERS for p in parts[:-1]):
+                or name.lower().endswith("_test.py") or name == "conftest.py")
+    if any(p.lower() in TEST_FOLDERS for p in parts[:-1]):
         return True
     stem = name.lower()
     if suffix(path) == ".blood" and (stem == "tests.blood" or stem.endswith(("_tests.blood", "_spec.blood"))):
@@ -620,17 +620,23 @@ class Blood(Language):
         return red["exit_code"] not in (0, blood.NO_TESTS, None) or bool(red.get("timed_out"))
 
     def suite_problems(self, spec, tree, files, test_file, run_tests):
-        """Run the tests that reach a changed file. No such test is no failure."""
+        """Run the tests that reach a changed file, in the package of each file. No such test is no failure."""
         from . import blood
         from .common import run_group, shell_quote
         files = list(dict.fromkeys(files))
         here = [f for f in files if (Path(tree) / f).is_file()]
         # A deleted or renamed file reaches no test: then each test of the workspace runs.
-        args = ["--related", spec["file"], *here] if len(here) == len(files) else ["--all", spec["file"]]
-        command = " ".join([spec["blood_test"], *(shell_quote(a) for a in args)])
-        code, out, err = run_group(command, tree, int(1500 + blood.BUILD_TIMEOUT), shell=True)
-        if code not in (0, blood.NO_TESTS):
-            return ["tests of the repository fail after the change:\n" + (out + err)[-2000:]], []
+        runs = [["--all", spec["file"]]]
+        if len(here) == len(files):
+            packages: Dict[Any, List[str]] = {}
+            for f in here:
+                packages.setdefault(blood.package_dir(Path(tree), f), []).append(f)
+            runs = [["--related", fs[0], *fs] for package, fs in packages.items() if package is not None]
+        for args in runs:
+            command = " ".join([spec["blood_test"], *(shell_quote(a) for a in args)])
+            code, out, err = run_group(command, tree, int(blood.RUN_TIMEOUT + blood.BUILD_TIMEOUT), shell=True)
+            if code not in (0, blood.NO_TESTS):
+                return ["tests of the repository fail after the change:\n" + (out + err)[-2000:]], []
         return [], []
 
     def ledger_command(self, audit, file, test_file, tree):

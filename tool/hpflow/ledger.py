@@ -95,7 +95,7 @@ def tree_reader(root: Path) -> Reader:
 
 def commit_reader(repo: Path, commit: str) -> Reader:
     def read(rel: str) -> Optional[str]:
-        code, out = git(repo, "show", f"{commit}:{rel}")
+        code, out = git(repo, "cat-file", "blob", f"{commit}:{rel}")  # A folder is no file.
         # `git` keeps a byte that is not UTF-8 as a surrogate escape. As in `tree_reader`, it becomes U+FFFD.
         return out.encode("utf-8", "surrogateescape").decode("utf-8", errors="replace") if code == 0 else None
     read.root = repo  # type: ignore[attr-defined]
