@@ -449,7 +449,7 @@ def blood_build_paths(root: Path, commit: str) -> Tuple[List[str], List[str]]:
                 # The folder of a C file has its headers. The root of the repository is no such folder.
                 files.append(str(PurePosixPath(path).parent) if "/" in path else path)
     folders += sorted({n.split("/", 1)[0] for n in manifests if "/" in n} - set(folders) - set(files))
-    return folders, list(dict.fromkeys(files))
+    return folders, [f for f in dict.fromkeys(files) if f.split("/", 1)[0] not in folders]
 
 
 def review_paths(audit: Dict[str, Any]) -> List[str]:

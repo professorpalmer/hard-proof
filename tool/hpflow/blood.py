@@ -78,14 +78,18 @@ def compiler(folder: Path) -> str:
     """The compiler for the package folder `folder`: the version that its `toolchain` line pins, when it is installed.
     hpflow does not download a compiler that the code under audit names: then this raises NotLoaded."""
     exe = on_path()
-    env = dict(os.environ, BLOOD_TOOLCHAIN_AUTO="0")
-    code, out, err = run_group([exe, "-V"], folder, 60, env=env)
-    m = re.match(r"blood (\S+)", out)
-    if code != 0 or not m:
+    # `blood -V` does not look at the pin. `blood guide list` does, and it starts the pinned version from the home folder.
+    # With an empty home it works only when `exe` is the right version, and else it names the version that it needs.
+    with tempfile.TemporaryDirectory(prefix="hpflow-blood-") as home:
+        code, out, err = run_group([exe, "guide", "list"], folder, 60,
+                                   env=dict(os.environ, HOME=home, BLOOD_TOOLCHAIN_AUTO="0"))
+    if code == 0:
+        return os.path.realpath(exe)
+    m = re.search(r"toolchain (\d[\w.+-]*) is not installed", err)
+    pinned = Path.home() / ".blood" / "toolchains" / f"v{m.group(1)}" / "blood" if m else None
+    if pinned is None or not pinned.is_file():
         raise NotLoaded("the Blood compiler of the package does not start: " + short(err or out))
-    # The binary of that version, so a run with another HOME needs no search for it.
-    pinned = Path(os.path.realpath(exe)).parent.parent / f"v{m.group(1)}" / Path(exe).name
-    return str(pinned) if pinned.is_file() else exe
+    return str(pinned)
 
 
 def blood_env(base: Dict[str, str]) -> Dict[str, str]:
@@ -433,6 +437,18 @@ def tracked(repo: Path, path: Path) -> bool:
     return code == 0
 
 
+def missing_inputs(tree: Path, top: Path) -> List[Path]:
+    """The C files that a package.blood below `top` names and that `tree` does not have, as paths in `tree`."""
+    root, out = Path(tree).resolve(), []
+    for name, data in source_files(top).items():
+        if PurePosixPath(name).name == MANIFEST:
+            for item in manifest_files(data.decode("utf-8", "replace")):
+                target = Path(os.path.normpath((top / name).parent / item))
+                if root in target.parents and not target.exists():
+                    out.append(target)
+    return out
+
+
 def add_inputs(tree: Path, repo: Optional[Path], top: Path) -> List[Path]:
     """Put each C file that a package.blood of `top` names, that `tree` does not have and that git does not track, from
     the work tree of `repo` into `tree` (for example the source of SQLite, which a script of the project downloads):
@@ -443,32 +459,24 @@ def add_inputs(tree: Path, repo: Optional[Path], top: Path) -> List[Path]:
     if repo is None:
         return added
     repos = [r for r in dict.fromkeys([Path(repo).resolve(), main_worktree(Path(repo))]) if r is not None and r != root]
-    for name, data in source_files(top).items():
-        if PurePosixPath(name).name != MANIFEST:
-            continue
-        folder = (top / name).parent
-        for item in manifest_files(data.decode("utf-8", "replace")):
-            target = Path(os.path.normpath(folder / item))
-            if target.exists() or root not in target.parents:
+    for target in missing_inputs(root, top):
+        for r in repos:
+            source = r / target.relative_to(root)
+            if target.exists() or not source.is_file() or r not in source.resolve().parents or tracked(r, source):
                 continue
-            for r in repos:
-                source = r / target.relative_to(root)
-                if not source.is_file() or r not in source.resolve().parents or tracked(r, source):
-                    continue
-                if not target.parent.exists():
-                    # The highest new folder, so the clean-up leaves nothing.
-                    new = next(d for d in [target.parent, *target.parent.parents] if d.parent.exists())
-                    new.mkdir()
-                    added.append(new)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    copy_tree(source.parent, target.parent)
-                else:
-                    headers = [h for h in source.parent.iterdir() if h.suffix in (".h", ".hpp", ".inc") and h.is_file()]
-                    for f in [source, *headers]:
-                        if not (target.parent / f.name).exists():
-                            shutil.copy(f, target.parent / f.name)
-                            added.append(target.parent / f.name)
-                break
+            if not target.parent.exists():
+                # The highest new folder, so the clean-up leaves nothing.
+                new = next(d for d in [target.parent, *target.parent.parents] if d.parent.exists())
+                new.mkdir()
+                added.append(new)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                copy_tree(source.parent, target.parent)
+            else:
+                headers = [h for h in source.parent.iterdir() if h.suffix in (".h", ".hpp", ".inc") and h.is_file()]
+                for f in [source, *headers]:
+                    if not (target.parent / f.name).exists():
+                        shutil.copy(f, target.parent / f.name)
+                        added.append(target.parent / f.name)
     return added
 
 
@@ -483,6 +491,7 @@ def run_tests(tree: Path, repo: Optional[Path], package: Path, args: Sequence[st
     cmd = [exe, "test", "--json", "--db", str(db), "--timeout", str(max(1, math.ceil(limit))), *args]
     try:
         added = add_inputs(tree, repo, top)
+        gone = [p.relative_to(Path(tree).resolve()).as_posix() for p in missing_inputs(tree, top)]
         for wait in (3, 6, 12, 0):
             code, out, err = run_group(cmd, package, timeout, env=blood_env(env))
             if code in (0, None) or BUSY not in out + err or not wait:
@@ -498,6 +507,9 @@ def run_tests(tree: Path, repo: Optional[Path], package: Path, args: Sequence[st
         report = json.loads(out)
     except ValueError:
         report = None
+    if code != 0 and gone:
+        # The compiler does not name the file ("missing package input").
+        err = f"the repository does not have {', '.join(gone)}, which a {MANIFEST} names. {err}"
     return code, report if isinstance(report, dict) else {}, err or ("" if report else out)
 
 
@@ -560,7 +572,8 @@ def run_repro(tree: Path, snippet: Path, file: Optional[str], home: Path, timeou
         return no_run(f"the test did not build and run in {timeout + BUILD_TIMEOUT:.0f} seconds", "no build")
     ran = [c for c in report.get("choices") or [] if c.get("observation")]
     if len(ran) != 1:
-        return no_run(("\n".join(refusals(report)) or err or "the compiler found no test of the repro")[:1500], "no build")
+        why = [err, *refusals(report)] if err or report.get("refusals") else ["the compiler found no test of the repro"]
+        return no_run("\n".join(w for w in why if w)[:1500], "no build")
     seen = ran[0]["observation"]
     detail = clean_text(str(seen.get("detail") or ""))
     if seen.get("stop") == "Timeout":
@@ -619,6 +632,8 @@ def test(tree: Path, repo: Optional[Path], file: str, tests: Sequence[str], rela
     if report.get("failed"):
         return 1
     if report.get("refused"):
+        if not report.get("picked") and set(refusals(report)) <= {"no matching tests", "unknown test target"}:
+            return NO_TESTS
         print("\n".join(refusals(report))[:3000])
         return BUILD_FAILED
     if not report or not report.get("picked"):
