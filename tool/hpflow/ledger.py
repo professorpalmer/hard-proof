@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import os
-import posixpath
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,22 +94,21 @@ def tree_reader(root: Path) -> Reader:
     return read
 
 
-def link_target(repo: Path, commit: str, rel: str) -> str:
-    """The path of the file that `rel` is in the commit: a symbolic link leads to its file, as in a work tree."""
-    for _ in range(8):
-        code, out = git(repo, "ls-tree", "-z", commit, "--", rel)
-        if code != 0 or not out.startswith("120000 "):
-            break
-        code, to = git(repo, "cat-file", "blob", f"{commit}:{rel}")
-        rel = posixpath.normpath(posixpath.join(posixpath.dirname(rel), to))
-    return rel
+def file_at(repo: Path, commit: str, rel: str) -> Optional[str]:
+    """The text of the file `rel` in the commit, or None. git follows the symbolic links, as a work tree does."""
+    if "\n" in rel:  # The batch form has one name on each line.
+        code, out = git(repo, "cat-file", "blob", f"{commit}:{rel}")
+        return out if code == 0 else None
+    code, out = git(repo, "cat-file", "--batch", "--follow-symlinks", stdin=f"{commit}:{rel}\n")
+    head, _, rest = out.partition("\n")
+    return rest[:-1] if code == 0 and re.fullmatch(r"[0-9a-f]+ blob \d+", head) else None
 
 
 def commit_reader(repo: Path, commit: str) -> Reader:
     def read(rel: str) -> Optional[str]:
-        code, out = git(repo, "cat-file", "blob", f"{commit}:{link_target(repo, commit, rel)}")  # A folder is no file.
+        out = file_at(repo, commit, rel)
         # `git` keeps a byte that is not UTF-8 as a surrogate escape. As in `tree_reader`, it becomes U+FFFD.
-        return out.encode("utf-8", "surrogateescape").decode("utf-8", errors="replace") if code == 0 else None
+        return None if out is None else out.encode("utf-8", "surrogateescape").decode("utf-8", errors="replace")
     read.root = repo  # type: ignore[attr-defined]
     # The files of the commit, for a parse that reads the package of a file.
     read.tree = CommitTree(repo, commit)  # type: ignore[attr-defined]

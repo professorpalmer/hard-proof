@@ -176,7 +176,11 @@ def messages(data: bytes) -> Iterator[Dict[str, Any]]:
         m = re.search(rb"(?:^|\r\n)Content-Length: *(\d+)", head, re.I)
         if not m or len(rest) < int(m.group(1)):
             raise NotLoaded("the Blood language server gave an answer that hpflow cannot read")
-        yield json.loads(rest[:int(m.group(1))].decode("utf-8"))
+        try:
+            message = json.loads(rest[:int(m.group(1))].decode("utf-8"))
+        except ValueError:
+            raise NotLoaded("the Blood language server gave an answer that hpflow cannot read") from None
+        yield message
         data = rest[int(m.group(1)):]
 
 

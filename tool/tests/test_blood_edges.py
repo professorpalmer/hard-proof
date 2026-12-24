@@ -84,6 +84,11 @@ class Text(unittest.TestCase):
         self.assertEqual(list(blood.messages(b'content-length: 8\r\n\r\n{"id":1}')), [{"id": 1}])
         self.assertEqual(list(blood.messages(b'X-Content-Length: 9\r\nContent-Length: 8\r\n\r\n{"id":1}')), [{"id": 1}])
 
+    def test_an_answer_that_is_not_json(self) -> None:
+        for body in (b"{x", b"\xff\xfe"):
+            with self.assertRaises(blood.NotLoaded):
+                list(blood.messages(b"Content-Length: %d\r\n\r\n" % len(body) + body))
+
     def test_only_one_byte_order_mark(self) -> None:
         self.assertEqual(blood.lines_of("\ufeff\ufeffa"), ["\ufeffa"])
 
@@ -171,6 +176,9 @@ class Commits(Folder):
         if self.links:
             (self.top / "one.blood").symlink_to("src/two.blood")
             (self.top / "src" / "two.blood").symlink_to("a.blood")
+            (self.top / "way").symlink_to("src")
+            (self.top / "round").symlink_to("again")
+            (self.top / "again").symlink_to("round")
         for args in (["init", "-q", "-b", "main"], ["add", "."],
                      ["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "one"]):
             subprocess.run(["git", "-C", str(self.top), *args], check=True, capture_output=True)
@@ -182,6 +190,8 @@ class Commits(Folder):
         self.assertIsNone(read(""))
         if self.links:
             self.assertEqual(read("one.blood"), "namespace a\n")
+            self.assertEqual(read("way/a.blood"), "namespace a\n")
+            self.assertIsNone(read("round"))
 
     def test_a_suffix_in_capitals(self) -> None:
         tree = CommitTree(self.top, "HEAD")
