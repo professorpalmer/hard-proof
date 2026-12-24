@@ -129,7 +129,7 @@ def package_dir(tree: Path, file: str) -> Optional[Path]:
 def project_dir(tree: Path, package: Path) -> Path:
     """The highest folder of `tree` above `package` (or it) that has a package.blood or a workspace.blood: the packages
     that the compiler can read for `package` are below it."""
-    root = Path(tree).resolve()
+    root, package = Path(tree).resolve(), Path(os.path.normpath(package))
     if package != root and root not in package.parents:
         package = package.resolve()  # The caller has the tree through a link.
     if package != root and root not in package.parents:
@@ -163,7 +163,7 @@ def source_files(top: Path) -> Dict[str, bytes]:
 def manifest_files(text: str) -> List[str]:
     """The quoted strings of a package.blood that can be the name of a file with C code (`c_sources`). The caller looks
     which of them are files, so a string with another meaning does nothing. A string in a comment is none."""
-    strings = [m.group(1) for m in re.finditer(r'//[^\n]*|"((?:[^"\\\n]|\\.)*)"', text)]
+    strings = [m.group(1) for m in re.finditer(r'//[^\r\n]*|"((?:[^"\\\r\n]|\\.)*)"', text)]
     return [s for s in strings if s and "\\" not in s and re.search(r"\.(c|cc|cpp|cxx|m|mm|s|S|a|o|h|hpp)$", s)]
 
 
@@ -173,7 +173,7 @@ def messages(data: bytes) -> Iterator[Dict[str, Any]]:
     """The messages of a language server."""
     while data:
         head, _, rest = data.partition(b"\r\n\r\n")
-        m = re.search(rb"Content-Length: *(\d+)", head, re.I)
+        m = re.search(rb"(?:^|\r\n)Content-Length: *(\d+)", head, re.I)
         if not m or len(rest) < int(m.group(1)):
             raise NotLoaded("the Blood language server gave an answer that hpflow cannot read")
         yield json.loads(rest[:int(m.group(1))].decode("utf-8"))
@@ -229,7 +229,7 @@ def index_of(text: str) -> Any:
 
 def lines_of(text: str) -> List[str]:
     """The lines of a file as the compiler counts them. `splitlines` also ends a line at characters such as U+2028."""
-    return re.split(r"\r\n|\n|\r", text.lstrip("\ufeff"))
+    return re.split(r"\r\n|\n|\r", text[1:] if text.startswith("\ufeff") else text)
 
 
 def namespace_of(text: str) -> Optional[str]:
@@ -461,7 +461,7 @@ def missing_inputs(tree: Path, top: Path) -> List[Path]:
         if PurePosixPath(name).name == MANIFEST:
             for item in manifest_files(data.decode("utf-8", "replace")):
                 target = Path(os.path.normpath((top / name).parent / item))
-                if root in target.parents and not target.exists():
+                if root in target.parents and target not in out and not target.exists():
                     out.append(target)
     return out
 
@@ -650,7 +650,7 @@ def test(tree: Path, repo: Optional[Path], file: str, tests: Sequence[str], rela
     if report.get("failed"):
         return 1
     if report.get("refused"):
-        if not report.get("picked") and set(refusals(report)) <= {"no matching tests", "unknown test target"}:
+        if not report.get("picked") and refusals(report) and set(refusals(report)) <= {"no matching tests", "unknown test target"}:
             return NO_TESTS
         print("\n".join(refusals(report))[:3000])
         return BUILD_FAILED

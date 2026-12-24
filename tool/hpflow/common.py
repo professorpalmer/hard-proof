@@ -429,7 +429,7 @@ class CommitTree:
             if code != 0:
                 raise StepError(f"git ls-tree failed for {self.commit}")
             names = out.split("\0")
-            tops = sorted({n.split("/", 1)[0] for n in names if n.endswith(self.suffix)})
+            tops = sorted({n.split("/", 1)[0] for n in names if n.lower().endswith(self.suffix)})
             tmp = tempfile.TemporaryDirectory(prefix="hpflow-commit-")
             try:
                 if tops:

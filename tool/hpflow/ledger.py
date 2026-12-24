@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93,9 +94,20 @@ def tree_reader(root: Path) -> Reader:
     return read
 
 
+def link_target(repo: Path, commit: str, rel: str) -> str:
+    """The path of the file that `rel` is in the commit: a symbolic link leads to its file, as in a work tree."""
+    for _ in range(8):
+        code, out = git(repo, "ls-tree", "-z", commit, "--", rel)
+        if code != 0 or not out.startswith("120000 "):
+            break
+        code, to = git(repo, "cat-file", "blob", f"{commit}:{rel}")
+        rel = posixpath.normpath(posixpath.join(posixpath.dirname(rel), to))
+    return rel
+
+
 def commit_reader(repo: Path, commit: str) -> Reader:
     def read(rel: str) -> Optional[str]:
-        code, out = git(repo, "cat-file", "blob", f"{commit}:{rel}")  # A folder is no file.
+        code, out = git(repo, "cat-file", "blob", f"{commit}:{link_target(repo, commit, rel)}")  # A folder is no file.
         # `git` keeps a byte that is not UTF-8 as a surrogate escape. As in `tree_reader`, it becomes U+FFFD.
         return out.encode("utf-8", "surrogateescape").decode("utf-8", errors="replace") if code == 0 else None
     read.root = repo  # type: ignore[attr-defined]

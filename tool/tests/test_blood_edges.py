@@ -54,6 +54,16 @@ class Packages(Folder):
         link = self.link()
         self.assertEqual(blood.project_dir(link, link), self.top / "tree")
 
+    def test_a_package_that_leaves_the_tree_is_its_own_project(self) -> None:
+        self.put("package.blood")
+        self.put("other/package.blood")
+        self.put("tree/package.blood")
+        self.assertEqual(blood.project_dir(self.top / "tree", self.top / "tree" / ".." / "other"), self.top / "other")
+
+    def test_a_c_file_with_two_mentions(self) -> None:
+        self.put("package.blood", 'c_sources: ["a.c", "./a.c"]')
+        self.assertEqual(blood.missing_inputs(self.top, self.top), [self.top / "a.c"])
+
     def test_a_missing_c_file_through_a_link(self) -> None:
         self.put("tree/package.blood", 'c_sources: ["native/a.c"]')
         link = self.link()
@@ -67,10 +77,15 @@ class Packages(Folder):
 class Text(unittest.TestCase):
     def test_the_c_files_of_a_manifest(self) -> None:
         text = 'name: "a \\" b",\n// c_sources: ["old.c"]\nurl: "http://x/y",\nc_sources: ["new.c"], // "gone.c"\n'
-        self.assertEqual(blood.manifest_files(text), ["new.c"])
+        for end in ("\n", "\r\n", "\r"):
+            self.assertEqual(blood.manifest_files(text.replace("\n", end)), ["new.c"])
 
     def test_a_header_name_in_small_letters(self) -> None:
         self.assertEqual(list(blood.messages(b'content-length: 8\r\n\r\n{"id":1}')), [{"id": 1}])
+        self.assertEqual(list(blood.messages(b'X-Content-Length: 9\r\nContent-Length: 8\r\n\r\n{"id":1}')), [{"id": 1}])
+
+    def test_only_one_byte_order_mark(self) -> None:
+        self.assertEqual(blood.lines_of("\ufeff\ufeffa"), ["\ufeffa"])
 
     def test_an_offset_after_the_end_of_a_line(self) -> None:
         for end in ("\n", "\r\n", "\r"):
@@ -125,6 +140,13 @@ class Limits(Folder):
             self.assertEqual(seen["limit"], limit)
             self.assertGreaterEqual(seen["timeout"], limit + blood.BUILD_TIMEOUT)
 
+    def test_a_test_that_did_not_compile_is_a_test(self) -> None:
+        self.put("package.blood")
+        for why, code in (([], blood.BUILD_FAILED), ([{"why": "no matching tests"}], blood.NO_TESTS)):
+            report = {"picked": 0, "refused": 1, "refusals": why}
+            with mock.patch.object(blood, "run_tests", return_value=(1, report, "")), mock.patch("sys.stdout"):
+                self.assertEqual(blood.test(self.top, None, "a.blood", ["a.blood"], False, False, 300), code)
+
     def test_the_tests_of_each_package_with_a_changed_file(self) -> None:
         for f in ("a/package.blood", "a/x.blood", "b/package.blood", "b/y.blood", "b/z.blood"):
             self.put(f)
@@ -134,12 +156,21 @@ class Limits(Folder):
                                                      ["a/x.blood", "b/y.blood", "b/z.blood"], "", None)
         self.assertEqual(got, ([], []))
         self.assertEqual(ran, ["T --related a/x.blood a/x.blood", "T --related b/y.blood b/y.blood b/z.blood"])
+        ran.clear()  # A deleted file reaches no test, so each test of each package runs.
+        with mock.patch("hpflow.common.run_group", lambda command, *a, **k: (ran.append(command), (0, "", ""))[1]):
+            lang.named("blood").suite_problems({"blood_test": "T", "file": "a/x.blood"}, self.top, ["a/x.blood", "b/gone.blood"], "", None)
+        self.assertEqual(ran, ["T --all a/x.blood", "T --all b/gone.blood"])
 
 
 class Commits(Folder):
     def setUp(self) -> None:
         super().setUp()
         self.put("src/a.blood", "namespace a\n")
+        self.put("big/B.BLOOD", "namespace b\n")
+        self.links = hasattr(os, "symlink") and sys.platform != "win32"
+        if self.links:
+            (self.top / "one.blood").symlink_to("src/two.blood")
+            (self.top / "src" / "two.blood").symlink_to("a.blood")
         for args in (["init", "-q", "-b", "main"], ["add", "."],
                      ["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "one"]):
             subprocess.run(["git", "-C", str(self.top), *args], check=True, capture_output=True)
@@ -149,6 +180,13 @@ class Commits(Folder):
         self.assertEqual(read("src/a.blood"), "namespace a\n")
         self.assertIsNone(read("src"))
         self.assertIsNone(read(""))
+        if self.links:
+            self.assertEqual(read("one.blood"), "namespace a\n")
+
+    def test_a_suffix_in_capitals(self) -> None:
+        tree = CommitTree(self.top, "HEAD")
+        self.assertTrue((tree.path() / "big" / "B.BLOOD").is_file())
+        tree.close()
 
     def test_an_unknown_commit_is_an_error(self) -> None:
         tree = CommitTree(self.top, "nothing")

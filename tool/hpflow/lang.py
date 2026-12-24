@@ -626,12 +626,12 @@ class Blood(Language):
         files = list(dict.fromkeys(files))
         here = [f for f in files if (Path(tree) / f).is_file()]
         # A deleted or renamed file reaches no test: then each test of the workspace runs.
-        runs = [["--all", spec["file"]]]
-        if len(here) == len(files):
-            packages: Dict[Any, List[str]] = {}
-            for f in here:
-                packages.setdefault(blood.package_dir(Path(tree), f), []).append(f)
-            runs = [["--related", fs[0], *fs] for package, fs in packages.items() if package is not None]
+        packages: Dict[Any, List[str]] = {}
+        for f in files or [spec["file"]]:
+            packages.setdefault(blood.package_dir(Path(tree), f), []).append(f)
+        whole = not files or len(here) != len(files)
+        runs = [["--all", fs[0]] if whole else ["--related", fs[0], *fs]
+                for package, fs in packages.items() if package is not None]
         for args in runs:
             command = " ".join([spec["blood_test"], *(shell_quote(a) for a in args)])
             code, out, err = run_group(command, tree, int(blood.RUN_TIMEOUT + blood.BUILD_TIMEOUT), shell=True)
