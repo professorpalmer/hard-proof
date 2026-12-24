@@ -6,7 +6,7 @@ Status: specification. Owner of this file: the pilot.
 
 `hardproof` (this folder) checks certificates and makes no model call. `hpflow` is the second
 package of this folder. It runs agent workers through the Puppetmaster command line and takes a
-set of Python functions up an evidence ladder:
+set of functions (Python, Rust, TypeScript, JavaScript or Blood) up an evidence ladder:
 
 | Grade | Evidence | Who gives it |
 | --- | --- | --- |
@@ -55,8 +55,8 @@ Read them with `cat`. Do not change them. The study scripts depend on a data set
   the test command template) and the snapshot `DIR/src`. Default paths: each top-level folder that has an
   `__init__.py`, plus `tests`, `docs`, `README.md`, `pyproject.toml` when present.
 - `targets (--changed A..B | --function FILE:NAME ... | --file FILE ...) [--max-lines 150] [--max N]`:
-  write `DIR/targets.json`. `--changed`: the functions and methods (AST of the `B` side) in non-test
-  Python files of the package paths whose lines overlap a diff hunk of `git diff A..B`. Report also the
+  write `DIR/targets.json`. `--changed`: the functions and methods (AST of the `B` side; for Blood, the
+  definitions of the compiler) in non-test Python, Rust, TypeScript, JavaScript and Blood files of the package paths whose lines overlap a diff hunk of `git diff A..B`. Report also the
   functions that were skipped and why (too long, test file, removed).
 - `review [--model M] [--shell | --no-shell] [--passes N]`: one reviewer run for each target and pass
   (brief of `review.py`, at most 5 findings, each with `finding_<n>.py` that defines `run()`). Then the
