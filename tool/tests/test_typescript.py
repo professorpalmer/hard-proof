@@ -295,6 +295,39 @@ class TsRunTest(unittest.TestCase):
         r = self.repro('import { nothing } from "./missing";\nexport function run() { return nothing; }\n')
         self.assertEqual((r["ok"], r.get("before_run"), r.get("not_imported")), (False, True, "./missing"), r)
 
+    def electron_file(self, name: str, text: str, snippet: str, package: str) -> Dict[str, Any]:
+        """The repro `snippet` of `src/<name>` in a project whose `electron` package has the main file `package`."""
+        folder = self.tree / "src" / "node_modules" / "electron"
+        folder.mkdir(parents=True)
+        (folder / "package.json").write_text('{"name": "electron", "main": "index.js"}')
+        (folder / "index.js").write_text(package)
+        (self.tree / "src" / name).write_text(text)
+        self.snippet.write_text(snippet)
+        return ts.run_repro(self.tree, self.snippet, f"src/{name}", self.home, 60, self.repo)
+
+    MAIN = ('const { app, BrowserWindow } = require("electron");\napp.name = "x";\nlet win = null;\n'
+            'app.whenReady().then(() => { throw new Error("started"); });\napp.on("quit", () => {});\n'
+            'function close() { if (win) win.close(); win = null; }\nfunction open() { win = new BrowserWindow({}); return win; }\n')
+    CLOSE = ('import { __hpflow_close as close, __hpflow_open as open } from "./main.cjs";\n'
+             'export function run() { let n = 0; open().close = () => { n++; }; close(); close(); return n; }\n')
+
+    def test_the_main_file_of_an_electron_app_loads(self):
+        # In plain Node the package gives the path of the program, so `app` was undefined and no repro could run.
+        r = self.electron_file("main.cjs", self.MAIN, self.CLOSE, 'module.exports = "/x/Electron";\n')
+        self.assertEqual(r, {"ok": True, "result": "1"}, r)
+
+    def test_an_import_of_electron_gets_the_same_stand_in(self):
+        r = self.electron_file("main.ts", 'import { app } from "electron";\nexport const quit = () => app.quit();\n',
+                               'import { app } from "electron";\nimport { quit } from "./main";\n'
+                               'export function run() { app.quit = () => 7; return quit(); }\n', 'module.exports = "/x/Electron";\n')
+        self.assertEqual(r, {"ok": True, "result": "7"}, r)
+
+    def test_a_project_keeps_its_own_electron(self):
+        r = self.electron_file("main.cjs", 'const { app } = require("electron");\nmodule.exports = { v: () => app.v };\n',
+                               'import m from "./main.cjs";\nexport function run() { return m.v(); }\n',
+                               'module.exports = { app: { v: "own" } };\n')
+        self.assertEqual(r, {"ok": True, "result": "own"}, r)
+
     def test_a_number_result_keeps_its_value(self):
         # JSON gives "null" for NaN and Infinity and "0" for -0.
         r = self.repro('export function run() { return [NaN, -Infinity, -0, 3n, { a: NaN }, null]; }\n')

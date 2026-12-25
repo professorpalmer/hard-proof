@@ -350,6 +350,53 @@ def repro_files(file: str, key: str) -> Tuple[str, str]:
     return f"{PREFIX}repro_{key}.{'tsx' if tsx else 'ts'}", f"{PREFIX}repro_{key}.test.ts"
 
 
+# In plain Node, `electron` is only the path of the Electron program, so a file of an Electron app stops at its first
+# use of `app`. The repro gets this stand-in for it: each property, call and `new` gives another stand-in, a property
+# keeps the value that the repro sets, and `app.whenReady()` never ends. A project that brings its own stand-in (an
+# alias of its vitest config) keeps it.
+ELECTRON = '''
+const ELECTRON_NAMES = ["app", "autoUpdater", "BaseWindow", "BrowserView", "BrowserWindow", "clipboard", "contentTracing", "contextBridge",
+  "crashReporter", "desktopCapturer", "dialog", "globalShortcut", "inAppPurchase", "ipcMain", "ipcRenderer", "Menu", "MenuItem",
+  "MessageChannelMain", "MessagePortMain", "nativeImage", "nativeTheme", "net", "netLog", "Notification", "powerMonitor",
+  "powerSaveBlocker", "protocol", "pushNotifications", "safeStorage", "screen", "session", "ShareMenu", "shell",
+  "systemPreferences", "TouchBar", "Tray", "utilityProcess", "View", "webContents", "WebContentsView", "webFrame", "webUtils"];
+
+function standIn(known: Record<PropertyKey, any> = {}): any {
+  const kept = new Map<PropertyKey, any>(Object.entries(known));
+  return new Proxy(function () {}, {
+    get(_t, key) {
+      if (key === "then") return undefined; // No promise: `await` gives the stand-in itself.
+      if (key === Symbol.toPrimitive) return () => "";
+      if (key === Symbol.iterator) return function* () {};
+      if (!kept.has(key)) kept.set(key, standIn());
+      return kept.get(key);
+    },
+    set(_t, key, value) { kept.set(key, value); return true; },
+    apply: () => standIn(),
+    construct: () => standIn(),
+  });
+}
+
+async function standInForElectron() {
+  const name = "electron";
+  const real: any = await import(/* @vite-ignore */ name).catch(() => null);
+  if (typeof real?.default !== "string") return;
+  const electron: Record<string, any> = Object.fromEntries(ELECTRON_NAMES.map((n) => [n, standIn()]));
+  electron.app = standIn({
+    isPackaged: false, name: "app", whenReady: () => new Promise(() => {}), isReady: () => false,
+    requestSingleInstanceLock: () => true, getVersion: () => "0.0.0", getName: () => "app",
+    getPath: () => tmpdir(), getAppPath: () => process.cwd(), getLocale: () => "en-US",
+  });
+  electron.default = electron;
+  const load = (Module as any)._load;
+  (Module as any)._load = function (request: string, ...rest: any[]) {
+    return request === name || request === "electron/main" || request === "electron/renderer" ? electron : load.call(this, request, ...rest);
+  };
+  vi.doMock("electron", () => electron);
+}
+'''
+
+
 def wrapper(module: str, imports: List[Dict[str, Any]]) -> str:
     """The test that calls `run()` of the repro and writes the result to HPF_RESULT_FILE, as JSON, in the form of
     `common.run_snippet`. A throw of `run()` is `{"ok": false, "error": <class>, "message": ...}`. Before the run it
@@ -357,9 +404,11 @@ def wrapper(module: str, imports: List[Dict[str, Any]]) -> str:
     not export, as after a rename, so that is a failed import (`not_imported`), not a result. An error while the repro
     loads is `before_run`."""
     stem = module.rsplit(".", 1)[0]
-    return f'''import {{ test }} from "vitest";
+    return f'''import {{ test, vi }} from "vitest";
 import {{ writeFileSync }} from "node:fs";
-
+import {{ tmpdir }} from "node:os";
+import Module from "node:module";
+{ELECTRON}
 const IMPORTS: {{ spec: string; names: string[] }}[] = {json.dumps(imports)};
 
 function text(e: any): string {{
@@ -391,6 +440,7 @@ function kind(e: any): string {{
 }}
 
 test("hpflow repro", async () => {{
+  await standInForElectron();
   let out: Record<string, unknown> | null = null;
   for (const {{ spec, names }} of IMPORTS) {{
     let mod: any;

@@ -1,5 +1,11 @@
 # Changelog of hpflow
 
+## 0.12.1 (2026-12-25)
+
+- The main file of an Electron app gets an audit. In plain Node, `electron` is only the path of the program, so such
+  a file stopped at its first use of `app`, and the gate failed on it. A repro gets a stand-in for `electron` now. A
+  project that brings its own stand-in keeps it.
+
 ## 0.12.0 (2026-12-23)
 
 - `hpf` reads Blood (`.blood`). The definitions come from the Blood compiler
